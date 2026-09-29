@@ -5,7 +5,7 @@
 
 
 
-**Your private AI data assistant.**
+**Your private AI data assistant. with thw boys**
 
 LexiChat connects a local LLM to **your data** — REST APIs, SPARQL / linked-data endpoints, MCP servers, and local files — and runs entirely on your machine via [Ollama](https://ollama.com). No cloud, no subscriptions, nothing leaves your device.
 
