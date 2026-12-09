@@ -2174,7 +2174,6 @@ pub async fn agent_loop<R: tauri::Runtime>(
         }
 
         // Dispatch each tool call
-        let mut answered = 0usize;
         for call in &tool_calls {
             // Stop may have been pressed while the step was still streaming, before this loop
             // began. Don't start another outbound call — remaining ones are closed out below.
@@ -2478,14 +2477,21 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 name: Some(name.clone()),
                 images: None,
             });
-            answered += 1;
         }
 
         // Any call left unanswered by a Stop gets an explicit cancelled result, so the next
-        // user message doesn't make the model re-run it thinking it never returned.
-        if answered < tool_calls.len() {
+        // user message doesn't make the model re-run it thinking it never returned. Count the
+        // results actually in history rather than a hand-kept counter: the meta-tool paths above
+        // (find_tools, use_skill, the guards) push a result and `continue`, and a counter they
+        // skipped made every such call look unanswered — appending a bogus "Cancelled" result on
+        // top of the real one. Strict OpenAI-compatible servers reject that history outright
+        // ("tool result call_1 does not match an assistant tool call"), poisoning the chat.
+        {
             let mut conv = conversation.lock().unwrap();
-            close_unanswered_tool_calls(&mut conv, &tool_calls, answered);
+            let answered = tool_results_after_last_assistant(&conv);
+            if answered < tool_calls.len() {
+                close_unanswered_tool_calls(&mut conv, &tool_calls, answered);
+            }
         }
     }
 
@@ -2958,6 +2964,12 @@ pub struct PyResult {
 /// assistant turn whose `tool_calls` have no answer. Both the wire format and the model read that
 /// as "the call never came back": on the user's next message the model re-issues it, announcing
 /// that the results didn't come through. Closing the calls out says cancelled instead of silent.
+/// How many `tool` results follow the most recent assistant message — i.e. how many of that
+/// step's tool calls have been answered so far.
+fn tool_results_after_last_assistant(conv: &[WireMessage]) -> usize {
+    conv.iter().rev().take_while(|m| m.role != "assistant").filter(|m| m.role == "tool").count()
+}
+
 pub(crate) fn close_unanswered_tool_calls(
     conv: &mut Vec<WireMessage>,
     calls: &[WireToolCall],
@@ -3704,6 +3716,37 @@ mod tests {
         let text = conv[0].content.as_deref().unwrap();
         assert!(text.contains("Cancelled"), "must say cancelled, not look like an empty result");
         assert!(text.contains("Do NOT re-run"), "must not invite a retry");
+    }
+
+    /// A step whose calls were all answered by meta-tool paths (find_tools + use_skill) must not
+    /// get "Cancelled" results stacked on top — 2 calls followed by 4 results is rejected by
+    /// strict OpenAI-compatible servers and poisons every later turn of the chat.
+    #[test]
+    fn answered_count_reads_history_not_a_counter() {
+        let call = |n: &str| WireToolCall { id: None,
+            function: WireToolFunction { name: n.into(), arguments: serde_json::json!({}) } };
+        let calls = vec![call("use_skill"), call("find_tools")];
+        let mut asst = msg("assistant", None, None);
+        asst.tool_calls = Some(calls.clone());
+        let mut conv = vec![
+            msg("user", Some("q"), None),
+            asst,
+            msg("tool", Some("SKILL: x"), Some("use_skill")),
+        ];
+        assert_eq!(tool_results_after_last_assistant(&conv), 1, "one of two answered (Stop mid-step)");
+        conv.push(msg("tool", Some("Loaded 25 tools"), Some("find_tools")));
+        let answered = tool_results_after_last_assistant(&conv);
+        assert_eq!(answered, 2);
+        if answered < calls.len() { close_unanswered_tool_calls(&mut conv, &calls, answered); }
+        assert_eq!(conv.iter().filter(|m| m.role == "tool").count(), 2, "no bogus Cancelled results");
+
+        // And the OpenAI conversion pairs every result with a call — no orphan synthetic id.
+        let out = to_openai_messages(&conv);
+        let ids: Vec<&str> = out[1]["tool_calls"].as_array().unwrap().iter()
+            .map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!(out[2]["tool_call_id"].as_str().unwrap(), ids[0]);
+        assert_eq!(out[3]["tool_call_id"].as_str().unwrap(), ids[1]);
+        assert_eq!(out.len(), 4);
     }
 
     /// Calls that DID return keep their real results — only the tail is backfilled.
