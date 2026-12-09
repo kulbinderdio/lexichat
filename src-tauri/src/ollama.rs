@@ -471,8 +471,21 @@ fn to_openai_messages(messages: &[WireMessage]) -> Vec<serde_json::Value> {
     let mut out = Vec::with_capacity(messages.len());
     let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut seq = 0usize;
+    // Strict OpenAI-compatible servers require every assistant tool call to be followed
+    // immediately by exactly one result, and reject the whole request otherwise. Stored history
+    // can violate that (older builds appended bogus "Cancelled" results after find_tools /
+    // use_skill; a crash can leave a call unanswered), and since history is resent every turn a
+    // single bad pair kills the chat for good. Repair on the way out: backfill missing results,
+    // drop surplus ones. Ollama never cared, so this only changes what strict servers see.
+    let backfill = |out: &mut Vec<serde_json::Value>, pending: &mut std::collections::VecDeque<String>| {
+        while let Some(id) = pending.pop_front() {
+            out.push(json!({ "role": "tool", "tool_call_id": id,
+                "content": "[No result was recorded for this call.]" }));
+        }
+    };
     for m in messages {
         let has_calls = m.tool_calls.as_ref().map_or(false, |t| !t.is_empty());
+        if m.role != "tool" { backfill(&mut out, &mut pending); }
         if m.role == "assistant" && has_calls {
             let mut arr = Vec::new();
             for tc in m.tool_calls.as_ref().unwrap() {
@@ -496,7 +509,8 @@ fn to_openai_messages(messages: &[WireMessage]) -> Vec<serde_json::Value> {
             if let Some(c) = &m.content { if !c.is_empty() { msg["content"] = json!(c); } }
             out.push(msg);
         } else if m.role == "tool" {
-            let id = pending.pop_front().unwrap_or_else(|| { seq += 1; format!("call_{seq}") });
+            // A result with no outstanding call is an orphan — sending it is a hard 400.
+            let Some(id) = pending.pop_front() else { continue; };
             out.push(json!({
                 "role": "tool",
                 "tool_call_id": id,
@@ -506,6 +520,7 @@ fn to_openai_messages(messages: &[WireMessage]) -> Vec<serde_json::Value> {
             out.push(openai_plain_message(m));
         }
     }
+    backfill(&mut out, &mut pending);
     out
 }
 
@@ -3747,6 +3762,37 @@ mod tests {
         assert_eq!(out[2]["tool_call_id"].as_str().unwrap(), ids[0]);
         assert_eq!(out[3]["tool_call_id"].as_str().unwrap(), ids[1]);
         assert_eq!(out.len(), 4);
+    }
+
+    /// History already poisoned by an older build (2 calls → 4 results, as saved in real chats)
+    /// and the reverse (a call with no result) must both go out as a valid strict-OpenAI shape.
+    #[test]
+    fn openai_conversion_repairs_surplus_and_missing_tool_results() {
+        let call = |n: &str| WireToolCall { id: None,
+            function: WireToolFunction { name: n.into(), arguments: serde_json::json!({}) } };
+        let mut a1 = msg("assistant", None, None);
+        a1.tool_calls = Some(vec![call("use_skill"), call("find_tools")]);
+        let mut a2 = msg("assistant", None, None);
+        a2.tool_calls = Some(vec![call("t")]);
+        let conv = vec![
+            msg("user", Some("q"), None),
+            a1,
+            msg("tool", Some("SKILL"), Some("use_skill")),
+            msg("tool", Some("Loaded"), Some("find_tools")),
+            msg("tool", Some("[Cancelled…]"), Some("use_skill")),   // surplus
+            msg("tool", Some("[Cancelled…]"), Some("find_tools")),  // surplus
+            msg("user", Some("try again"), None),
+            a2,                                                      // never answered
+            msg("user", Some("and again"), None),
+        ];
+        let out = to_openai_messages(&conv);
+        let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "assistant", "tool", "user"]);
+        // Every tool result answers a call from the assistant message just before it.
+        let ids1: Vec<&str> = out[1]["tool_calls"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+        assert_eq!([out[2]["tool_call_id"].as_str().unwrap(), out[3]["tool_call_id"].as_str().unwrap()], [ids1[0], ids1[1]]);
+        assert_eq!(out[2]["content"], "SKILL", "the real result is kept, not the surplus one");
+        assert_eq!(out[6]["tool_call_id"], out[5]["tool_calls"][0]["id"]);
     }
 
     /// Calls that DID return keep their real results — only the tail is backfilled.
