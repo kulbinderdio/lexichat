@@ -82,7 +82,8 @@ On profile switch, `syncServers()`:
 
 ## Scheduled jobs (`jobs.rs`)
 
-- `spawn_scheduler` ticks every 30 s and starts each due job once (`in_flight` guard); `run_scheduled_job` runs one: `execute_job`, record the `JobRun`, stamp `last_run_at`, emit `job-run-done`.
+- `spawn_scheduler` ticks every 30 s and starts each due job once (`in_flight` guard); `run_scheduled_job` runs one (the scheduler and "Run now" both use it): `execute_job`, record the `JobRun`, stamp `last_run_at`, emit `job-run-done`.
+- `agent_loop` returns a `RunOutcome`: `completed`, `out_of_budget{limit}` (steps, tool calls, time, tool calls after the artifact), `cancelled`, `blocked{reason}` (a call refused for want of permission, the model repeating itself or a tool call) or, for an `Err`, `failed{error}`. `stream_chat` reports why it cut a response short. The run stores it as `JobRun.outcome` and `jobs::status_of` maps it to `status`: only `completed` is `Success`. `outcome` is optional so `job_runs.json` from older versions still loads (`load_runs` returns an empty list on any parse error).
 - Each job runs in its own conversation, never `AppState::conversation`. With a `profile_context` it builds isolated OpenAPI specs and MCP connections, dropped after the run.
 - A job may opt in to `run_python` with `allow_code_exec`; otherwise code execution is refused, because a background job cannot answer the interactive approval.
 - Likewise a job may opt in to risky changes with `allow_changes` (deletes, overwrites, moves, API writes, untrusted MCP tools); without it they are refused at once with the reason, never parked waiting for an answer.

@@ -718,6 +718,30 @@ pub(crate) fn runaway_repetition(text: &str) -> Option<String> {
 
 /// Stream one LLM turn. Returns (full_text, tool_calls).
 /// When `silent` is true all `app.emit` calls are skipped (used by background jobs).
+/// How a run actually ended (harness item 9). `agent_loop` used to return `Ok(())` after hitting
+/// a limit or a Stop, which a job then recorded as a success.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunOutcome {
+    /// The model finished with an answer.
+    Completed,
+    /// A limit ended the run before the model finished: "steps", "tool calls", "time", or
+    /// "tool calls after the artifact".
+    OutOfBudget { limit: String },
+    /// The user pressed Stop.
+    Cancelled,
+    /// The run could not get on: a needed action was refused, or the model got stuck repeating
+    /// itself and was cut off.
+    Blocked { reason: String },
+    /// The model server or the run failed. (Errors are returned as `Err` from `agent_loop`; this
+    /// variant is how a job records them.)
+    Failed { error: String },
+}
+
+/// Why `stream_chat` cut a response short.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StreamCut { Deadline, Repetition, Cancelled }
+
 async fn stream_chat<R: tauri::Runtime>(
     backend: &Backend,
     model: &str,
@@ -731,7 +755,8 @@ async fn stream_chat<R: tauri::Runtime>(
     // Hard stop for this turn. Checked per chunk, because the step-level budget in
     // `agent_loop` cannot fire while a single response is still streaming.
     deadline: Option<std::time::Instant>,
-) -> anyhow::Result<(String, Vec<WireToolCall>)> {
+) -> anyhow::Result<(String, Vec<WireToolCall>, Option<StreamCut>)> {
+    let mut cut: Option<StreamCut> = None;
     let client = reqwest::Client::builder()
         // Only time out the initial TCP connection — not the streaming duration.
         // Long multi-tool responses can take many minutes; a global timeout kills them.
@@ -779,7 +804,7 @@ async fn stream_chat<R: tauri::Runtime>(
         // token. On cancel we break and drop `resp`/`stream`, closing the connection, which tells
         // the backend to abort generation rather than finish a reply we're about to discard.
         if let Some(c) = cancel {
-            if c.load(std::sync::atomic::Ordering::SeqCst) { break; }
+            if c.load(std::sync::atomic::Ordering::SeqCst) { cut = Some(StreamCut::Cancelled); break; }
         }
         // The turn's wall-clock budget, enforced mid-stream. Without this a model that never
         // stops generating is never checked, because the step never ends.
@@ -789,6 +814,7 @@ async fn stream_chat<R: tauri::Runtime>(
                     delta: "\n\n[Stopped: this turn ran out of time while the model was still generating.]".into(),
                 });
             }
+            cut = Some(StreamCut::Deadline);
             break;
         }
         // Degeneration check. Only run once per `repeat_check_every` characters of growth —
@@ -802,6 +828,7 @@ async fn stream_chat<R: tauri::Runtime>(
                         delta: format!("\n\n[Stopped: the model began repeating \"{shown}\" and was cut off.]"),
                     });
                 }
+                cut = Some(StreamCut::Repetition);
                 break;
             }
         }
@@ -853,7 +880,7 @@ async fn stream_chat<R: tauri::Runtime>(
         }
     }
 
-    Ok((full_text, tool_calls))
+    Ok((full_text, tool_calls, cut))
 }
 
 /// How many times to re-sample a step whose tool call Ollama couldn't parse.
@@ -1369,7 +1396,7 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     // No tools this turn — we want prose, not another tool call.
     let no_tools: Vec<ToolSchema> = Vec::new();
     let streamed = match stream_chat(backend, model, &wire, &no_tools, options, keep_alive, app, false, None, None).await {
-        Ok((text, _)) => !text.trim().is_empty(),
+        Ok((text, _, _)) => !text.trim().is_empty(),
         Err(_) => false,
     };
     if !streamed {
@@ -1584,7 +1611,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // On-demand capability recipes. Their descriptions go in the prompt; the model loads a body via
     // `use_skill`. Empty for background jobs.
     skills: Vec<crate::skills::RegisteredSkill>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RunOutcome> {
     use std::sync::atomic::Ordering;
     let run_start = std::time::Instant::now();
     // Unique id for this agent-loop invocation — stamped on every debug event so the trace groups
@@ -1811,6 +1838,16 @@ pub async fn agent_loop<R: tauri::Runtime>(
             these, FIRST call use_skill(\"<name>\") to load its full instructions, then follow \
             them:\n{list}")
     };
+    // How the run ends (harness item 9). A response cut short (Stop, the time limit, the model
+    // repeating itself) and a call refused for want of permission are remembered, so a run that
+    // then "finishes" isn't reported as a clean completion.
+    let mut cut_short: Option<RunOutcome> = None;
+    let mut refused: Option<String> = None;
+    let finish = |cut_short: &Option<RunOutcome>, refused: &Option<String>| -> RunOutcome {
+        cut_short.clone()
+            .or_else(|| refused.clone().map(|reason| RunOutcome::Blocked { reason }))
+            .unwrap_or(RunOutcome::Completed)
+    };
     for step in 0..max_steps {
         // Stop requested — end the run cleanly before doing any more work.
         if cancel.load(Ordering::SeqCst) {
@@ -1818,7 +1855,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
-            return Ok(());
+            return Ok(RunOutcome::Cancelled);
         }
         // Turn-level runaway guard: before sampling another (expensive) step, stop if this turn has
         // spent its global tool-call budget, exceeded the wall-clock budget, or kept tooling after a
@@ -1832,6 +1869,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
             || run_start.elapsed().as_secs() >= time_cap
             || (artifact_emitted && post_artifact_tool_calls > POST_ARTIFACT_TOOL_BUDGET);
         if over_budget {
+            let limit = if total_tool_calls >= tool_cap { "tool calls" }
+                else if run_start.elapsed().as_secs() >= time_cap { "time" }
+                else { "tool calls after the artifact" };
             if !silent {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
@@ -1840,7 +1880,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
-            return Ok(());
+            return Ok(RunOutcome::OutOfBudget { limit: limit.into() });
         }
         let step_start = std::time::Instant::now();
 
@@ -1996,7 +2036,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // Re-sample the step when the model emits a tool call Ollama can't parse; only a
         // persistent failure (or any other error) ends the run.
         let mut attempt = 0usize;
-        let (full_text, tool_calls) = loop {
+        let (full_text, tool_calls, stream_cut) = loop {
             match stream_chat(backend, model, &wire, &tools, options.as_ref(), keep_alive.as_deref(), app, silent, Some(cancel.as_ref()),
                               Some(run_start + std::time::Duration::from_secs(TURN_WALL_BUDGET_SECS))).await {
                 Ok(v) => break v,
@@ -2035,6 +2075,15 @@ pub async fn agent_loop<R: tauri::Runtime>(
             }
         };
 
+        if cut_short.is_none() {
+            cut_short = match stream_cut {
+                Some(StreamCut::Cancelled) => Some(RunOutcome::Cancelled),
+                Some(StreamCut::Deadline) => Some(RunOutcome::OutOfBudget { limit: "time".into() }),
+                Some(StreamCut::Repetition) => Some(RunOutcome::Blocked {
+                    reason: "the model began repeating itself and was cut off".into() }),
+                None => None,
+            };
+        }
         let step_ms = step_start.elapsed().as_millis() as u64;
         if !silent {
             let (tp, tc) = read_tokens();
@@ -2094,7 +2143,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                     if !silent {
                         let _ = app.emit("agent-done", DoneEvent { error: None });
                     }
-                    return Ok(());
+                    return Ok(finish(&cut_short, &refused));
                 }
                 continuations += 1;
                 let mut conv = conversation.lock().unwrap();
@@ -2154,7 +2203,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
-            return Ok(());
+            return Ok(finish(&cut_short, &refused));
         }
 
         // Tool call received — reset the detectors so the next empty/text response after this
@@ -2196,7 +2245,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
-            return Ok(());
+            return Ok(RunOutcome::Blocked { reason: "the model kept repeating the same tool call".into() });
         }
 
         // Dispatch each tool call
@@ -2404,6 +2453,11 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 Some(r) => r,
                 None => dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web_search_results, silent, python_reset, asker, app).await,
             };
+            // A call refused for want of permission (a job without the grant, or no one to ask)
+            // means the run could not do what it set out to.
+            if refused.is_none() && result.starts_with("Refused:") {
+                refused = Some(result.lines().next().unwrap_or("a needed action was refused").to_string());
+            }
             match (&effect, cache_key) {
                 (CacheEffect::Write, _) => read_cache.clear(),
                 (CacheEffect::Read, Some(k)) if !cache_hit && result.starts_with("HTTP 2") => {
@@ -2547,6 +2601,15 @@ pub async fn agent_loop<R: tauri::Runtime>(
         }
     }
 
+    // Stop pressed (or a response cut short) during the last step: report that, not the step limit.
+    if cancel.load(Ordering::SeqCst) || cut_short.is_some() {
+        if !silent {
+            let _ = app.emit("agent-done", DoneEvent { error: None });
+            emit_run_done(None);
+        }
+        return Ok(if cancel.load(Ordering::SeqCst) { RunOutcome::Cancelled }
+                  else { cut_short.unwrap_or(RunOutcome::Completed) });
+    }
     // Hit max steps
     let msg = "Stopped: reached maximum steps without a final answer.".to_string();
     if !silent {
@@ -2559,7 +2622,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         let _ = app.emit("agent-done", DoneEvent { error: Some(msg.clone()) });
         emit_run_done(Some(msg));
     }
-    Ok(())
+    Ok(RunOutcome::OutOfBudget { limit: "steps".into() })
 }
 
 /// Execute a single registered tool by name and return its full (untruncated) result string.
@@ -3648,6 +3711,102 @@ mod tests {
 
         let scripts: Vec<&str> = seen.iter().filter_map(|r| r.code.as_deref()).collect();
         assert_eq!(scripts, vec!["print(1)", "import os; os.remove('x')"], "each script asks on its own");
+    }
+
+    // ── Run outcomes (harness item 9) ─────────────────────────────────────────
+
+    /// Stop records cancelled — mid-run, after a tool call, not just before the first step.
+    #[tokio::test]
+    async fn stop_records_cancelled() {
+        use crate::test_rig;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _data = test_rig::TempDataDir::new();
+        // A slow page, so Stop lands while a tool is running — mid-run, not before the first step.
+        let web = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)
+            .set_body_string("page").set_delay(std::time::Duration::from_millis(300))).mount(&web).await;
+        let script: Vec<String> = (0..10).map(|i| test_rig::ollama_tool_call(
+            "fetch_webpage", serde_json::json!({ "url": format!("{}/p{i}", web.uri()) }))).collect();
+        let model = test_rig::scripted_ollama(script).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("Read these pages.");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Backend::ollama(model.uri());
+        let groups = [builtin_group(&["fetch_webpage"])];
+        let run = agent_loop(
+            &backend, "m", "sys", &[], &groups, 0, None, None,
+            &conversation, vec![], vec![], &mcp, vec![], vec![],
+            10, 0, app.handle(), true, false, false, 10, 0, cancel.clone(), false, vec![],
+        );
+        let press_stop = async {
+            while web.received_requests().await.unwrap_or_default().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (r, _) = tokio::join!(run, press_stop);
+        assert_eq!(r.unwrap(), RunOutcome::Cancelled);
+        assert_eq!(web.received_requests().await.unwrap().len(), 1, "nothing more ran after Stop");
+    }
+
+    /// Stop pressed during the run's last allowed step is still a Stop, not the step limit.
+    #[tokio::test]
+    async fn stop_on_the_last_step_records_cancelled() {
+        use crate::test_rig;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _data = test_rig::TempDataDir::new();
+        let web = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)
+            .set_body_string("page").set_delay(std::time::Duration::from_millis(300))).mount(&web).await;
+        let model = test_rig::scripted_ollama(vec![test_rig::ollama_tool_call(
+            "fetch_webpage", serde_json::json!({ "url": format!("{}/p", web.uri()) }))]).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("Read this page.");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let backend = Backend::ollama(model.uri());
+        let groups = [builtin_group(&["fetch_webpage"])];
+        let run = agent_loop(
+            &backend, "m", "sys", &[], &groups, 0, None, None,
+            &conversation, vec![], vec![], &mcp, vec![], vec![],
+            10, 0, app.handle(), true, false, false, 1, 0, cancel.clone(), false, vec![],
+        );
+        let press_stop = async {
+            while web.received_requests().await.unwrap_or_default().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (r, _) = tokio::join!(run, press_stop);
+        assert_eq!(r.unwrap(), RunOutcome::Cancelled);
+    }
+
+    /// A model error records failed — on the job run, where it used to depend on a string.
+    #[tokio::test]
+    async fn a_model_error_records_failed() {
+        use crate::test_rig;
+        use tauri::Manager;
+        let _data = test_rig::TempDataDir::new();
+        let model = test_rig::scripted_ollama(vec!["{\"error\":\"model 'm' not found\"}\n".to_string()]).await;
+        let app = test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = Backend::ollama(model.uri());
+        let job = crate::jobs::ScheduledJob {
+            id: "j".into(), name: "Broken".into(), enabled: true, schedule: crate::jobs::JobSchedule::Manual,
+            prompt: "p".into(), model: "m".into(), system_prompt: None, enabled_builtin_tools: vec![],
+            output_file: None, created_at: chrono::Utc::now(), last_run_at: None, profile_id: None,
+            profile_name: None, profile_context: None, steps: vec![], catch_up: true,
+            allow_code_exec: false, allow_changes: false,
+        };
+        let run = crate::jobs::run_scheduled_job(app.handle(), job).await;
+        match &run.outcome {
+            Some(RunOutcome::Failed { error }) => assert!(error.contains("not found"), "{error}"),
+            other => panic!("expected failed, got {other:?}"),
+        }
+        assert!(matches!(run.status, crate::jobs::RunStatus::Error));
     }
 
     // ── Planted instructions (harness item 8) ─────────────────────────────────

@@ -8,6 +8,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ScheduledJob, JobRun, JobSchedule, TraceStep, JobStep } from "./jobTypes";
+import { describeOutcome, OUTCOME_COLOURS } from "./jobTypes";
 import { dayKey, keyToDate, prevOccurrence, expectedDays, cellState,
          type CellState } from "./runCalendar";
 
@@ -1440,7 +1441,7 @@ function RunCalendar({ jobs, runs, onPickJob }: {
                     const title =
                       st === "missed"  ? `${label} — expected at ${pad(job.schedule.hour ?? 0)}:${pad(job.schedule.minute ?? 0)}, no run recorded`
                       : st === "unknown" ? `${label} — beyond retained history`
-                      : list.length     ? `${label} — ${list.length} run${list.length === 1 ? "" : "s"}, ${list.some(r => r.status === "Error") ? "had a failure" : "all succeeded"}`
+                      : list.length     ? `${label} — ${list.length} run${list.length === 1 ? "" : "s"}, ${list.some(r => describeOutcome(r).tone !== "ok") ? "not all finished" : "all finished"}`
                       : `${label} — not scheduled`;
                     return (
                       <button key={day} title={title} style={cellStyle(st)}
@@ -1499,7 +1500,7 @@ function RunCalendar({ jobs, runs, onPickJob }: {
               <div key={r.id} style={{ display: "flex", gap: 6, alignItems: "baseline", padding: "3px 0",
                                        borderTop: "1px solid var(--border-light)" }}>
                 <span style={{ width: 7, height: 7, borderRadius: "50%", flexShrink: 0,
-                               background: r.status === "Error" ? "#f87171" : "#22c55e" }} />
+                               background: OUTCOME_COLOURS[describeOutcome(r).tone] }} />
                 <span style={{ fontSize: 11, fontFamily: "monospace" }}>
                   {new Date(r.started_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                 </span>
@@ -1539,6 +1540,7 @@ function buildDebugReport(run: JobRun): string {
   lines.push("=== Job Run Debug Report ===");
   lines.push(`Job:      ${run.job_name}`);
   lines.push(`Status:   ${run.status}`);
+  lines.push(`Outcome:  ${describeOutcome(run).title}`);
   lines.push(`Profile:  ${run.profile_name ?? "Global"}`);
   lines.push(`Started:  ${run.started_at}`);
   lines.push(`Finished: ${run.finished_at}`);
@@ -1581,7 +1583,7 @@ function buildDebugReport(run: JobRun): string {
   return lines.join("\n");
 }
 
-function RunRow({ run }: { run: JobRun }) {
+export function RunRow({ run }: { run: JobRun }) {
   const [expanded,  setExpanded]  = useState(false);
   const [showTrace, setShowTrace] = useState(false);
   const [copied,    setCopied]    = useState(false);
@@ -1589,7 +1591,8 @@ function RunRow({ run }: { run: JobRun }) {
   const toolCount = run.trace.reduce((n, s) => n + s.tool_calls.length, 0);
   const stepCount = run.trace.length;
   const preview   = run.output.slice(0, 120) + (run.output.length > 120 ? "…" : "");
-  const isSuccess = run.status === "Success";
+  const badge     = describeOutcome(run);
+  const colour    = OUTCOME_COLOURS[badge.tone];
 
   const copyOutput = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -1611,13 +1614,11 @@ function RunRow({ run }: { run: JobRun }) {
       <div style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}
            onClick={() => setExpanded(e => !e)}>
         {/* Status badge */}
-        <span style={{
+        <span data-testid="run-outcome" data-tone={badge.tone} title={badge.title} style={{
           fontSize: 10, fontWeight: 700, padding: "2px 7px", borderRadius: 8, flexShrink: 0,
-          background: isSuccess ? "rgba(74,222,128,0.12)" : "rgba(248,113,113,0.12)",
-          color: isSuccess ? "#4ade80" : "#f87171",
-          border: `1px solid ${isSuccess ? "rgba(74,222,128,0.25)" : "rgba(248,113,113,0.25)"}`,
+          background: `${colour}1f`, color: colour, border: `1px solid ${colour}40`,
         }}>
-          {isSuccess ? "✓ OK" : "✕ Error"}
+          {badge.label}
         </span>
 
         {/* Job name */}

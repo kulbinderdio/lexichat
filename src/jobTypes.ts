@@ -97,4 +97,37 @@ export interface JobRun {
   error: string | null;
   trace: TraceStep[];
   profile_name: string | null;
+  /** How the run ended. Missing on runs saved before outcomes were recorded. */
+  outcome?: RunOutcome | null;
 }
+
+/** Mirrors `ollama::RunOutcome`. */
+export type RunOutcome =
+  | { kind: "completed" }
+  | { kind: "out_of_budget"; limit: string }
+  | { kind: "cancelled" }
+  | { kind: "blocked"; reason: string }
+  | { kind: "failed"; error: string };
+
+export type OutcomeTone = "ok" | "warn" | "stopped" | "error";
+
+/** Badge text, tone and hover text for a run. Only a finished run is green (harness item 9). */
+export function describeOutcome(run: Pick<JobRun, "status" | "outcome">): { label: string; tone: OutcomeTone; title: string } {
+  const o = run.outcome;
+  if (!o) {
+    return run.status === "Success"
+      ? { label: "✓ Finished", tone: "ok", title: "Finished" }
+      : { label: "✕ Failed", tone: "error", title: "Failed" };
+  }
+  switch (o.kind) {
+    case "completed":     return { label: "✓ Finished", tone: "ok", title: "The job finished" };
+    case "out_of_budget": return { label: "◐ Out of budget", tone: "warn", title: `Hit its ${o.limit} limit before finishing` };
+    case "cancelled":     return { label: "■ Stopped", tone: "stopped", title: "Stopped before finishing" };
+    case "blocked":       return { label: "⊘ Blocked", tone: "warn", title: o.reason };
+    case "failed":        return { label: "✕ Failed", tone: "error", title: o.error };
+  }
+}
+
+export const OUTCOME_COLOURS: Record<OutcomeTone, string> = {
+  ok: "#4ade80", warn: "#fbbf24", stopped: "#94a3b8", error: "#f87171",
+};

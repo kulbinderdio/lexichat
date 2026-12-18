@@ -1028,6 +1028,8 @@ async fn send_message(
         skills_snapshot,
     )
     .await
+    // A chat shows how it ended through its own events; the outcome matters to jobs.
+    .map(|_outcome| ())
     .map_err(|e| e.to_string())
 }
 
@@ -2614,44 +2616,8 @@ async fn run_job_now(
         .find(|j| j.id == id)
         .cloned()
         .ok_or_else(|| "Job not found".to_string())?;
-
-    // A job run: nobody can be asked for a missing key (see secrets::resolve_or_ask).
-    let (started_at, output, trace, error) =
-        secrets::IN_JOB.scope(true, jobs::execute_job(&job, &state, &app)).await;
-    let finished_at = chrono::Utc::now();
-    let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
-
-    let run = jobs::JobRun {
-        id:           uuid_v4(),
-        job_id:       job.id.clone(),
-        job_name:     job.name.clone(),
-        profile_name: job.profile_name.clone(),
-        started_at,
-        finished_at,
-        duration_ms,
-        status:       if error.is_none() { jobs::RunStatus::Success } else { jobs::RunStatus::Error },
-        output,
-        error,
-        trace,
-        _ran_at_legacy: None,
-    };
-
-    jobs::append_run(run.clone()).map_err(|e| e.to_string())?;
-
-    {
-        let mut stored = state.jobs.lock().unwrap();
-        if let Some(j) = stored.iter_mut().find(|j| j.id == id) {
-            j.last_run_at = Some(chrono::Utc::now());
-        }
-        let list = stored.clone();
-        drop(stored);
-        jobs::save_jobs(&list).map_err(|e| e.to_string())?;
-    }
-
-    use tauri::Emitter;
-    let _ = app.emit("job-run-done", &run);
-
-    Ok(run)
+    // The same path as the scheduler, so both record the same outcome (harness item 9).
+    Ok(jobs::run_scheduled_job(&app, job).await)
 }
 
 #[tauri::command]

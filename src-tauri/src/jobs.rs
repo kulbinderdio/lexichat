@@ -2,6 +2,7 @@ use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::Manager;
+use crate::ollama::RunOutcome;
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -143,6 +144,10 @@ pub struct JobRun {
     pub trace: Vec<TraceStep>,
     #[serde(default)]
     pub profile_name: Option<String>,
+    /// How the run ended (harness item 9). Absent in history saved by older versions, which only
+    /// had `status`; the panel then falls back to it.
+    #[serde(default)]
+    pub outcome: Option<crate::ollama::RunOutcome>,
     // Legacy field alias so old records still deserialise
     #[serde(default, rename = "ran_at", skip_serializing)]
     pub _ran_at_legacy: Option<DateTime<Utc>>,
@@ -417,7 +422,7 @@ pub async fn execute_job<R: tauri::Runtime>(
     job: &ScheduledJob,
     state: &crate::AppState,
     app: &tauri::AppHandle<R>,
-) -> (DateTime<Utc>, String, Vec<TraceStep>, Option<String>) {
+) -> (DateTime<Utc>, String, Vec<TraceStep>, RunOutcome) {
     use crate::ollama::{agent_loop, ToolSchema, WireMessage};
     use std::sync::Mutex;
 
@@ -644,7 +649,24 @@ pub async fn execute_job<R: tauri::Runtime>(
         }
     }
 
-    (started_at, output, trace, result.err().map(|e| e.to_string()))
+    let outcome = match result {
+        Ok(o) => o,
+        Err(e) => RunOutcome::Failed { error: e.to_string() },
+    };
+    (started_at, output, trace, outcome)
+}
+
+/// Status and error text for a run's outcome. Only a completed run is a success: a run that hit a
+/// limit, was stopped, was blocked or failed used to show green.
+pub fn status_of(outcome: &RunOutcome) -> (RunStatus, Option<String>) {
+    match outcome {
+        RunOutcome::Completed => (RunStatus::Success, None),
+        RunOutcome::OutOfBudget { limit } => (RunStatus::Error,
+            Some(format!("Ran out of budget ({limit}) before finishing."))),
+        RunOutcome::Cancelled => (RunStatus::Error, Some("Stopped before finishing.".into())),
+        RunOutcome::Blocked { reason } => (RunStatus::Error, Some(format!("Blocked: {reason}"))),
+        RunOutcome::Failed { error } => (RunStatus::Error, Some(error.clone())),
+    }
 }
 
 // ── Background scheduler ───────────────────────────────────────────────────────
@@ -704,8 +726,9 @@ pub fn spawn_scheduler<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 pub async fn run_scheduled_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job: ScheduledJob) -> JobRun {
     let state: tauri::State<crate::AppState> = app.state();
     // Inside a job nobody can be asked for a missing key (see secrets::resolve_or_ask).
-    let (started_at, output, trace, error) =
+    let (started_at, output, trace, outcome) =
         crate::secrets::IN_JOB.scope(true, execute_job(&job, &state, app)).await;
+    let (status, error) = status_of(&outcome);
     let finished_at = Utc::now();
     let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
     let run = JobRun {
@@ -716,10 +739,11 @@ pub async fn run_scheduled_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job
         started_at,
         finished_at,
         duration_ms,
-        status:      if error.is_none() { RunStatus::Success } else { RunStatus::Error },
+        status,
         output,
         error,
         trace,
+        outcome:     Some(outcome),
         _ran_at_legacy: None,
     };
     let _ = append_run(run.clone());
@@ -794,6 +818,53 @@ mod tests {
         assert!(data.path().join("job_runs.json").exists());
         assert!(super::load_runs().iter().any(|r| r.id == run.id));
         assert!(state.jobs.lock().unwrap()[0].last_run_at.is_some(), "last_run_at updated");
+    }
+
+    /// Harness item 9: a job that ran out of budget used to be recorded as a success.
+    #[tokio::test]
+    async fn reaching_a_limit_is_recorded_as_out_of_budget_not_success() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        // A model that never stops calling tools (each call distinct, so the loop breaker for
+        // identical calls doesn't fire first): a job's 25-step limit ends it.
+        let script: Vec<String> = (0..40).map(|i| crate::test_rig::ollama_tool_call(
+            "get_current_datetime", serde_json::json!({ "attempt": i }))).collect();
+        let model = crate::test_rig::scripted_ollama(script).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = crate::ollama::Backend::ollama(model.uri());
+        let mut job = test_job("Endless");
+        job.enabled_builtin_tools = vec!["get_current_datetime".into()];
+        state.jobs.lock().unwrap().push(job.clone());
+
+        let run = super::run_scheduled_job(app.handle(), job).await;
+
+        assert!(!matches!(run.status, super::RunStatus::Success), "a half-finished job must not show green");
+        assert_eq!(run.outcome, Some(RunOutcome::OutOfBudget { limit: "steps".into() }));
+        assert!(run.error.as_deref().unwrap_or("").contains("steps"), "{:?}", run.error);
+        // And it is saved that way.
+        assert_eq!(super::load_runs().iter().find(|r| r.id == run.id).unwrap().outcome, run.outcome);
+    }
+
+    /// Harness item 9: run history written before outcomes existed must still load. `load_runs`
+    /// returns an empty list on any parse error, so a careless field change would wipe it.
+    #[test]
+    fn job_history_saved_by_older_versions_still_loads() {
+        let _data = crate::test_rig::TempDataDir::new();
+        // As v2.7 wrote it: no `outcome`, plus the even older `ran_at`.
+        let old = r#"[
+          {"id":"r1","job_id":"j1","job_name":"Digest","started_at":"2026-11-01T07:00:00Z",
+           "finished_at":"2026-11-01T07:01:00Z","duration_ms":60000,"status":"Success",
+           "output":"All good.","error":null,"trace":[],"profile_name":"Work"},
+          {"id":"r0","job_id":"j1","job_name":"Digest","ran_at":"2025-01-01T07:00:00Z",
+           "started_at":"2025-01-01T07:00:00Z","finished_at":"2025-01-01T07:00:05Z",
+           "duration_ms":5000,"status":"Error","output":"","error":"HTTP 500"}
+        ]"#;
+        std::fs::write(super::runs_path(), old).unwrap();
+        let runs = super::load_runs();
+        assert_eq!(runs.len(), 2, "old history must not be wiped");
+        assert!(runs.iter().all(|r| r.outcome.is_none()));
+        assert_eq!(runs[0].output, "All good.");
     }
 
     /// Harness item 4: jobs deliberately get the wiki WITHOUT wiki_delete (see
