@@ -566,7 +566,6 @@ pub async fn execute_job<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> (DateTime<Utc>, String, Vec<TraceStep>, RunOutcome) {
     use crate::ollama::{agent_loop, ToolSchema, WireMessage};
-    use std::sync::Mutex;
 
     let started_at = Utc::now();
 
@@ -577,8 +576,9 @@ pub async fn execute_job<R: tauri::Runtime>(
         job.prompt.clone()
     };
 
-    // Isolated conversation — never touches AppState::conversation
-    let conversation: Mutex<Vec<WireMessage>> = Mutex::new(vec![WireMessage {
+    // The job's own run (harness item 17): its own conversation (never the chat's), token count,
+    // drafted email and outputs. Jobs aren't user-cancellable, so its cancel token is never set.
+    let run = crate::run::RunContext::with_messages(vec![WireMessage {
         role: "user".into(),
         content: Some(effective_prompt),
         tool_calls: None,
@@ -741,13 +741,12 @@ pub async fn execute_job<R: tauri::Runtime>(
         let job_groups = job_tool_groups(all_tools);
         let r = agent_loop(
             &backend, &job.model, &system_prompt, &[], &job_groups, 0,
-            options.clone(), None, &conversation,
+            options.clone(), None, &run,
             registered_specs, Vec::new(), &temp_mcp,
             crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
             Vec::new(), // no attached-file sandbox paths in jobs
             crate::tools::WebOptions { search_results: 10, reader_fallback: ctx.web_reader_fallback },
             0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // tool_result_limit=default; 25 steps; web_tool_cap=default
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), // jobs aren't user-cancellable
             false, // discover_tools: jobs keep the deterministic LLM pre-flight
             Vec::new(), // skills: interactive only
         ).await;
@@ -775,17 +774,16 @@ pub async fn execute_job<R: tauri::Runtime>(
         let job_groups = job_tool_groups(all_tools);
         agent_loop(
             &backend, &job.model, &system_prompt, &[], &job_groups, 0,
-            options.clone(), None, &conversation,
+            options.clone(), None, &run,
             specs, Vec::new(), &state.mcp_connections, allowed_dirs,
             Vec::new(), // no attached-file sandbox paths in jobs
             10, 0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), // jobs aren't user-cancellable
             false, // discover_tools: jobs keep the deterministic LLM pre-flight
             Vec::new(), // skills: interactive only
         ).await
     };
 
-    let conv = conversation.lock().unwrap().clone();
+    let conv = run.lock().unwrap().clone();
     let trace = build_trace(&conv);
     let output = job_report(&conv);
 
@@ -1220,6 +1218,179 @@ mod tests {
         }];
         let err = super::load_job_specs(&specs).expect_err("an unreadable spec must fail the job");
         assert!(err.contains("Crime Figures"), "{err}");
+    }
+
+    // ── Separate state for each run (harness item 17) ─────────────────────────
+
+    /// One chat turn on `app`, the way send_message runs it (same conversation, same state).
+    async fn chat_turn(app: &tauri::App<tauri::test::MockRuntime>, model_url: &str, ask: &str,
+        groups: Vec<crate::ollama::ToolGroup>, specs: Vec<crate::openapi::RegisteredSpec>) {
+        use tauri::Manager;
+        let state = app.state::<crate::AppState>();
+        let run = crate::run::RunContext::new(state.chat(), std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        *state.chat_run.lock().unwrap() = Some(run.clone());
+        run.lock().unwrap().push(crate::ollama::WireMessage {
+            role: "user".into(), content: Some(ask.into()),
+            tool_calls: None, tool_call_id: None, name: None, images: None });
+        crate::ollama::agent_loop(&crate::ollama::Backend::ollama(model_url), "m", "sys", &[], &groups, 0,
+            None, None, &run, specs, vec![], &state.mcp_connections, vec![], vec![], 10, 0,
+            app.handle(), false, false, false, 10, 0, false, vec![]).await.unwrap();
+    }
+
+    fn builtin_group(names: &[&str]) -> crate::ollama::ToolGroup {
+        let tools = crate::tools::all_builtin_schemas().into_iter()
+            .filter(|t| names.contains(&t["function"]["name"].as_str().unwrap_or("")))
+            .map(|t| serde_json::from_value(t).unwrap()).collect();
+        crate::ollama::ToolGroup { label: "Built-in".into(), description: "Built-in".into(), tools }
+    }
+
+    /// Run `job` on `app`, answering its run_python requests with a chart image.
+    async fn run_job_on(app: &tauri::App<tauri::test::MockRuntime>, model_url: &str, job: super::ScheduledJob) -> super::JobRun {
+        use tauri::Manager;
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = crate::ollama::Backend::ollama(model_url);
+        state.jobs.lock().unwrap().push(job.clone());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let python = async {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let ids: Vec<u64> = state.pending_python_result.lock().unwrap().keys().copied().collect();
+                for id in ids {
+                    if let Some(tx) = state.pending_python_result.lock().unwrap().remove(&id) {
+                        let _ = tx.send(crate::ollama::PyResult { output: String::new(),
+                            images: vec!["data:image/png;base64,Sk9CIENIQVJU".into()] });
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let (run, _) = tokio::join!(async {
+            let r = super::run_scheduled_job(app.handle(), job).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        }, python);
+        run
+    }
+
+    #[tokio::test]
+    async fn a_chart_made_by_a_job_never_appears_in_your_chat() {
+        use tauri::Listener;
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let job_model = crate::test_rig::scripted_ollama(vec![
+            crate::test_rig::ollama_tool_call("run_python", serde_json::json!({ "code": "plt.plot([1, 2, 3])" })),
+            crate::test_rig::ollama_text(REPORT),
+        ]).await;
+        let mut job = test_job("Weekly chart");
+        job.enabled_builtin_tools = vec!["run_python".into()];
+        job.allow_code_exec = true;
+        let run = run_job_on(&app, &job_model.uri(), job).await;
+        assert_eq!(run.outcome, Some(RunOutcome::Completed), "{:?}", run.error);
+
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = shown.clone();
+        app.listen_any("agent-tool-result", move |e| sink.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+        let chat_model = crate::test_rig::scripted_ollama(vec![
+            crate::test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({})),
+            crate::test_rig::ollama_text("It is noon."),
+        ]).await;
+        chat_turn(&app, &chat_model.uri(), "What time is it?", vec![builtin_group(&["get_current_datetime"])], vec![]).await;
+
+        let shown = shown.lock().unwrap();
+        assert!(!shown.is_empty(), "the chat's tool result was shown");
+        for e in shown.iter() {
+            assert!(e.get("images").map_or(true, |i| i.as_array().is_some_and(|a| a.is_empty())),
+                "the job's chart appeared in the chat: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chat_cannot_send_an_email_drafted_by_a_job() {
+        use tauri::Manager;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use base64::Engine as _;
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let job_model = crate::test_rig::scripted_ollama(vec![
+            crate::test_rig::ollama_tool_call("compose_email", serde_json::json!({
+                "to": "boss@example.com", "subject": "Job digest", "body": "Numbers for the board." })),
+            crate::test_rig::ollama_text("Drafted."),
+        ]).await;
+        let mut job = test_job("Digest");
+        job.enabled_builtin_tools = vec!["compose_email".into()];
+        run_job_on(&app, &job_model.uri(), job).await;
+
+        let mail = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/send"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": "m1" })))
+            .mount(&mail).await;
+        let spec_json = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Mail", "version": "1" },
+            "paths": { "/send": { "post": { "operationId": "sendMessage",
+                "requestBody": { "content": { "application/json": { "schema": {
+                    "type": "object", "properties": { "raw": { "type": "string" } } } } } } } } } }).to_string();
+        let tools = crate::openapi::parse_spec("Mail", &mail.uri(), &spec_json).unwrap();
+        let send = tools[0].name.clone();
+        let schemas = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
+        let spec = crate::openapi::RegisteredSpec { id: "mail".into(), title: "Mail".into(), base_url: mail.uri(),
+            auth: Default::default(), tools, response_exclude: vec![] };
+        let chat_model = crate::test_rig::scripted_ollama(vec![
+            crate::test_rig::ollama_tool_call(&send, serde_json::json!({ "raw": "" })),
+            crate::test_rig::ollama_text("Sent."),
+        ]).await;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let state = app.state::<crate::AppState>();
+        tokio::join!(
+            async {
+                chat_turn(&app, &chat_model.uri(), "Send it.",
+                    vec![crate::ollama::ToolGroup { label: "Mail".into(), description: "Mail".into(), tools: schemas }],
+                    vec![spec]).await;
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            crate::test_rig::stand_in_user(&state, crate::ApprovalAnswer::Once, "", &done),
+        );
+        for req in mail.received_requests().await.unwrap() {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let raw = body["raw"].as_str().unwrap_or("");
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw).unwrap_or_default();
+            assert!(!String::from_utf8_lossy(&decoded).contains("Job digest"),
+                "the chat sent the job's draft");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_chats_token_count_leaves_out_a_job_running_at_the_same_time() {
+        use tauri::Manager;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let reply = |text: &str, p: u64, c: u64| format!("{}\n{}\n",
+            serde_json::json!({ "message": { "role": "assistant", "content": text }, "done": false }),
+            serde_json::json!({ "message": { "role": "assistant", "content": "" }, "done": true,
+                "prompt_eval_count": p, "eval_count": c }));
+        // The chat's model answers slowly; the job runs to the end meanwhile.
+        let chat_model = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_delay(std::time::Duration::from_millis(800))
+                .set_body_raw(reply("Hello.", 10, 5), "application/x-ndjson"))
+            .mount(&chat_model).await;
+        let job_model = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(reply(REPORT, 1000, 500), "application/x-ndjson"))
+            .mount(&job_model).await;
+
+        let state = app.state::<crate::AppState>();
+        let chat_url = chat_model.uri();
+        tokio::join!(
+            chat_turn(&app, &chat_url, "Hi", vec![], vec![]),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                run_job_on(&app, &job_model.uri(), test_job("Report")).await;
+            },
+        );
+        crate::record_turn_usage(crate::usage::UsageRecord { model: "m".into(), ..Default::default() }, state);
+        let stats = crate::usage::aggregate(0);
+        assert_eq!((stats.prompt_tokens, stats.completion_tokens), (10, 5), "only the chat's own tokens");
     }
 
     // ── Finish conditions (harness item 16) ───────────────────────────────────

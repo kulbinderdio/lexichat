@@ -17,6 +17,7 @@ mod snapshots;
 mod secrets;
 mod net;
 mod store;
+mod run;
 #[cfg(test)]
 mod test_rig;
 
@@ -33,7 +34,15 @@ use mcp::{MCPServerConfig, MCPConnection, AuthConfig};
 pub struct AppState {
     /// Active inference backend (Ollama or an OpenAI-compatible endpoint) + its base URL/key.
     pub backend:              Mutex<ollama::Backend>,
-    pub conversation:         Mutex<Vec<ollama::WireMessage>>,
+    /// The current chat's history. A run holds its own handle to the conversation it started in;
+    /// New chat and opening a saved chat swap in a fresh one, so a reply still finishing writes
+    /// into the old conversation, not the new one (harness item 17).
+    pub conversation:         Mutex<run::Conversation>,
+    /// The latest chat run: its token count goes into the usage record, and code mode falls back
+    /// to it when a script doesn't say which run it belongs to.
+    pub chat_run:             Mutex<Option<std::sync::Arc<run::RunContext>>>,
+    /// Runs the webview may call back into (code mode), by id.
+    pub runs:                 run::RunRegistry,
     pub openapi_specs:        Mutex<Vec<RegisteredSpec>>,
     pub sparql_endpoints:     Mutex<Vec<RegisteredSparqlEndpoint>>,
     pub mcp_servers:          Mutex<Vec<MCPServerConfig>>,
@@ -46,10 +55,6 @@ pub struct AppState {
     pub jobs:                 Mutex<Vec<jobs::ScheduledJob>>,
     pub job_runs:             Mutex<Vec<jobs::JobRun>>,
     pub tray:                 Mutex<Option<tauri::tray::TrayIcon<tauri::Wry>>>,
-    /// Stores the last compose_email result during silent job runs so the
-    /// subsequent sendmessage call can retrieve it without the model needing
-    /// to pass the full base64 string through its context window.
-    pub pending_email_raw:    Mutex<Option<String>>,
     /// The "Run every Python script without asking" setting (seeded by the frontend at startup).
     /// Approving one script no longer sets this: each script asks (harness item 5).
     pub code_exec_unlocked:   Mutex<bool>,
@@ -75,29 +80,11 @@ pub struct AppState {
     pub pending_python_result: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<ollama::PyResult>>>,
     /// Monotonic id source for `run_python` requests.
     pub python_request_seq: std::sync::atomic::AtomicU64,
-    /// Scratch slot: an MCP-App UI payload stashed by dispatch_tool for the agent
-    /// loop to attach to the next `agent-tool-result` event.
-    pub pending_tool_ui: Mutex<Option<ollama::ToolUiPayload>>,
-    /// Base64 image `data:` URLs from the last tool result, rendered inline regardless of the
-    /// MCP-App/approval flow. Taken by the agent loop when it emits the tool-result event.
-    pub pending_tool_images: Mutex<Vec<String>>,
-    /// Caption for the images in `pending_tool_images` — currently the image model that produced
-    /// them, shown under the picture so it is clear which model made it. Consumed with the images.
-    pub pending_image_note: Mutex<Option<String>>,
-    /// Model-authored HTML artifact (from `create_artifact`) stashed by dispatch for the agent
-    /// loop to attach to the next tool-result event (rendered inline in a sandboxed iframe).
-    pub pending_artifact: Mutex<Option<ollama::ArtifactPayload>>,
     /// Local image-generation settings (sd.cpp binary + model paths + defaults), pushed from the
     /// frontend. Read by dispatch when the model calls `generate_image`.
     pub image_gen_config: Mutex<image_gen::ImageGenConfig>,
     /// Set true to cancel an in-flight model download.
     pub image_model_download_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// Token accumulator for the current turn (prompt, completion), summed across the turn's model
-    /// calls by the stream parser and read back by the agent loop when it writes the usage record.
-    pub turn_tokens: Mutex<(u64, u64)>,
-    /// Count of images generated this turn — gives each a stable name (generated_image_N.png) the
-    /// model can reference in run_python / a deck. Reset at the start of the agent loop.
-    pub turn_image_count: Mutex<u32>,
     /// User-brushed edit masks for this turn's attached images: (image basename → mask PNG bytes,
     /// white = edit). Set by `send_message` from the frontend; read by the generate_image dispatch
     /// so "edit the part I painted" inpaints exactly that region. Overwritten each send.
@@ -126,21 +113,10 @@ pub struct AppState {
     /// configured. Stashed (name, bytes) while the user is asked to add a folder; written by
     /// `save_pending_outputs`. We never write outside the sandbox.
     pub pending_output_files: Mutex<Vec<(String, Vec<u8>)>>,
-    /// Whether the active run's profile allows code (`run_python`) to call registered tools via
-    /// `call_tool` (code-mode). Set at `send_message` start. Off unless the profile opts in.
-    pub code_tools_allowed: Mutex<bool>,
     /// Capture the verbatim context in the debug panel as well as its sizes. Off by default: a long
     /// research turn would hold tens of MB of history in the renderer, and it puts every tool result
     /// and file the run touched on screen.
     pub debug_full_context: Mutex<bool>,
-    /// Built-in tool names the active run may call from code (the profile's enabled built-ins,
-    /// minus run_python itself). Used to gate `call_tool_from_code`.
-    pub run_callable_builtins: Mutex<std::collections::HashSet<String>>,
-    /// Every tool name the current chat run was given (built-ins, OpenAPI, SPARQL, and MCP tools
-    /// minus the ones the profile switched off). Code mode may only list and call these.
-    pub run_tool_names: Mutex<std::collections::HashSet<String>>,
-    /// The current chat's web settings, for tools called from code mode (harness item 15).
-    pub run_web: Mutex<tools::WebOptions>,
     /// Dev control server (debug builds): in-flight `/dev/run` requests, keyed by id. The server
     /// parks a oneshot here and the frontend resolves it via `dev_control_report` with the trace.
     pub pending_dev_run: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<serde_json::Value>>>,
@@ -165,7 +141,9 @@ impl Default for AppState {
         skills::seed_builtin_skills();
         Self {
             backend:         Mutex::new(ollama::Backend::ollama("http://localhost:11434")),
-            conversation:    Mutex::new(Vec::new()),
+            conversation:    Mutex::new(run::new_conversation(Vec::new())),
+            chat_run:        Mutex::new(None),
+            runs:            run::RunRegistry::default(),
             openapi_specs:   Mutex::new(Vec::new()),
             sparql_endpoints: Mutex::new(Vec::new()),
             mcp_servers:     Mutex::new(Vec::new()),
@@ -176,7 +154,6 @@ impl Default for AppState {
             jobs:            Mutex::new(jobs::load_jobs()),
             job_runs:        Mutex::new(jobs::load_runs()),
             tray:            Mutex::new(None),
-            pending_email_raw: Mutex::new(None),
             code_exec_unlocked: Mutex::new(false),
             pending_approvals: Mutex::new(HashMap::new()),
             approval_seq: std::sync::atomic::AtomicU64::new(1),
@@ -186,14 +163,8 @@ impl Default for AppState {
             run_allowed_hosts: Mutex::new(std::collections::HashSet::new()),
             pending_python_result: Mutex::new(HashMap::new()),
             python_request_seq: std::sync::atomic::AtomicU64::new(0),
-            pending_tool_ui: Mutex::new(None),
-            pending_tool_images: Mutex::new(Vec::new()),
-            pending_image_note: Mutex::new(None),
-            pending_artifact: Mutex::new(None),
             image_gen_config: Mutex::new(image_gen::ImageGenConfig::default()),
             image_model_download_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            turn_tokens: Mutex::new((0, 0)),
-            turn_image_count: Mutex::new(0),
             attachment_masks: Mutex::new(Vec::new()),
             sys: Mutex::new(sysinfo::System::new()),
             apps_allowed: Mutex::new(std::collections::HashSet::new()),
@@ -201,11 +172,7 @@ impl Default for AppState {
             active_conversation_id: Mutex::new(None),
             cancel: std::sync::Mutex::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
             pending_output_files: Mutex::new(Vec::new()),
-            code_tools_allowed: Mutex::new(false),
             debug_full_context: Mutex::new(false),
-            run_callable_builtins: Mutex::new(std::collections::HashSet::new()),
-            run_tool_names: Mutex::new(std::collections::HashSet::new()),
-            run_web: Mutex::new(tools::WebOptions::from(10)),
             pending_dev_run: Mutex::new(HashMap::new()),
             dev_run_seq: std::sync::atomic::AtomicU64::new(0),
         }
@@ -357,12 +324,31 @@ async fn set_backend(args: BackendArgs, state: State<'_, AppState>) -> Result<()
     Ok(())
 }
 
+impl AppState {
+    /// The current chat's conversation handle.
+    pub fn chat(&self) -> run::Conversation {
+        self.conversation.lock().unwrap().clone()
+    }
+
+    /// A copy of the current chat's history.
+    pub fn chat_history(&self) -> Vec<ollama::WireMessage> {
+        self.chat().lock().unwrap().clone()
+    }
+
+    /// Start a fresh chat history; a run still writing keeps the old one.
+    pub fn replace_chat(&self, messages: Vec<ollama::WireMessage>) {
+        *self.conversation.lock().unwrap() = run::new_conversation(messages);
+    }
+}
+
 #[tauri::command]
 async fn reset_conversation(state: State<'_, AppState>) -> Result<(), String> {
     // Cancel any in-flight run so its late events (e.g. a slow run_python) can't bleed into the
     // fresh chat. This cancels the CURRENT run's token; the next send_message installs its own.
     state.cancel.lock().unwrap().store(true, std::sync::atomic::Ordering::SeqCst);
-    state.conversation.lock().unwrap().clear();
+    // A fresh history, not a cleared one: the run being stopped keeps its own handle, so anything
+    // it still writes lands in the old conversation (harness item 17).
+    state.replace_chat(Vec::new());
     *state.active_conversation_id.lock().unwrap() = None;
     // New chat: no untrusted text in the history any more (harness item 8).
     state.chat_tainted.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -453,7 +439,7 @@ fn save_active_conversation(
     args: SaveConversationArgs,
     state: State<'_, AppState>,
 ) -> Result<history::ConversationMeta, String> {
-    let wire = state.conversation.lock().unwrap().clone();
+    let wire = state.chat_history();
     if wire.is_empty() {
         return Err("no conversation to save".into());
     }
@@ -575,7 +561,7 @@ fn load_conversation(
         .any(|m| m.role == "tool" && m.name.as_deref().is_some_and(policy::untrusted_result_name));
     state.chat_tainted.store(tainted, std::sync::atomic::Ordering::SeqCst);
     let (attachments, missing_attachments) = history::split_attachments(&conv.attachments);
-    *state.conversation.lock().unwrap() = conv.wire;
+    state.replace_chat(conv.wire);
     *state.active_conversation_id.lock().unwrap() = Some(args.id);
     Ok(LoadedConversation { display: conv.display, attachments, missing_attachments })
 }
@@ -586,7 +572,7 @@ fn load_conversation(
 /// `user` messages to the wire that never appear in the display.
 #[tauri::command]
 fn conversation_len(state: State<'_, AppState>) -> usize {
-    state.conversation.lock().unwrap().len()
+    state.chat().lock().unwrap().len()
 }
 
 #[derive(Deserialize)]
@@ -597,7 +583,8 @@ pub struct TruncateArgs { pub len: usize }
 /// exactly the right point with full-fidelity history (real tool calls and results) before it.
 #[tauri::command]
 fn truncate_conversation(args: TruncateArgs, state: State<'_, AppState>) -> Result<(), String> {
-    let mut conv = state.conversation.lock().unwrap();
+    let chat = state.chat();
+    let mut conv = chat.lock().unwrap();
     if args.len <= conv.len() { conv.truncate(args.len); }
     Ok(())
 }
@@ -768,6 +755,15 @@ async fn send_message(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<(), String> {
+    chat_turn(args, &state, &app).await
+}
+
+/// One chat turn (send_message), for any runtime so tests can drive it.
+async fn chat_turn<R: tauri::Runtime>(
+    args: SendMessageArgs,
+    state: &AppState,
+    app: &AppHandle<R>,
+) -> Result<(), String> {
     // Route to the server this model belongs to (sent by the frontend). Fall back to the active
     // default backend when the caller didn't specify one (e.g. legacy callers).
     // The model server's key may live in the keychain; ask for it here if it can't be read, so the
@@ -786,9 +782,12 @@ async fn send_message(
     let cancel = supersede_run(&state.cancel);
     // "Allow this site for this run" answers belong to the run that gave them.
     state.run_allowed_hosts.lock().unwrap().clear();
-    // Reset the per-turn token accumulator (the stream parser sums into it; the frontend reads it
-    // back via record_turn_usage when the turn ends).
-    *state.turn_tokens.lock().unwrap() = (0, 0);
+    // This run's own state (harness item 17): the conversation it starts in, its cancel token, and
+    // its token count (the stream parser sums into it; record_turn_usage reads it when the turn
+    // ends). A job running meanwhile has its own.
+    let run = run::RunContext::new(state.chat(), cancel);
+    state.runs.register(&run);
+    *state.chat_run.lock().unwrap() = Some(run.clone());
 
     // Stash any user-brushed edit masks, keyed by the attached image's basename, so the
     // generate_image dispatch can inpaint exactly the painted region. Aligned to image_paths.
@@ -820,7 +819,7 @@ async fn send_message(
             if encoded.is_empty() { None } else { Some(encoded) }
         };
 
-        let mut conv = state.conversation.lock().unwrap();
+        let mut conv = run.lock().unwrap();
         conv.push(ollama::WireMessage {
             role: "user".into(),
             content: Some(args.message.clone()),
@@ -836,12 +835,15 @@ async fn send_message(
 
     // Code-mode: record whether this run's profile lets code call tools, and which built-ins are
     // callable from code (enabled built-ins minus run_python, to prevent code re-entering itself).
-    *state.code_tools_allowed.lock().unwrap() = args.allow_code_tools;
     *state.debug_full_context.lock().unwrap() = args.debug_full_context;
-    *state.run_callable_builtins.lock().unwrap() = builtin_tools.iter()
-        .map(|t| t.function.name.clone())
-        .filter(|n| n != "run_python" && n != "find_tools")
-        .collect();
+    {
+        let mut code = run.code.lock().unwrap();
+        code.allowed = args.allow_code_tools;
+        code.builtins = builtin_tools.iter()
+            .map(|t| t.function.name.clone())
+            .filter(|n| n != "run_python" && n != "find_tools")
+            .collect();
+    }
 
     // The wiki tools are one workflow, not independent tools: the system prompt requires a
     // wiki_search before every write and a wiki_append to log.md after it. Per-step selection
@@ -961,11 +963,14 @@ async fn send_message(
     // Code mode may list and call only what this run was given (harness item 4) — before, it
     // offered every tool of every connected MCP server, including ones the profile switched off.
     let web = tools::WebOptions { search_results: args.web_search_results, reader_fallback: args.web_reader_fallback };
-    *state.run_web.lock().unwrap() = web;
-    *state.run_tool_names.lock().unwrap() = always_tools.iter()
-        .chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
-        .map(|t| t.function.name.clone())
-        .collect();
+    {
+        let mut code = run.code.lock().unwrap();
+        code.web = web;
+        code.tool_names = always_tools.iter()
+            .chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
+            .map(|t| t.function.name.clone())
+            .collect();
+    }
 
     let specs_snapshot: Vec<openapi::RegisteredSpec> = state.openapi_specs.lock().unwrap().clone();
     let sparql_snapshot: Vec<sparql::RegisteredSparqlEndpoint> = state.sparql_endpoints.lock().unwrap().clone();
@@ -1015,7 +1020,7 @@ async fn send_message(
         args.max_tools.unwrap_or(0),
         options,
         args.keep_alive.clone(),
-        &state.conversation,
+        &run,
         specs_snapshot,
         sparql_snapshot,
         &state.mcp_connections,
@@ -1041,7 +1046,6 @@ async fn send_message(
         args.verify_before_done, // verify-before-done: per-profile opt-in
         if args.max_steps == 0 { usize::MAX } else { args.max_steps.max(1) }, // 0 = no limit; else uncapped (loop guards still stop runaways)
         args.web_tool_cap.unwrap_or(0), // 0 → default web-tool cap
-        cancel,
         true, // discover_tools: interactive chat uses find_tools discovery for large tool sets
         skills_snapshot,
     )
@@ -1223,7 +1227,10 @@ fn get_usage_stats(args: UsageStatsArgs) -> usage::UsageStats {
 #[tauri::command]
 fn record_turn_usage(args: usage::UsageRecord, state: State<'_, AppState>) {
     let mut rec = args;
-    let (p, c) = { let mut t = state.turn_tokens.lock().unwrap(); let v = *t; *t = (0, 0); v };
+    // The latest chat run's own count — a job running at the same time has its own (harness item 17).
+    let (p, c) = state.chat_run.lock().unwrap().as_ref()
+        .map(|r| std::mem::take(&mut *r.tokens.lock().unwrap()))
+        .unwrap_or((0, 0));
     rec.prompt_tokens = p;
     rec.completion_tokens = c;
     usage::append(&rec);
@@ -1443,6 +1450,10 @@ struct CallToolFromCodeArgs {
     name: String,
     #[serde(default)]
     args: serde_json::Value,
+    /// The run whose script is calling (sent with the run-python request, harness item 17).
+    /// Absent from an older frontend: the current chat run.
+    #[serde(default)]
+    run_id: Option<u64>,
 }
 
 /// (name, description, parameters-schema) of every enabled external tool (OpenAPI + SPARQL),
@@ -1487,8 +1498,17 @@ async fn code_mode_call<R: tauri::Runtime>(
     if call.name == "__echo__" {
         return Ok(serde_json::json!({ "echo": call.args }));
     }
+    // The run the script belongs to: its permissions, not another run's (harness item 17).
+    let run = match call.run_id {
+        Some(id) => state.runs.find(id),
+        None => state.chat_run.lock().unwrap().clone(),
+    }.ok_or("The run this script belongs to has ended.")?;
+    let (allowed, builtins, run_tools, web) = {
+        let code = run.code.lock().unwrap();
+        (code.allowed, code.builtins.clone(), code.tool_names.clone(), code.web)
+    };
     // Gate 1: the profile must allow code to call tools.
-    if !*state.code_tools_allowed.lock().unwrap() {
+    if !allowed {
         return Err("This profile does not allow code to call tools. Enable \"Allow code to call \
                     tools\" in the profile to use call_tool().".into());
     }
@@ -1496,9 +1516,9 @@ async fn code_mode_call<R: tauri::Runtime>(
     let specs = state.openapi_specs.lock().unwrap().clone();
     let sparql = state.sparql_endpoints.lock().unwrap().clone();
     let allowed_dirs = state.file_tool_dirs();
-    let builtins = state.run_callable_builtins.lock().unwrap().clone();
+
     // Only tools this run was given (see `run_tool_names`): connected is not the same as enabled.
-    let run_tools = state.run_tool_names.lock().unwrap().clone();
+
     let mut ext = external_tool_catalog(&specs, &sparql);
     // MCP tools (name + description + input schema) from the active connections.
     let mcp: Vec<(String, String, serde_json::Value)> = state.mcp_connections.lock().await.values()
@@ -1522,10 +1542,10 @@ async fn code_mode_call<R: tauri::Runtime>(
         return Err(format!("Tool '{}' is not available. Call list_tools() to see callable tools.", call.name));
     }
 
-    let web = *state.run_web.lock().unwrap();
+
     let result = ollama::call_one_tool(
         &call.name, &call.args, &specs, &sparql, &state.mcp_connections,
-        &allowed_dirs, &[], web, app,
+        &allowed_dirs, &[], web, &run, app,
     ).await;
 
     // Hard size cap to protect worker memory.
@@ -3045,6 +3065,33 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+    /// Harness item 17: New chat during a reply used to clear the history, and then the stopped
+    /// reply wrote its partial text into the new chat.
+    #[tokio::test]
+    async fn starting_a_new_chat_during_a_reply_leaves_the_new_history_empty() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        // A model that sends "Partial" and then keeps generating.
+        let (model_url, requests) = crate::test_rig::scripted_ollama_then_stall(vec![]).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let args: super::SendMessageArgs = serde_json::from_value(serde_json::json!({
+            "model": "m", "message": "Tell me a long story.", "system_prompt": "sys", "tools": [],
+            "base_url": model_url, "provider": "ollama", "disabled_mcp_tools": [],
+        })).unwrap();
+        let reply = tokio::spawn({
+            let handle = app.handle().clone();
+            async move { super::chat_turn(args, &handle.state::<super::AppState>(), &handle).await }
+        });
+        // Wait until the reply is streaming, then press New chat.
+        while requests.load(SeqCst) == 0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        super::reset_conversation(app.state()).await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), reply).await.expect("the reply ends");
+        let history = app.state::<super::AppState>().chat_history();
+        assert!(history.is_empty(), "the new chat's history: {:?}",
+            history.iter().map(|m| (m.role.clone(), m.content.clone())).collect::<Vec<_>>());
+    }
+
     /// Harness item 5: approving a script approves that script, not what it does. A delete it
     /// asks for through call_tool() goes through the same approval as one the model asks for.
     #[tokio::test]
@@ -3059,16 +3106,22 @@ mod tests {
         let app = crate::test_rig::mock_app_with_state();
         let state = app.state::<super::AppState>();
         *state.allowed_dirs.lock().unwrap() = vec![base.to_string_lossy().to_string()];
-        *state.code_tools_allowed.lock().unwrap() = true;
-        *state.run_tool_names.lock().unwrap() = ["delete_file".to_string()].into_iter().collect();
-        *state.run_callable_builtins.lock().unwrap() = ["delete_file".to_string()].into_iter().collect();
+        let run = crate::run::RunContext::with_messages(vec![]);
+        {
+            let mut code = run.code.lock().unwrap();
+            code.allowed = true;
+            code.tool_names = ["delete_file".to_string()].into_iter().collect();
+            code.builtins = ["delete_file".to_string()].into_iter().collect();
+        }
+        state.runs.register(&run);
         // Even with "run every Python script without asking" on.
         *state.code_exec_unlocked.lock().unwrap() = true;
 
         let done = AtomicBool::new(false);
         let call = async {
             let r = super::code_mode_call(&state, app.handle(), super::CallToolFromCodeArgs {
-                name: "delete_file".into(), args: serde_json::json!({ "path": file.to_string_lossy() }) }).await;
+                name: "delete_file".into(), args: serde_json::json!({ "path": file.to_string_lossy() }),
+                run_id: Some(run.id) }).await;
             done.store(true, SeqCst);
             r
         };
@@ -3105,10 +3158,16 @@ mod tests {
         let app = crate::test_rig::mock_app_with_state();
         let state = app.state::<super::AppState>();
         state.mcp_connections.lock().await.insert("stub".into(), conn);
-        *state.code_tools_allowed.lock().unwrap() = true;
         // What send_message records for a run whose profile has stub_report_env switched off.
-        *state.run_tool_names.lock().unwrap() = ["stub_echo".to_string()].into_iter().collect();
-        let call = |name: &str, args: serde_json::Value| super::CallToolFromCodeArgs { name: name.into(), args };
+        let run = crate::run::RunContext::with_messages(vec![]);
+        {
+            let mut code = run.code.lock().unwrap();
+            code.allowed = true;
+            code.tool_names = ["stub_echo".to_string()].into_iter().collect();
+        }
+        // An older frontend sends no run id: the current chat run is used.
+        *state.chat_run.lock().unwrap() = Some(run.clone());
+        let call = |name: &str, args: serde_json::Value| super::CallToolFromCodeArgs { name: name.into(), args, run_id: None };
 
         let off = super::code_mode_call(&state, app.handle(), call("stub_report_env", serde_json::json!({}))).await;
         assert!(off.is_err(), "a switched-off MCP tool must be refused: {off:?}");

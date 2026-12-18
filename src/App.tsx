@@ -2819,8 +2819,8 @@ export default function App() {
 
     // run_python execution: the backend hands us code + staged files; run them in the Pyodide
     // worker (WASM CPython in the webview) and send the result back.
-    listen<{ request_id: number; code: string; files: PyFile[]; reset?: boolean }>("run-python-request", async e => {
-      const res = await runPython(e.payload.code, e.payload.files ?? [], e.payload.reset !== false);
+    listen<{ request_id: number; run_id?: number; code: string; files: PyFile[]; reset?: boolean }>("run-python-request", async e => {
+      const res = await runPython(e.payload.code, e.payload.files ?? [], e.payload.reset !== false, e.payload.run_id ?? null);
       // Anything staged to /work/artifacts stays HERE, keyed by name, for {{data:name}} in a later
       // create_artifact call this turn. Only the names go on to the backend (and so to the model) —
       // shipping the content would reintroduce exactly the context bloat this avoids.

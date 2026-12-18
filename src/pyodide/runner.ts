@@ -36,6 +36,9 @@ const pending = new Map<number, (r: PyResult) => void>();
 // an API. Reset at the start of each run.
 const MAX_TOOL_CALLS_PER_RUN = 200;
 let toolCallsRemaining = 0;
+// The backend run the current script belongs to (harness item 17), sent back with each call_tool
+// so code mode uses that run's permissions. One script runs at a time in the worker.
+let currentRunId: number | null = null;
 
 // Observability (dev control): a log of code-mode tool calls, drained by the harness after a run.
 let codeToolLog: { name: string; ok: boolean }[] = [];
@@ -57,7 +60,7 @@ async function handleCallTool(msg: { callId: number; name: string; args: string 
   try {
     let parsedArgs: unknown = {};
     try { parsedArgs = msg.args ? JSON.parse(msg.args) : {}; } catch { parsedArgs = {}; }
-    const result = await invoke("call_tool_from_code", { call: { name, args: parsedArgs } });
+    const result = await invoke("call_tool_from_code", { call: { name, args: parsedArgs, run_id: currentRunId } });
     codeToolLog.push({ name, ok: true });
     worker.postMessage({ type: "call-tool-result", callId, result: JSON.stringify(result) });
   } catch (e) {
@@ -133,8 +136,9 @@ export function abortPyodideRun(): void {
 /** Execute Python in the sandbox with a staged workspace. Never rejects — errors come back on `.error`. */
 // `reset` (default true) wipes the /work workspace before running. The agent loop passes false for
 // run_python calls after the first in a turn, so files written earlier in the turn persist.
-export async function runPython(code: string, files: PyFile[], reset = true): Promise<PyResult> {
+export async function runPython(code: string, files: PyFile[], reset = true, runId: number | null = null): Promise<PyResult> {
   await ensureWorker();
+  currentRunId = runId;
   if (loadError || !worker) {
     return { output: "", images: [], outFiles: [], dataFiles: [], error: loadError ?? "Pyodide worker unavailable." };
   }

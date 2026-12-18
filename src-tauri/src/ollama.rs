@@ -577,6 +577,8 @@ fn parse_ollama_line<R: tauri::Runtime>(
     tool_calls: &mut Vec<WireToolCall>,
     app: &AppHandle<R>,
     silent: bool,
+    // The run's token counter (harness item 17); None when no one is counting.
+    tokens: Option<&std::sync::Mutex<(u64, u64)>>,
 ) -> anyhow::Result<()> {
     let v: serde_json::Value = match serde_json::from_str(line) { Ok(v) => v, Err(_) => return Ok(()) };
     if let Some(err) = v["error"].as_str() { return Err(anyhow::anyhow!("{err}")); }
@@ -601,8 +603,8 @@ fn parse_ollama_line<R: tauri::Runtime>(
         let p = v["prompt_eval_count"].as_u64().unwrap_or(0);
         let c = v["eval_count"].as_u64().unwrap_or(0);
         if p > 0 || c > 0 {
-            if let Some(s) = app.try_state::<crate::AppState>() {
-                let mut t = s.turn_tokens.lock().unwrap();
+            if let Some(t) = tokens {
+                let mut t = t.lock().unwrap();
                 t.0 += p; t.1 += c;
             }
         }
@@ -618,6 +620,7 @@ fn parse_openai_line<R: tauri::Runtime>(
     calls: &mut Vec<OaiPartialCall>,
     app: &AppHandle<R>,
     silent: bool,
+    tokens: Option<&std::sync::Mutex<(u64, u64)>>,
 ) -> anyhow::Result<()> {
     let data = match line.strip_prefix("data:") { Some(d) => d.trim(), None => return Ok(()) };
     if data == "[DONE]" { return Ok(()); }
@@ -654,8 +657,8 @@ fn parse_openai_line<R: tauri::Runtime>(
         let p = u["prompt_tokens"].as_u64().unwrap_or(0);
         let c = u["completion_tokens"].as_u64().unwrap_or(0);
         if p > 0 || c > 0 {
-            if let Some(s) = app.try_state::<crate::AppState>() {
-                let mut t = s.turn_tokens.lock().unwrap();
+            if let Some(t) = tokens {
+                let mut t = t.lock().unwrap();
                 t.0 += p; t.1 += c;
             }
         }
@@ -851,6 +854,8 @@ async fn stream_chat<R: tauri::Runtime>(
     app: &AppHandle<R>,
     silent: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    // The run's token counter (harness item 17).
+    tokens: Option<&std::sync::Mutex<(u64, u64)>>,
     // Hard stop for this turn. Checked per chunk, because the step-level budget in
     // `agent_loop` cannot fire while a single response is still streaming.
     deadline: Option<std::time::Instant>,
@@ -959,9 +964,9 @@ async fn stream_chat<R: tauri::Runtime>(
             let line = line.trim();
             if line.is_empty() { continue; }
             if openai {
-                parse_openai_line(line, &mut full_text, &mut oai_calls, app, silent)?;
+                parse_openai_line(line, &mut full_text, &mut oai_calls, app, silent, tokens)?;
             } else {
-                parse_ollama_line(line, &mut full_text, &mut tool_calls, app, silent)?;
+                parse_ollama_line(line, &mut full_text, &mut tool_calls, app, silent, tokens)?;
             }
         }
     }
@@ -1480,6 +1485,7 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     keep_alive: Option<&str>,
     app: &AppHandle<R>,
     cancel: &std::sync::atomic::AtomicBool,
+    tokens: Option<&std::sync::Mutex<(u64, u64)>>,
     turn_deadline: std::time::Instant,
 ) -> bool {
     {
@@ -1514,7 +1520,7 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     let deadline = turn_deadline.max(std::time::Instant::now()
         + std::time::Duration::from_secs(FINAL_ANSWER_GRACE_SECS));
     let text = match stream_chat(backend, model, &wire, &no_tools, options, keep_alive, app, false,
-                                 Some(cancel), Some(deadline)).await {
+                                 Some(cancel), tokens, Some(deadline)).await {
         Ok((text, _, _)) => text,
         Err(_) => String::new(),
     };
@@ -1731,7 +1737,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
     tool_cap: usize,
     options: Option<ChatOptions>,
     keep_alive: Option<String>,
-    conversation: &Mutex<Vec<WireMessage>>,
+    // This run's own state: its conversation, cancel token, token count and what its tool calls
+    // left to show (harness item 17).
+    run: &crate::run::RunContext,
     openapi_specs: Vec<RegisteredSpec>,
     sparql_endpoints: Vec<RegisteredSparqlEndpoint>,
     mcp_connections: &tokio::sync::Mutex<HashMap<String, MCPConnection>>,
@@ -1756,7 +1764,6 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // research/scraping profiles that legitimately fetch many pages.
     web_tool_cap: usize,
     // Set by the Stop button; checked between steps and while streaming to abort the run.
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // Discovery mode: when there are many tools, expose only built-ins + `find_tools` and let the
     // model load specialized tools on demand, instead of the LLM pre-flight. Jobs pass false.
     discover_tools: bool,
@@ -1765,6 +1772,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
     skills: Vec<crate::skills::RegisteredSkill>,
 ) -> anyhow::Result<RunOutcome> {
     let web: crate::tools::WebOptions = web.into();
+    let conversation: &Mutex<Vec<WireMessage>> = &run.conversation;
+    let cancel = run.cancel.clone();
     use std::sync::atomic::Ordering;
     let run_start = std::time::Instant::now();
     // Unique id for this agent-loop invocation — stamped on every debug event so the trace groups
@@ -1773,11 +1782,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     let run_id = DEBUG_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     // Read the turn's cumulative (prompt, completion) token counts (accumulated by the stream parser
     // into AppState). Used for per-step deltas and the per-run total shown in the DebugPanel.
-    let read_tokens = || -> (u64, u64) {
-        app.try_state::<crate::AppState>()
-            .map(|s| *s.turn_tokens.lock().unwrap())
-            .unwrap_or((0, 0))
-    };
+    let read_tokens = || -> (u64, u64) { run.tokens() };
     // Emit debug-run-done with the run id + running token totals (no-op for silent job runs).
     let emit_run_done = |error: Option<String>| {
         if silent { return; }
@@ -1855,7 +1860,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // lines up with {{figure:N}}. We deliberately do NOT delete previous turns' generated images
         // — they persist (cleaned by the 6h TTL above) so a follow-up turn ("now build the deck")
         // can still read /work/data/generated_image_N.png to embed them into a .pptx.
-        if let Some(s) = app.try_state::<crate::AppState>() { *s.turn_image_count.lock().unwrap() = 0; }
+        *run.image_count.lock().unwrap() = 0;
         let _ = std::fs::remove_dir_all(&skill_staging); // clear any resources from a previous run
         let _ = std::fs::create_dir_all(&skill_staging);
         let mut v = sandbox_paths.clone();
@@ -2037,7 +2042,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             if !silent {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
-                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
+                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
                 }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
@@ -2200,7 +2205,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // persistent failure (or any other error) ends the run.
         let mut attempt = 0usize;
         let (full_text, tool_calls, stream_cut) = loop {
-            match stream_chat(backend, model, &wire, &tools, options.as_ref(), keep_alive.as_deref(), app, silent, Some(cancel.as_ref()),
+            match stream_chat(backend, model, &wire, &tools, options.as_ref(), keep_alive.as_deref(), app, silent, Some(cancel.as_ref()), Some(&run.tokens),
                               Some(run_start + std::time::Duration::from_secs(TURN_WALL_BUDGET_SECS))).await {
                 Ok(v) => break v,
                 Err(e) if attempt < MALFORMED_TOOL_CALL_RETRIES
@@ -2359,7 +2364,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 if !streamed_text {
                     if any_tool_ran {
                         ensure_final_answer(backend, model, system_prompt, conversation,
-                            options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
+                            options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
                     } else {
                         let _ = app.emit("agent-token", TokenEvent { delta: EMPTY_RUN_MESSAGE.into() });
                     }
@@ -2404,7 +2409,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             if !silent {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
-                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
+                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
                 }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
@@ -2629,7 +2634,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 // Dropping the call is safe — MCP replies are read by a background task, and an
                 // HTTP request is simply abandoned.
                 (None, None) => tokio::select! {
-                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, silent, python_reset, asker, app) => r,
+                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, silent, python_reset, asker, run, app) => r,
                     _ = stop_pressed(&cancel) => String::new(),
                 },
             };
@@ -2690,15 +2695,10 @@ pub async fn agent_loop<R: tauri::Runtime>(
 
             // An MCP-App UI payload, inline images, and/or a model-authored artifact may have been
             // stashed by dispatch_tool.
+            // Taken every step, so nothing carries over to the next result; a job shows none of it.
+            let outputs = run.take_outputs();
             let (ui, images, artifact, image_note) = if !silent {
-                app.try_state::<crate::AppState>()
-                    .map(|s| (
-                        s.pending_tool_ui.lock().unwrap().take(),
-                        std::mem::take(&mut *s.pending_tool_images.lock().unwrap()),
-                        s.pending_artifact.lock().unwrap().take(),
-                        s.pending_image_note.lock().unwrap().take(),
-                    ))
-                    .unwrap_or((None, Vec::new(), None, None))
+                (outputs.tool_ui, outputs.images, outputs.artifact, outputs.image_note)
             } else { (None, Vec::new(), None, None) };
             let had_media = ui.is_some() || !images.is_empty() || artifact.is_some();
             // A deliverable artifact was produced — arm the post-artifact budget so the model wraps
@@ -2810,7 +2810,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // so the user gets the report rather than a blank window.
         if !streamed_text {
             ensure_final_answer(backend, model, system_prompt, conversation,
-                options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
+                options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
         }
         if stopped() {
             let _ = app.emit("agent-done", DoneEvent { error: None });
@@ -2837,13 +2837,15 @@ pub async fn call_one_tool<R: tauri::Runtime>(
     allowed_dirs: &[String],
     sandbox_paths: &[String],
     web: impl Into<crate::tools::WebOptions>,
+    // The run whose script made the call.
+    run: &crate::run::RunContext,
     app: &AppHandle<R>,
 ) -> String {
     let web: crate::tools::WebOptions = web.into();
     dispatch_tool(name, args, openapi_specs, sparql_endpoints, mcp_connections,
         allowed_dirs, sandbox_paths, web, /*silent*/ true, /*python_reset*/ true,
         // Called from a chat's script: the user is there to answer.
-        crate::policy::Asker::User, app).await
+        crate::policy::Asker::User, run, app).await
 }
 
 /// Order-independent hash of a step's tool calls (name + arguments), used to detect a model that
@@ -3042,6 +3044,9 @@ async fn dispatch_tool<R: tauri::Runtime>(
     python_reset: bool,
     // Who can approve a risky call: the user (chat, or a script a chat runs) or a job's grants.
     asker: crate::policy::Asker,
+    // The run this call belongs to: what the call leaves to show, a drafted email and the image
+    // count are kept on it, never shared with other runs (harness item 17).
+    run: &crate::run::RunContext,
     app: &AppHandle<R>,
 ) -> String {
     let web: crate::tools::WebOptions = web.into();
@@ -3055,7 +3060,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
     // 0. Code-execution sandbox — gated behind a per-session permission prompt.
     if name == "run_python" {
-        return dispatch_run_python(args, allowed_dirs, sandbox_paths, silent, python_reset, app).await;
+        return dispatch_run_python(args, allowed_dirs, sandbox_paths, silent, python_reset, run, app).await;
     }
 
     // 0b. Model-authored HTML artifact — stashed for the agent loop to render inline (sandboxed
@@ -3067,9 +3072,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
             return "Error: create_artifact needs a non-empty 'html' argument.".to_string();
         }
         if !silent {
-            if let Some(s) = app.try_state::<crate::AppState>() {
-                *s.pending_artifact.lock().unwrap() = Some(ArtifactPayload { title: title.clone(), html });
-            }
+            run.outputs.lock().unwrap().artifact = Some(ArtifactPayload { title: title.clone(), html });
         }
         return format!("[Artifact \"{title}\" is rendered inline to the user, with a Save button. \
             It is DONE and displayed — do NOT call create_artifact again for this content or to \
@@ -3086,9 +3089,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         // the model wrote in run_python). Pass the report spec through as JSON behind a sentinel.
         let html = format!("LEXI_REPORT_JSON:{}", serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string()));
         if !silent {
-            if let Some(s) = app.try_state::<crate::AppState>() {
-                *s.pending_artifact.lock().unwrap() = Some(ArtifactPayload { title: title.clone(), html });
-            }
+            run.outputs.lock().unwrap().artifact = Some(ArtifactPayload { title: title.clone(), html });
         }
         return format!("[Report \"{title}\" is rendered inline to the user, with a Save button. It \
             is DONE and displayed \u{2014} do NOT call create_report or create_artifact again for this \
@@ -3166,16 +3167,18 @@ async fn dispatch_tool<R: tauri::Runtime>(
             Ok(png) => {
                 let mut file_note = String::new();
                 if !silent {
-                    if let Some(s) = app.try_state::<crate::AppState>() {
+                    {
                         // Show inline.
                         let b64 = B64.encode(&png);
-                        s.pending_tool_images.lock().unwrap().push(format!("data:image/png;base64,{b64}"));
+                        let mut out = run.outputs.lock().unwrap();
+                        out.images.push(format!("data:image/png;base64,{b64}"));
                         if let Some(label) = crate::image_gen::model_label(&cfg) {
-                            *s.pending_image_note.lock().unwrap() = Some(label);
+                            out.image_note = Some(label);
                         }
+                        drop(out);
                         // Stable per-turn number so the model can reference the SAME image again from a
                         // file (results dir is staged into /work/data) without re-generating it.
-                        let n = { let mut c = s.turn_image_count.lock().unwrap(); *c += 1; *c };
+                        let n = { let mut c = run.image_count.lock().unwrap(); *c += 1; *c };
                         let dir = tool_results_dir();
                         let _ = std::fs::create_dir_all(&dir);
                         let fname = format!("generated_image_{n}.png");
@@ -3232,10 +3235,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         // Store the full result and return a short acknowledgment instead so the
         // model can proceed to the send step without needing to handle the raw value.
         if name == "compose_email" && !result.starts_with("Error") {
-            use tauri::Manager;
-            if let Some(state) = app.try_state::<crate::AppState>() {
-                *state.pending_email_raw.lock().unwrap() = Some(result);
-            }
+            *run.email_draft.lock().unwrap() = Some(result);
             return "Email composed and ready to send. Call the email send tool now to deliver it — the encoded message will be supplied automatically.".into();
         }
 
@@ -3251,14 +3251,8 @@ async fn dispatch_tool<R: tauri::Runtime>(
             // automatically from the stored compose_email result when:
             //   a) raw is absent, OR
             //   b) raw is a placeholder/empty string
-            let pending_raw: Option<String> = {
-                use tauri::Manager;
-                if let Some(state) = app.try_state::<crate::AppState>() {
-                    state.pending_email_raw.lock().unwrap().clone()
-                } else {
-                    None
-                }
-            };
+            // Only a draft made in this run (harness item 17).
+            let pending_raw: Option<String> = run.email_draft.lock().unwrap().clone();
 
             let patched_for_send;
             let patched_for_encode;
@@ -3276,10 +3270,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
                         }
                         patched_for_send = obj;
                         // Clear the stored value — it's been consumed
-                        use tauri::Manager;
-                        if let Some(state) = app.try_state::<crate::AppState>() {
-                            *state.pending_email_raw.lock().unwrap() = None;
-                        }
+                        *run.email_draft.lock().unwrap() = None;
                         &patched_for_send
                     } else { args }
                 } else if needs_base64url_encoding(raw_val) {
@@ -3347,9 +3338,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
                 if !silent {
                     let imgs = crate::mcp::extract_image_data_urls(&rich.content);
                     if !imgs.is_empty() {
-                        if let Some(state) = app.try_state::<crate::AppState>() {
-                            *state.pending_tool_images.lock().unwrap() = imgs;
-                        }
+                        run.outputs.lock().unwrap().images = imgs;
                     }
                 }
 
@@ -3371,17 +3360,15 @@ async fn dispatch_tool<R: tauri::Runtime>(
                 // MCP Apps: stash any UI resource for the loop to emit. Interactive
                 // chats only (never in background jobs), and only for opted-in servers.
                 if !silent && enable_apps && (rich.ui_html.is_some() || rich.ui_uri.is_some()) {
-                    if let Some(state) = app.try_state::<crate::AppState>() {
-                        *state.pending_tool_ui.lock().unwrap() = Some(ToolUiPayload {
-                            server_id,
-                            html: rich.ui_html.clone(),
-                            uri: rich.ui_uri.clone(),
-                            structured: rich.structured.clone(),
-                            content: (!rich.content.is_null()).then(|| rich.content.clone()),
-                            meta: (!rich.meta.is_null()).then(|| rich.meta.clone()),
-                            arguments: Some(args.clone()),
-                        });
-                    }
+                    run.outputs.lock().unwrap().tool_ui = Some(ToolUiPayload {
+                        server_id,
+                        html: rich.ui_html.clone(),
+                        uri: rich.ui_uri.clone(),
+                        structured: rich.structured.clone(),
+                        content: (!rich.content.is_null()).then(|| rich.content.clone()),
+                        meta: (!rich.meta.is_null()).then(|| rich.meta.clone()),
+                        arguments: Some(args.clone()),
+                    });
                 }
 
                 // Harness item 13: the server's failure flag used to be read and dropped, so a
@@ -3492,6 +3479,7 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     // Wipe /work first? True only on the first run_python of a turn, so files written by
     // an earlier call this turn (e.g. chart PNGs) persist into later calls.
     reset: bool,
+    run: &crate::run::RunContext,
     app: &AppHandle<R>,
 ) -> String {
     let code = args["code"].as_str().unwrap_or("").to_string();
@@ -3515,7 +3503,9 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     let (tx, rx) = tokio::sync::oneshot::channel::<PyResult>();
     state.pending_python_result.lock().unwrap().insert(request_id, tx);
     let _ = app.emit("run-python-request",
-        serde_json::json!({ "request_id": request_id, "code": code, "files": files, "reset": reset }));
+        // run_id: the script's call_tool() names its run, so code mode uses this run's permissions
+        // (harness item 17).
+        serde_json::json!({ "request_id": request_id, "run_id": run.id, "code": code, "files": files, "reset": reset }));
 
     // Interactive runs abort promptly on Stop (so a slow run can't resume into a new chat).
     // Background jobs manage their own lifecycle and must NOT obey the interactive stop flag
@@ -3524,9 +3514,9 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     let py: Option<PyResult> = if silent {
         tokio::time::timeout(std::time::Duration::from_secs(300), &mut rx).await.ok().and_then(|r| r.ok())
     } else {
-        // This run's cancel token (a clone of the current slot). If a newer run supersedes this
-        // one, it sets THIS token true, so a slow run_python aborts rather than outliving its chat.
-        let cancel = state.cancel.lock().unwrap().clone();
+        // This run's cancel token. If a newer run supersedes this one, it sets THIS token true, so
+        // a slow run_python aborts rather than outliving its chat.
+        let cancel = run.cancel.clone();
         let deadline = tokio::time::sleep(std::time::Duration::from_secs(300));
         tokio::pin!(deadline);
         loop {
@@ -3547,7 +3537,7 @@ async fn dispatch_run_python<R: tauri::Runtime>(
             // path — the agent loop takes them for the agent-tool-result event.
             let n_images = py.images.len();
             if n_images > 0 {
-                state.pending_tool_images.lock().unwrap().extend(py.images);
+                run.outputs.lock().unwrap().images.extend(py.images);
             }
             // A run that only plots has empty stdout — confirm success (with the inline-render
             // note) so the model doesn't mistake it for a failure and re-run it.
@@ -3807,8 +3797,8 @@ mod tests {
             .unwrap_or_else(|| panic!("no built-in {name}"))
     }
 
-    fn user_says(text: &str) -> Mutex<Vec<WireMessage>> {
-        Mutex::new(vec![WireMessage {
+    fn user_says(text: &str) -> std::sync::Arc<crate::run::RunContext> {
+        crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(), content: Some(text.into()),
             tool_calls: None, tool_call_id: None, name: None, images: None,
         }])
@@ -3840,9 +3830,7 @@ mod tests {
             &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
             &conversation, vec![], vec![], &mcp,
             vec![base.to_string_lossy().to_string()], vec![],
-            10, 0, app.handle(), false, false, false, 5, 0,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
-        ).await;
+            10, 0, app.handle(), false, false, false, 5, 0, false, vec![],).await;
 
         assert!(r.is_ok(), "{r:?}");
         assert!(file.exists(), "a tool that was never offered must not run");
@@ -3874,9 +3862,7 @@ mod tests {
                 &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
                 &conversation, vec![], vec![], &mcp,
                 vec![dir.to_string_lossy().to_string()], vec![],
-                10, 0, app.handle(), false, false, false, 6, 0,
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
-            ).await;
+                10, 0, app.handle(), false, false, false, 6, 0, false, vec![],).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             r
         };
@@ -3959,7 +3945,7 @@ mod tests {
         let groups = vec![ToolGroup { label: "Disk".into(), description: "Disk".into(), tools: schemas }];
         agent_loop(&Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), false, false, false,
-            5, 0, no_cancel(), false, vec![]).await.unwrap();
+            5, 0, false, vec![]).await.unwrap();
 
         let shown = events.lock().unwrap().iter().find(|e| e["name"] == "disk_fail").cloned()
             .expect("a tool-result event for the call");
@@ -4014,7 +4000,7 @@ mod tests {
         agent_loop(&backend, "m", "sys", &[],
             &[ToolGroup { label: "Shop".into(), description: "Shop".into(), tools: schemas }], 0, None, None,
             &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), true, false, false,
-            5, 0, no_cancel(), false, vec![]).await.unwrap();
+            5, 0, false, vec![]).await.unwrap();
 
         let conv = conversation.lock().unwrap();
         let result = conv.iter().find(|m| m.role == "tool").and_then(|m| m.content.clone()).unwrap_or_default();
@@ -4093,7 +4079,7 @@ mod tests {
         });
         let app = crate::test_rig::mock_app_with_state();
         let (got, _, _) = stream_chat(&Backend::ollama(url), "m", &[], &[], None, None, app.handle(),
-            true, None, None).await.unwrap();
+            true, None, None, None).await.unwrap();
         assert_eq!(got, text);
     }
 
@@ -4124,7 +4110,8 @@ mod tests {
         let call = |name: &'static str, args: serde_json::Value| {
             let (mcp, app) = (&mcp, &app);
             async move {
-                dispatch_tool(name, &args, &[], &[], mcp, &[], &[], 10, true, false, grants, app.handle()).await
+                dispatch_tool(name, &args, &[], &[], mcp, &[], &[], 10, true, false, grants,
+                    &crate::run::RunContext::with_messages(vec![]), app.handle()).await
             }
         };
         let stuck = call("slow_hang", serde_json::json!({}));
@@ -4194,7 +4181,7 @@ mod tests {
     /// An interactive run (not a job) on an existing conversation.
     #[allow(clippy::too_many_arguments)]
     async fn chat_run(
-        model_url: &str, conversation: &Mutex<Vec<WireMessage>>, groups: Vec<ToolGroup>,
+        model_url: &str, conversation: &crate::run::RunContext, groups: Vec<ToolGroup>,
         specs: Vec<RegisteredSpec>, verify: bool, max_steps: usize,
         cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         app: &tauri::App<tauri::test::MockRuntime>,
@@ -4202,9 +4189,8 @@ mod tests {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
         agent_loop(
             &Backend::ollama(model_url.to_string()), "m", "sys", &[], &groups, 0, None, None,
-            conversation, specs, vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), false, false, verify, max_steps, 0, cancel, false, vec![],
-        ).await
+            &crate::run::RunContext::new(conversation.conversation.clone(), cancel), specs, vec![], &mcp, vec![], vec![],
+            10, 0, app.handle(), false, false, verify, max_steps, 0, false, vec![],).await
     }
 
     fn no_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -4341,11 +4327,11 @@ mod tests {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let backend = Backend::ollama(model.uri());
         let groups = [builtin_group(&["fetch_webpage"])];
+        let stop_run = crate::run::RunContext::new(conversation.conversation.clone(), cancel.clone());
         let run = agent_loop(
             &backend, "m", "sys", &[], &groups, 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), true, false, false, 10, 0, cancel.clone(), false, vec![],
-        );
+            &stop_run, vec![], vec![], &mcp, vec![], vec![],
+            10, 0, app.handle(), true, false, false, 10, 0, false, vec![],);
         let press_stop = async {
             while web.received_requests().await.unwrap_or_default().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4375,11 +4361,11 @@ mod tests {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let backend = Backend::ollama(model.uri());
         let groups = [builtin_group(&["fetch_webpage"])];
+        let stop_run = crate::run::RunContext::new(conversation.conversation.clone(), cancel.clone());
         let run = agent_loop(
             &backend, "m", "sys", &[], &groups, 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), true, false, false, 1, 0, cancel.clone(), false, vec![],
-        );
+            &stop_run, vec![], vec![], &mcp, vec![], vec![],
+            10, 0, app.handle(), true, false, false, 1, 0, false, vec![],);
         let press_stop = async {
             while web.received_requests().await.unwrap_or_default().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4443,9 +4429,7 @@ mod tests {
             let r = agent_loop(
                 &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, options, None,
                 &conversation, specs, vec![], &mcp, dirs, vec![],
-                10, 40_000, app.handle(), false, false, false, 8, 0,
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
-            ).await;
+                10, 40_000, app.handle(), false, false, false, 8, 0, false, vec![],).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             r
         };
@@ -4622,10 +4606,8 @@ mod tests {
             &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
             &conversation, vec![spec], vec![], &mcp, vec![], vec![],
             10, 0, app.handle(), false, false, false, 6, 0,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             true, // discover_tools
-            vec![],
-        ).await;
+            vec![],).await;
 
         assert!(r.is_ok(), "{r:?}");
         let conv = conversation.lock().unwrap();
@@ -4655,7 +4637,7 @@ mod tests {
             .and_then(|s| serde_json::from_value::<ToolSchema>(s).ok())
             .unwrap();
         let groups = vec![ToolGroup { label: "Files".into(), description: "Files".into(), tools: vec![read_file] }];
-        let conversation = Mutex::new(vec![WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(), content: Some("What is the total on the attached invoice?".into()),
             tool_calls: None, tool_call_id: None, name: None, images: None,
         }]);
@@ -4666,9 +4648,7 @@ mod tests {
             &conversation, vec![], vec![], &mcp,
             vec![],            // allowed_dirs: no folder set
             vec![path.clone()], // sandbox_paths: the attached file
-            10, 0, app.handle(), false, false, false, 5, 0,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
-        ).await;
+            10, 0, app.handle(), false, false, false, 5, 0, false, vec![],).await;
 
         assert!(r.is_ok(), "{r:?}");
         let conv = conversation.lock().unwrap();
@@ -4712,7 +4692,7 @@ mod tests {
             .await;
 
         let app = tauri::test::mock_app();
-        let conversation = Mutex::new(vec![WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(),
             content: Some("track my House DIY todo list".into()),
             tool_calls: None,
@@ -4746,7 +4726,6 @@ mod tests {
             false, // verify_before_done: not exercised here
             20,
             0, // web_tool_cap: default
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
         )
@@ -4879,7 +4858,7 @@ mod tests {
         ];
 
         let app = tauri::test::mock_app();
-        let conversation = Mutex::new(vec![WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(), content: Some("do the thing".into()),
             tool_calls: None, tool_call_id: None, name: None, images: None }]);
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> =
@@ -4889,7 +4868,6 @@ mod tests {
             &Backend::ollama(server.uri()), "m", "sys", &[], &groups, 5, None, None,
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), true, false, false, 5,
             0, // web_tool_cap: default
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
         ).await;
@@ -5139,7 +5117,7 @@ mod tests {
             .await;
 
         let app = tauri::test::mock_app();
-        let conversation = Mutex::new(vec![WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(),
             content: Some("track my House DIY todo list".into()),
             tool_calls: None,
@@ -5154,7 +5132,6 @@ mod tests {
             &Backend::ollama(server.uri()), "qwen3.6:latest", "You are a helpful assistant.", &[], &[], 0, None, None,
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), false, false, false, 20,
             0, // web_tool_cap: default
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
         )
@@ -5244,7 +5221,7 @@ mod tests {
 
         let backend = Backend { kind: ProviderKind::OpenAI, base_url: server.uri(), api_key: None };
         let app = tauri::test::mock_app();
-        let conversation = Mutex::new(vec![WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(), content: Some("what time is it".into()),
             tool_calls: None, tool_call_id: None, name: None, images: None,
         }]);
@@ -5258,7 +5235,6 @@ mod tests {
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0,
             app.handle(), false, false, false, 20,
             0, // web_tool_cap: default
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
         ).await;
@@ -5339,7 +5315,7 @@ mod tests {
 
         let backend = Backend { kind: ProviderKind::OpenAI, base_url: llm.uri(), api_key: None };
         let app = tauri::test::mock_app();
-        let conversation = Mutex::new(vec![WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(), content: Some("look at item 1".into()),
             tool_calls: None, tool_call_id: None, name: None, images: None,
         }]);
@@ -5350,7 +5326,6 @@ mod tests {
             &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0,
             // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
             app.handle(), true, crate::policy::JobGrants { code_exec: false, changes: true }, false, 20, 0,
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             false, vec![],
         ).await;
         assert!(result.is_ok(), "run should complete: {result:?}");
@@ -5584,7 +5559,7 @@ mod tests {
 
         let backend = Backend { kind: ProviderKind::OpenAI, base_url: server.uri(), api_key: None };
         let app = tauri::test::mock_app();
-        let conversation = Mutex::new(vec![WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(), content: Some("list my files".into()),
             tool_calls: None, tool_call_id: None, name: None, images: None,
         }]);
@@ -5598,7 +5573,6 @@ mod tests {
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0,
             app.handle(), false, false, false, 20,
             0, // web_tool_cap: default
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
         ).await;

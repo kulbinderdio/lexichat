@@ -216,7 +216,7 @@ mod tests {
         let _data = super::TempDataDir::new();
         let model = super::scripted_ollama(vec![super::ollama_text("Hello from the fake model.")]).await;
         let app = tauri::test::mock_app();
-        let conversation = std::sync::Mutex::new(vec![crate::ollama::WireMessage {
+        let conversation = crate::run::RunContext::with_messages(vec![crate::ollama::WireMessage {
             role: "user".into(), content: Some("hi".into()),
             tool_calls: None, tool_call_id: None, name: None, images: None,
         }]);
@@ -224,14 +224,11 @@ mod tests {
         let r = crate::ollama::agent_loop(
             &crate::ollama::Backend::ollama(model.uri()), "m", "sys", &[], &[], 0, None, None,
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(),
-            false, false, false, 5, 0,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
-        ).await;
+            false, false, false, 5, 0, false, vec![],).await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(conversation.lock().unwrap().last().unwrap().content.as_deref(),
             Some("Hello from the fake model."));
     }
 
-    use std::sync::Arc;
 }
 
