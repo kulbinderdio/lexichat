@@ -48,6 +48,8 @@ export interface JobProfileContext {
   snapshot_at: string;
   /** The profile's context size when the job was saved (harness item 10). */
   num_ctx?: number | null;
+  /** Retry blocked or JavaScript-only pages through Jina Reader (harness item 15). Absent = off. */
+  web_reader_fallback?: boolean;
 }
 
 export interface ScheduledJob {

@@ -7,7 +7,7 @@
 
 **Your private AI data assistant.**
 
-LexiChat connects a local LLM to **your data** — REST APIs, SPARQL / linked-data endpoints, MCP servers, and local files — and runs entirely on your machine via [Ollama](https://ollama.com). No cloud, no subscriptions, nothing leaves your device.
+LexiChat connects a local LLM to **your data** — REST APIs, SPARQL / linked-data endpoints, MCP servers, and local files — and runs on your machine via [Ollama](https://ollama.com). No cloud account, no subscriptions: your chats, files and model stay on your device. The features that contact outside services are listed under [What leaves your device](#what-leaves-your-device).
 
 Built with Tauri 2.x (Rust backend) and a React/TypeScript frontend.
 
@@ -24,6 +24,22 @@ LexiChat is built around bringing your own data to a private model. Each source 
 | **Web search** | Built-in DuckDuckGo search, no API key |
 
 Ships with ready-to-use SPARQL endpoints (HM Land Registry, OpenDataCommunities) and a built-in Wikipedia API. See the [Integrations guide](https://github.com/kulbinderdio/lexichat/blob/main/website/docs/integrations.html) for setup details.
+
+## What leaves your device
+
+Your chats, jobs, wiki and settings are stored only on your machine, and with Ollama the model runs locally too. These features do contact outside services, and only when you use them:
+
+| Feature | What is sent, and where |
+|---------|-------------------------|
+| **Web search** (`web_search`) | Your search words, to DuckDuckGo |
+| **Page fetching** (`fetch_webpage`) | A request for the page, to the site you asked for |
+| **Jina Reader fallback** (off by default) | When a page blocks LexiChat or needs JavaScript, its address goes to the Jina Reader service (`r.jina.ai`), which loads the page and returns the text. Turn it on in Settings → Tools → "Fetch blocked pages through Jina Reader". With it off, LexiChat says the page couldn't be read |
+| **Connected APIs, SPARQL endpoints and HTTP MCP servers** | The requests the assistant makes, with your keys, to the services you added |
+| **A remote model server** | If you point LexiChat at an OpenAI-compatible or Anthropic server instead of a local Ollama, your conversation goes to that server |
+| **Image generation** (first use) | Downloads the engine from GitHub and the model from Hugging Face |
+| **Maps in artifacts** | Map tiles are loaded from the tile server |
+
+Switch off a tool in Settings → Tools, or leave a connector out of a profile, and it isn't used.
 
 ## Prerequisites
 

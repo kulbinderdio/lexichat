@@ -3334,6 +3334,7 @@ export default function App() {
           think: effectiveThink,
           keep_alive: resolved.keepAlive ?? null,
           web_search_results: settings.webSearchResults ?? 10,
+          web_reader_fallback: settings.webReaderFallback === true,
           max_steps: settings.maxSteps ?? 12,
           disabled_mcp_tools: disabledMcpTools,
           enabled_mcp_server_ids: enabledMcpServerIds,
@@ -3611,6 +3612,7 @@ export default function App() {
           globalEnabledTools={settings.enabledTools ?? {}}
           globalAllowedDirs={settings.allowedDirs ?? []}
           globalFullDiskAccess={settings.fullDiskAccess === true}
+          globalWebReaderFallback={settings.webReaderFallback === true}
           onClose={() => setView("chat")}
         />
       )}

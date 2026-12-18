@@ -221,6 +221,9 @@ export interface AppSettings {
   apiKey?: string;
   maxTools: number;
   webSearchResults: number;
+  /** Retry blocked or JavaScript-only pages through the Jina Reader service (harness item 15).
+   *  The service receives the page's address. Off unless turned on. */
+  webReaderFallback?: boolean;
   maxSteps: number;
   models: string[];
   enabledTools: Record<string, boolean>;
@@ -1575,6 +1578,22 @@ function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s:
             </div>
           </label>
         ))}
+        {toolEnabled(settings.enabledTools, "fetch_webpage") && (
+          <label className="admin-row" style={{ cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={settings.webReaderFallback === true}
+              onChange={e => onChange({ ...settings, webReaderFallback: e.target.checked })}
+              className="admin-checkbox"
+              data-testid="web-reader-fallback"
+            />
+            <span className="tool-icon">🌍</span>
+            <div className="admin-row-text">
+              <span className="admin-row-title">Fetch blocked pages through Jina Reader</span>
+              <span className="admin-row-sub">Off by default. When a page blocks LexiChat or needs JavaScript, send its address to the Jina Reader service (r.jina.ai), which loads the page on its servers and returns the text. Jina sees every address sent this way. Applies to chats and to jobs saved afterwards.</span>
+            </div>
+          </label>
+        )}
         {toolEnabled(settings.enabledTools, "run_python") && (
           <label className="admin-row" style={{ cursor: "pointer" }}>
             <input

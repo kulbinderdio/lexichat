@@ -92,6 +92,10 @@ pub struct JobProfileContext {
     /// The profile's context size when the job was saved (harness item 10); absent in older jobs.
     #[serde(default)]
     pub num_ctx:            Option<u32>,
+    /// Retry blocked or JavaScript-only pages through the Jina Reader service (harness item 15),
+    /// as set when the job was saved. Absent (off) in jobs saved by older versions.
+    #[serde(default)]
+    pub web_reader_fallback: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -635,7 +639,8 @@ pub async fn execute_job<R: tauri::Runtime>(
             registered_specs, Vec::new(), &temp_mcp,
             crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
             Vec::new(), // no attached-file sandbox paths in jobs
-            10, 0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
+            crate::tools::WebOptions { search_results: 10, reader_fallback: ctx.web_reader_fallback },
+            0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // tool_result_limit=default; 25 steps; web_tool_cap=default
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), // jobs aren't user-cancellable
             false, // discover_tools: jobs keep the deterministic LLM pre-flight
             Vec::new(), // skills: interactive only
@@ -972,7 +977,7 @@ mod tests {
         super::JobProfileContext {
             ollama_host: String::new(), allowed_dirs: dirs, full_disk_access: false,
             openapi_specs: vec![], mcp_servers: vec![], disabled_mcp_tools: vec![],
-            snapshot_at: "2026-12-18T00:00:00Z".into(), num_ctx: None,
+            snapshot_at: "2026-12-18T00:00:00Z".into(), num_ctx: None, web_reader_fallback: false,
         }
     }
 

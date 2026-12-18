@@ -2,8 +2,26 @@ use serde_json::Value;
 use std::path::Path;
 use std::fs;
 
+/// How the web tools may behave for a run. Passed in (from the chat's settings or the job's
+/// snapshot), never read from global state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WebOptions {
+    /// How many results web_search returns.
+    pub search_results: usize,
+    /// Harness item 15: retry a blocked or JavaScript-only page through the Jina Reader service
+    /// (r.jina.ai), which receives the page's address. Off unless the user turns it on.
+    pub reader_fallback: bool,
+}
+
+/// A bare number is the search result count, with the reader fallback off.
+impl From<usize> for WebOptions {
+    fn from(search_results: usize) -> Self { Self { search_results, reader_fallback: false } }
+}
+
 /// Dispatch a built-in tool call. Returns the result string.
-pub async fn dispatch_builtin(name: &str, args: &Value, allowed_dirs: &[String], web_search_results: usize) -> String {
+pub async fn dispatch_builtin(name: &str, args: &Value, allowed_dirs: &[String], web: impl Into<WebOptions>) -> String {
+    let web = web.into();
+    let web_search_results = web.search_results;
     match name {
         "read_file"          => read_file(args, allowed_dirs),
         "write_file"         => write_file(args, allowed_dirs),
@@ -17,7 +35,7 @@ pub async fn dispatch_builtin(name: &str, args: &Value, allowed_dirs: &[String],
         "delete_file"        => delete_file(args, allowed_dirs),
         "find_old_files"     => find_old_files(args, allowed_dirs),
         "web_search"         => web_search(args, web_search_results).await,
-        "fetch_webpage"      => fetch_webpage(args).await,
+        "fetch_webpage"      => fetch_webpage(args, web.reader_fallback).await,
         // Some models call this instead of web_search — treat as an alias.
         // The schema uses "queries" (array); we take the first element.
         "google:search" | "google_search" => {
@@ -1445,7 +1463,7 @@ fn shared_http_client() -> reqwest::Client {
     }).clone()
 }
 
-async fn fetch_webpage(args: &Value) -> String {
+async fn fetch_webpage(args: &Value, reader_fallback: bool) -> String {
     let url = args["url"].as_str().unwrap_or("");
     if url.is_empty() { return "No URL provided".into(); }
     if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -1523,14 +1541,22 @@ async fn fetch_webpage(args: &Value) -> String {
         };
     }
 
-    let needs_jina = if !status.is_success() {
-        matches!(status.as_u16(), 401 | 403 | 429 | 451)
-    } else {
-        extract_text_from_html(&html).len() < 200
-    };
+    let blocked = !status.is_success() && matches!(status.as_u16(), 401 | 403 | 429 | 451);
+    let thin = status.is_success() && extract_text_from_html(&html).len() < 200;
 
-    if needs_jina {
-        return fetch_via_jina(&client, url).await;
+    if blocked || thin {
+        // Harness item 15: the reader service gets the page's address, so it is only used when
+        // the user has turned it on. Otherwise say plainly why the page couldn't be read.
+        if reader_fallback {
+            return fetch_via_jina(&client, url).await;
+        }
+        const HOW: &str = "Pages like this can be fetched through the Jina Reader service (r.jina.ai), \
+            which is turned off; the user can turn it on in Settings → Tools (\"Fetch blocked pages through Jina Reader\").";
+        return if blocked {
+            format!("Could not fetch '{url}': the site blocked the request (HTTP {}). {HOW}", status.as_u16())
+        } else {
+            format!("Could not read '{url}': the page needs JavaScript or has almost no text. {HOW}")
+        };
     }
 
     extract_and_truncate_html(&html, url)
@@ -2000,14 +2026,64 @@ mod tests {
 
         let _web = crate::test_rig::WebAt::local(&server.uri());
 
-        let page = fetch_webpage(&serde_json::json!({ "url": format!("{}/article", server.uri()) })).await;
+        let page = fetch_webpage(&serde_json::json!({ "url": format!("{}/article", server.uri()) }), false).await;
         assert!(page.contains("merges them back together"), "page: {page}");
 
-        let thin = fetch_webpage(&serde_json::json!({ "url": format!("{}/thin", server.uri()) })).await;
+        let thin = fetch_webpage(&serde_json::json!({ "url": format!("{}/thin", server.uri()) }), true).await;
         assert!(thin.contains("Rendered by the fake Jina reader."), "jina fallback: {thin}");
 
         let found = web_search(&serde_json::json!({ "query": "merge sort" }), 5).await;
         assert!(found.contains("A fake instant answer about merge sort."), "search: {found}");
+    }
+
+    // ── The reader fallback is opt-in (harness item 15) ───────────────────────
+
+    /// A blocked page and a JavaScript-only page, plus a fake reader that counts its requests.
+    async fn blocked_site() -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/blocked"))
+            .respond_with(ResponseTemplate::new(403).set_body_raw("<html><body>Forbidden</body></html>", "text/html"))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/js-only"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("<html><body><div id=app></div></body></html>", "text/html"))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path_regex("^/jina/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Rendered by the fake reader."))
+            .mount(&server).await;
+        server
+    }
+
+    fn reader_requests(reqs: &[wiremock::Request]) -> usize {
+        reqs.iter().filter(|r| r.url.path().starts_with("/jina/")).count()
+    }
+
+    #[tokio::test]
+    async fn with_the_setting_off_a_blocked_page_sends_nothing_to_the_reader() {
+        let server = blocked_site().await;
+        let _web = crate::test_rig::WebAt::local(&server.uri());
+        let blocked = fetch_webpage(&serde_json::json!({ "url": format!("{}/blocked", server.uri()) }), false).await;
+        let js = fetch_webpage(&serde_json::json!({ "url": format!("{}/js-only", server.uri()) }), false).await;
+        assert_eq!(reader_requests(&server.received_requests().await.unwrap()), 0,
+            "nothing goes to the reader service with the setting off");
+        assert!(blocked.contains("blocked") && blocked.contains("HTTP 403"), "{blocked}");
+        assert!(js.contains("JavaScript"), "{js}");
+        assert!(blocked.contains("Settings") && js.contains("Settings"), "says how to turn it on: {js}");
+        // Both read as failures, not page text (harness item 13).
+        assert!(crate::ollama::classify_tool_result("fetch_webpage", &blocked).failed, "{blocked}");
+        assert!(crate::ollama::classify_tool_result("fetch_webpage", &js).failed, "{js}");
+    }
+
+    #[tokio::test]
+    async fn with_the_setting_on_the_fallback_still_returns_the_page() {
+        let server = blocked_site().await;
+        let _web = crate::test_rig::WebAt::local(&server.uri());
+        let blocked = fetch_webpage(&serde_json::json!({ "url": format!("{}/blocked", server.uri()) }), true).await;
+        let js = fetch_webpage(&serde_json::json!({ "url": format!("{}/js-only", server.uri()) }), true).await;
+        assert_eq!(blocked, "Rendered by the fake reader.");
+        assert_eq!(js, "Rendered by the fake reader.");
+        assert_eq!(reader_requests(&server.received_requests().await.unwrap()), 2);
     }
 
     /// Without an override, a test that reaches for the web gets a fast local refusal — never

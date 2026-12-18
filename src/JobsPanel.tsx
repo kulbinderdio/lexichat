@@ -130,6 +130,7 @@ export function resolveProfileContext(
   registrySpecs: import("./AdminPanel").StoredOpenAPISpec[] = [],
   registryMcp: import("./AdminPanel").StoredMCPServer[] = [],
   globalFullDiskAccess = false,
+  webReaderFallback = false,
 ): import("./jobTypes").JobProfileContext {
   // Same rule as chat (harness item 2): an explicitly empty profile list means no file access;
   // it no longer falls back to the global folders.
@@ -149,6 +150,8 @@ export function resolveProfileContext(
     snapshot_at: new Date().toISOString(),
     // The profile's context size, so a job without its own runs like the profile's chats.
     num_ctx: resolveParams(profile.chatParams ?? DEFAULT_CHAT_PARAMS).numCtx ?? null,
+    // The global "Fetch blocked pages through Jina Reader" setting (harness item 15). Off by default.
+    web_reader_fallback: webReaderFallback,
   };
 }
 
@@ -239,12 +242,13 @@ interface Props {
   globalEnabledTools: Record<string, boolean>;
   globalAllowedDirs: string[];
   globalFullDiskAccess?: boolean;
+  globalWebReaderFallback?: boolean;
   onClose: () => void;
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess = false, onClose }: Props) {
+export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess = false, globalWebReaderFallback = false, onClose }: Props) {
   const [tab, setTab]               = useState<"jobs" | "history">("jobs");
   const [jobs, setJobs]             = useState<ScheduledJob[]>([]);
   const [runs, setRuns]             = useState<JobRun[]>([]);
@@ -391,6 +395,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
             globalEnabledTools={globalEnabledTools}
             globalAllowedDirs={globalAllowedDirs}
             globalFullDiskAccess={globalFullDiskAccess}
+            globalWebReaderFallback={globalWebReaderFallback}
             activeProfileId={activeProfileId}
             editingJob={editingJob}
             runningIds={runningIds}
@@ -427,7 +432,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
 
 // ── Jobs tab ──────────────────────────────────────────────────────────────────
 
-function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, activeProfileId, editingJob, runningIds, error, onEdit, onSave, onCancel, onDelete, onRunNow, onDesign, onNew, onToggle }: {
+function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, activeProfileId, editingJob, runningIds, error, onEdit, onSave, onCancel, onDelete, onRunNow, onDesign, onNew, onToggle }: {
   jobs: ScheduledJob[];
   models: string[];
   profiles: Profile[];
@@ -436,6 +441,7 @@ function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers,
   globalEnabledTools: Record<string, boolean>;
   globalAllowedDirs: string[];
   globalFullDiskAccess: boolean;
+  globalWebReaderFallback: boolean;
   activeProfileId: string | null;
   editingJob: ScheduledJob | null;
   runningIds: Set<string>;
@@ -477,6 +483,7 @@ function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers,
           globalOpenapiSpecs={globalOpenapiSpecs} globalMcpServers={globalMcpServers}
           globalEnabledTools={globalEnabledTools} globalAllowedDirs={globalAllowedDirs}
           globalFullDiskAccess={globalFullDiskAccess}
+            globalWebReaderFallback={globalWebReaderFallback}
           onSave={onSave} onCancel={onCancel} error={error} />
       </div>
     );
@@ -790,13 +797,14 @@ function MCPServerToolToggle({ srv, checked, disabledTools, onToggleServer, onTo
   );
 }
 
-function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, onSave, onCancel, error }: {
+function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, onSave, onCancel, error }: {
   job: ScheduledJob; models: string[]; profiles: Profile[];
   globalOpenapiSpecs: import("./AdminPanel").StoredOpenAPISpec[];
   globalMcpServers: import("./AdminPanel").StoredMCPServer[];
   globalEnabledTools: Record<string, boolean>;
   globalAllowedDirs: string[];
   globalFullDiskAccess: boolean;
+  globalWebReaderFallback: boolean;
   onSave: (j: ScheduledJob) => void; onCancel: () => void;
   /** A rejected save. The form stays open on failure, and this is the only branch rendered
    *  then — without it the Save button just appears to do nothing. */
@@ -919,7 +927,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
   const handleSave = () => {
     let profile_context: import("./jobTypes").JobProfileContext | null = null;
     if (selectedProfile) {
-      profile_context = resolveProfileContext(selectedProfile, selSpecIds, selMcpIds, disabledMcp, globalAllowedDirs, globalOpenapiSpecs, globalMcpServers, globalFullDiskAccess);
+      profile_context = resolveProfileContext(selectedProfile, selSpecIds, selMcpIds, disabledMcp, globalAllowedDirs, globalOpenapiSpecs, globalMcpServers, globalFullDiskAccess, globalWebReaderFallback);
     } else if (effectiveOpenAPI.length > 0 || effectiveMcp.length > 0) {
       // Build context from global settings so the job carries its tool snapshot
       profile_context = {

@@ -139,6 +139,8 @@ pub struct AppState {
     /// Every tool name the current chat run was given (built-ins, OpenAPI, SPARQL, and MCP tools
     /// minus the ones the profile switched off). Code mode may only list and call these.
     pub run_tool_names: Mutex<std::collections::HashSet<String>>,
+    /// The current chat's web settings, for tools called from code mode (harness item 15).
+    pub run_web: Mutex<tools::WebOptions>,
     /// Dev control server (debug builds): in-flight `/dev/run` requests, keyed by id. The server
     /// parks a oneshot here and the frontend resolves it via `dev_control_report` with the trace.
     pub pending_dev_run: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<serde_json::Value>>>,
@@ -203,6 +205,7 @@ impl Default for AppState {
             debug_full_context: Mutex::new(false),
             run_callable_builtins: Mutex::new(std::collections::HashSet::new()),
             run_tool_names: Mutex::new(std::collections::HashSet::new()),
+            run_web: Mutex::new(tools::WebOptions::from(10)),
             pending_dev_run: Mutex::new(HashMap::new()),
             dev_run_seq: std::sync::atomic::AtomicU64::new(0),
         }
@@ -729,6 +732,10 @@ pub struct SendMessageArgs {
     pub keep_alive: Option<String>,
     #[serde(default = "default_web_search_results")]
     pub web_search_results: usize,
+    /// Retry blocked or JavaScript-only pages through the Jina Reader service (harness item 15).
+    /// Off unless the user turns it on.
+    #[serde(default)]
+    pub web_reader_fallback: bool,
     /// Max tool-calling rounds the agent loop may take before answering.
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
@@ -953,6 +960,8 @@ async fn send_message(
 
     // Code mode may list and call only what this run was given (harness item 4) — before, it
     // offered every tool of every connected MCP server, including ones the profile switched off.
+    let web = tools::WebOptions { search_results: args.web_search_results, reader_fallback: args.web_reader_fallback };
+    *state.run_web.lock().unwrap() = web;
     *state.run_tool_names.lock().unwrap() = always_tools.iter()
         .chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
         .map(|t| t.function.name.clone())
@@ -1024,7 +1033,7 @@ async fn send_message(
             p.dedup();
             p
         },
-        args.web_search_results,
+        web,
         args.tool_result_limit.unwrap_or(0), // 0 → default
         &app,
         false, // silent = false for interactive chat
@@ -1513,9 +1522,10 @@ async fn code_mode_call<R: tauri::Runtime>(
         return Err(format!("Tool '{}' is not available. Call list_tools() to see callable tools.", call.name));
     }
 
+    let web = *state.run_web.lock().unwrap();
     let result = ollama::call_one_tool(
         &call.name, &call.args, &specs, &sparql, &state.mcp_connections,
-        &allowed_dirs, &[], 10, app,
+        &allowed_dirs, &[], web, app,
     ).await;
 
     // Hard size cap to protect worker memory.

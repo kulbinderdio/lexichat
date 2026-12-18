@@ -1739,7 +1739,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Extra paths the run_python sandbox may access (e.g. user-attached files),
     // in addition to `allowed_dirs`. Empty for background jobs.
     sandbox_paths: Vec<String>,
-    web_search_results: usize,
+    web: impl Into<crate::tools::WebOptions>,
     // Max chars of a tool result fed back to the model (0 → DEFAULT_TOOL_RESULT_LIMIT).
     tool_result_limit: usize,
     app: &AppHandle<R>,
@@ -1764,6 +1764,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // `use_skill`. Empty for background jobs.
     skills: Vec<crate::skills::RegisteredSkill>,
 ) -> anyhow::Result<RunOutcome> {
+    let web: crate::tools::WebOptions = web.into();
     use std::sync::atomic::Ordering;
     let run_start = std::time::Instant::now();
     // Unique id for this agent-loop invocation — stamped on every debug event so the trace groups
@@ -2628,7 +2629,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 // Dropping the call is safe — MCP replies are read by a background task, and an
                 // HTTP request is simply abandoned.
                 (None, None) => tokio::select! {
-                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web_search_results, silent, python_reset, asker, app) => r,
+                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, silent, python_reset, asker, app) => r,
                     _ = stop_pressed(&cancel) => String::new(),
                 },
             };
@@ -2835,11 +2836,12 @@ pub async fn call_one_tool<R: tauri::Runtime>(
     mcp_connections: &tokio::sync::Mutex<HashMap<String, MCPConnection>>,
     allowed_dirs: &[String],
     sandbox_paths: &[String],
-    web_search_results: usize,
+    web: impl Into<crate::tools::WebOptions>,
     app: &AppHandle<R>,
 ) -> String {
+    let web: crate::tools::WebOptions = web.into();
     dispatch_tool(name, args, openapi_specs, sparql_endpoints, mcp_connections,
-        allowed_dirs, sandbox_paths, web_search_results, /*silent*/ true, /*python_reset*/ true,
+        allowed_dirs, sandbox_paths, web, /*silent*/ true, /*python_reset*/ true,
         // Called from a chat's script: the user is there to answer.
         crate::policy::Asker::User, app).await
 }
@@ -3034,7 +3036,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
     mcp_connections: &tokio::sync::Mutex<HashMap<String, MCPConnection>>,
     allowed_dirs: &[String],
     sandbox_paths: &[String],
-    web_search_results: usize,
+    web: impl Into<crate::tools::WebOptions>,
     silent: bool,
     // Only meaningful for run_python: wipe /work first (true = first call of the turn).
     python_reset: bool,
@@ -3042,6 +3044,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
     asker: crate::policy::Asker,
     app: &AppHandle<R>,
 ) -> String {
+    let web: crate::tools::WebOptions = web.into();
     // Approval first, for every tool and every caller — the agent loop and code mode's
     // call_tool both arrive here, so a delete from inside an approved script still asks.
     if let Err(refusal) = seek_approval(name, args, openapi_specs, sparql_endpoints, mcp_connections,
@@ -3222,7 +3225,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         // configured sandbox dirs — so "read/summarise this attached PDF" works even when the
         // file lives outside a sandbox folder. `check_path` still rejects anything else.
         let allow = crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false);
-        let result = crate::tools::dispatch_builtin(name, args, &allow, web_search_results).await;
+        let result = crate::tools::dispatch_builtin(name, args, &allow, web).await;
 
         // In silent (job) mode, compose_email returns a large base64 string that
         // overwhelms the context window and causes the model to skip the send step.
