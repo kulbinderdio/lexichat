@@ -77,6 +77,16 @@ pub(crate) fn ollama_text(text: &str) -> String {
     format!("{msg}\n{end}\n")
 }
 
+/// One streamed Ollama response that calls a single tool.
+pub(crate) fn ollama_tool_call(name: &str, args: serde_json::Value) -> String {
+    let msg = serde_json::json!({
+        "message": { "role": "assistant", "content": "",
+                     "tool_calls": [{ "function": { "name": name, "arguments": args } }] },
+        "done": false });
+    let end = serde_json::json!({ "message": { "role": "assistant", "content": "" }, "done": true });
+    format!("{msg}\n{end}\n")
+}
+
 struct Script {
     replies: Vec<String>,
     next: Arc<AtomicUsize>,
@@ -91,7 +101,7 @@ impl wiremock::Respond for Script {
 }
 
 /// A fake Ollama that answers `/api/chat` with `replies` in order, then repeats the last one.
-/// Build replies with `ollama_text`, or pass a raw line such as `{"error":…}`.
+/// Build replies with `ollama_text` / `ollama_tool_call`, or pass a raw line such as `{"error":…}`.
 /// `server.received_requests()` shows what the loop actually sent.
 pub(crate) async fn scripted_ollama(replies: Vec<String>) -> wiremock::MockServer {
     assert!(!replies.is_empty(), "a scripted model needs at least one reply");

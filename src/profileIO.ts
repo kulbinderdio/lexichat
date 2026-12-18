@@ -215,6 +215,8 @@ export function mergeImport(bundle: ImportBundle, settings: AppSettings, newProf
     ...bundle.profile,
     id: newProfileId,
     name: resolveImportName(bundle.profile.name, settings.profiles),
+    // An explicit empty list: no file access until the user adds a folder (harness item 2). Never
+    // carried over from the bundle, and full disk access is a global setting a profile can't hold.
     allowedDirs: [],
     enabledMcpServerIds:      remap(bundle.profile.enabledMcpServerIds,      srvMap),
     enabledOpenapiSpecIds:    remap(bundle.profile.enabledOpenapiSpecIds,    specMap),
@@ -222,6 +224,7 @@ export function mergeImport(bundle: ImportBundle, settings: AppSettings, newProf
     enabledTools:             bundle.profile.enabledTools             ?? {},
     maxTools:                 bundle.profile.maxTools                 ?? settings.maxTools,
   };
+  delete (profile as { fullDiskAccess?: unknown }).fullDiskAccess;
 
   const warnings: string[] = [];
   const needCreds = [

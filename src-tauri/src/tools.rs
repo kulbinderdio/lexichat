@@ -47,6 +47,28 @@ pub async fn dispatch_builtin(name: &str, args: &Value, allowed_dirs: &[String],
 
 // ── Sandbox check ─────────────────────────────────────────────────────────────
 
+/// The folders file tools may touch: the configured folders, plus files attached to the chat,
+/// plus — only when the user has explicitly switched on full disk access — the filesystem roots.
+/// An empty result means no file access at all.
+pub(crate) fn file_tool_allow_list(folders: &[String], attached: &[String], full_disk_access: bool) -> Vec<String> {
+    let mut allow = folders.to_vec();
+    allow.extend(attached.iter().cloned());
+    if full_disk_access {
+        allow.extend(filesystem_roots());
+    }
+    allow
+}
+
+fn filesystem_roots() -> Vec<String> {
+    #[cfg(windows)]
+    return (b'A'..=b'Z')
+        .map(|d| format!("{}:\\", d as char))
+        .filter(|r| std::path::Path::new(r).exists())
+        .collect();
+    #[cfg(not(windows))]
+    vec!["/".to_string()]
+}
+
 pub(crate) fn check_path(path: &str, allowed_dirs: &[String]) -> Result<(), String> {
     // /work/* is the run_python (Pyodide) virtual filesystem — NOT a real path the file tools can
     // reach. It's where large tool results are staged. If the model tries list_files/read_file on
@@ -58,8 +80,15 @@ pub(crate) fn check_path(path: &str, allowed_dirs: &[String]) -> Result<(), Stri
              it with Python, e.g. `import json; data = json.load(open('{path}'))`."
         ));
     }
+    // An empty list means NO file access (harness item 2). It used to mean every file the account
+    // can reach — and an imported profile starts with an empty list. Full disk access is a separate
+    // switch that adds the filesystem roots (see `file_tool_allow_list`).
     if allowed_dirs.is_empty() {
-        return Ok(());
+        return Err(format!(
+            "No folder is set up for file tools, so '{path}' cannot be accessed. Tell the user to \
+             add a folder in Settings → Sandbox (or attach the file to the chat). Do not retry \
+             with a different path."
+        ));
     }
     // Try to canonicalize (resolves symlinks, "..", etc.)
     // On Windows canonicalize() adds a \\?\ prefix — we must canonicalize
@@ -2130,8 +2159,59 @@ mod tests {
     // ── check_path ────────────────────────────────────────────────────────────
 
     #[test]
-    fn check_path_allowed_when_no_restrictions() {
-        assert!(check_path("/any/path", &[]).is_ok());
+    fn check_path_refuses_everything_when_no_folder_is_set() {
+        // Harness item 2 replaces `check_path_allowed_when_no_restrictions`, which asserted the
+        // unsafe old behaviour: an empty list meant every file the account can reach. An imported
+        // profile starts with an empty list, so a shared profile got full disk access.
+        assert!(check_path("/any/path", &[]).is_err());
+    }
+
+    /// With no folder set, every file tool is refused — and the files are left untouched.
+    #[tokio::test]
+    async fn file_tools_refuse_everything_when_no_folder_is_set() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("secret.txt");
+        fs::write(&file, "do not touch").unwrap();
+        let f = file.to_string_lossy().to_string();
+        let d = dir.path().to_string_lossy().to_string();
+        let moved = dir.path().join("moved.txt").to_string_lossy().to_string();
+        let none: Vec<String> = vec![];
+
+        let calls = [
+            ("read_file",   serde_json::json!({ "path": f })),
+            ("write_file",  serde_json::json!({ "path": f, "content": "overwritten" })),
+            ("list_files",  serde_json::json!({ "path": d })),
+            ("move_file",   serde_json::json!({ "source": f, "destination": moved })),
+            ("delete_file", serde_json::json!({ "path": f })),
+        ];
+        for (tool, args) in calls {
+            let out = dispatch_builtin(tool, &args, &none, 5).await;
+            assert!(out.contains("No folder"), "{tool} was not refused: {out}");
+        }
+        assert_eq!(fs::read_to_string(&file).unwrap(), "do not touch", "the file must be untouched");
+        assert!(!std::path::Path::new(&moved).exists());
+    }
+
+    /// Full disk access is a separate, explicit switch — never the meaning of an empty list.
+    #[tokio::test]
+    async fn full_disk_access_works_only_when_switched_on() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("notes.txt");
+        fs::write(&file, "full access works").unwrap();
+        let args = serde_json::json!({ "path": file.to_string_lossy() });
+
+        let off = file_tool_allow_list(&[], &[], false);
+        assert!(off.is_empty());
+        assert!(dispatch_builtin("read_file", &args, &off, 5).await.contains("No folder"));
+
+        let on = file_tool_allow_list(&[], &[], true);
+        assert!(dispatch_builtin("read_file", &args, &on, 5).await.contains("full access works"));
+
+        // There is no magic value a profile's folder list could carry to switch it on.
+        assert!(check_path(&file.to_string_lossy(), &["*".into()]).is_err());
+        // Attached files stay reachable without it.
+        let attached = file_tool_allow_list(&[], &[file.to_string_lossy().to_string()], false);
+        assert!(dispatch_builtin("read_file", &args, &attached, 5).await.contains("full access works"));
     }
 
     // Canonicalize the temp dir so symlinks (e.g. /var → /private/var on macOS) are resolved,

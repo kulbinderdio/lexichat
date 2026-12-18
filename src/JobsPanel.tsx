@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Profile, StoredMCPServer } from "./AdminPanel";
+import { fileAccessFor } from "./fileAccess";
 import { save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -116,7 +117,7 @@ function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function resolveProfileContext(
+export function resolveProfileContext(
   profile: Profile,
   selectedSpecIds: string[],
   selectedMcpIds: string[],
@@ -124,13 +125,15 @@ function resolveProfileContext(
   globalAllowedDirs: string[] = [],
   registrySpecs: import("./AdminPanel").StoredOpenAPISpec[] = [],
   registryMcp: import("./AdminPanel").StoredMCPServer[] = [],
+  globalFullDiskAccess = false,
 ): import("./jobTypes").JobProfileContext {
-  const allowed_dirs = (profile.allowedDirs?.length ?? 0) > 0
-    ? profile.allowedDirs!
-    : globalAllowedDirs;
+  // Same rule as chat (harness item 2): an explicitly empty profile list means no file access;
+  // it no longer falls back to the global folders.
+  const access = fileAccessFor(profile, { allowedDirs: globalAllowedDirs, fullDiskAccess: globalFullDiskAccess });
   return {
     ollama_host: profile.host ?? "http://localhost:11434",
-    allowed_dirs,
+    allowed_dirs: access.dirs,
+    full_disk_access: access.fullDiskAccess,
     openapi_specs: registrySpecs
       .filter(s => s.enabled !== false && selectedSpecIds.includes(s.id))
       .map(s => ({ id: s.id, title: s.title, base_url: s.base_url, spec_json: s.spec_json, auth: s.auth, response_exclude: s.response_exclude })),
@@ -217,12 +220,13 @@ interface Props {
   globalMcpServers: import("./AdminPanel").StoredMCPServer[];
   globalEnabledTools: Record<string, boolean>;
   globalAllowedDirs: string[];
+  globalFullDiskAccess?: boolean;
   onClose: () => void;
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, onClose }: Props) {
+export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess = false, onClose }: Props) {
   const [tab, setTab]               = useState<"jobs" | "history">("jobs");
   const [jobs, setJobs]             = useState<ScheduledJob[]>([]);
   const [runs, setRuns]             = useState<JobRun[]>([]);
@@ -368,6 +372,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
             globalMcpServers={globalMcpServers}
             globalEnabledTools={globalEnabledTools}
             globalAllowedDirs={globalAllowedDirs}
+            globalFullDiskAccess={globalFullDiskAccess}
             activeProfileId={activeProfileId}
             editingJob={editingJob}
             runningIds={runningIds}
@@ -404,7 +409,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
 
 // ── Jobs tab ──────────────────────────────────────────────────────────────────
 
-function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, activeProfileId, editingJob, runningIds, error, onEdit, onSave, onCancel, onDelete, onRunNow, onDesign, onNew, onToggle }: {
+function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, activeProfileId, editingJob, runningIds, error, onEdit, onSave, onCancel, onDelete, onRunNow, onDesign, onNew, onToggle }: {
   jobs: ScheduledJob[];
   models: string[];
   profiles: Profile[];
@@ -412,6 +417,7 @@ function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers,
   globalMcpServers: import("./AdminPanel").StoredMCPServer[];
   globalEnabledTools: Record<string, boolean>;
   globalAllowedDirs: string[];
+  globalFullDiskAccess: boolean;
   activeProfileId: string | null;
   editingJob: ScheduledJob | null;
   runningIds: Set<string>;
@@ -452,6 +458,7 @@ function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers,
         <JobForm job={editingJob} models={models} profiles={profiles}
           globalOpenapiSpecs={globalOpenapiSpecs} globalMcpServers={globalMcpServers}
           globalEnabledTools={globalEnabledTools} globalAllowedDirs={globalAllowedDirs}
+          globalFullDiskAccess={globalFullDiskAccess}
           onSave={onSave} onCancel={onCancel} error={error} />
       </div>
     );
@@ -765,12 +772,13 @@ function MCPServerToolToggle({ srv, checked, disabledTools, onToggleServer, onTo
   );
 }
 
-function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, onSave, onCancel, error }: {
+function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, onSave, onCancel, error }: {
   job: ScheduledJob; models: string[]; profiles: Profile[];
   globalOpenapiSpecs: import("./AdminPanel").StoredOpenAPISpec[];
   globalMcpServers: import("./AdminPanel").StoredMCPServer[];
   globalEnabledTools: Record<string, boolean>;
   globalAllowedDirs: string[];
+  globalFullDiskAccess: boolean;
   onSave: (j: ScheduledJob) => void; onCancel: () => void;
   /** A rejected save. The form stays open on failure, and this is the only branch rendered
    *  then — without it the Save button just appears to do nothing. */
@@ -893,12 +901,13 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
   const handleSave = () => {
     let profile_context: import("./jobTypes").JobProfileContext | null = null;
     if (selectedProfile) {
-      profile_context = resolveProfileContext(selectedProfile, selSpecIds, selMcpIds, disabledMcp, globalAllowedDirs, globalOpenapiSpecs, globalMcpServers);
+      profile_context = resolveProfileContext(selectedProfile, selSpecIds, selMcpIds, disabledMcp, globalAllowedDirs, globalOpenapiSpecs, globalMcpServers, globalFullDiskAccess);
     } else if (effectiveOpenAPI.length > 0 || effectiveMcp.length > 0) {
       // Build context from global settings so the job carries its tool snapshot
       profile_context = {
         ollama_host: globalAllowedDirs.length > 0 ? "" : "",  // uses AppState host at run time
         allowed_dirs: globalAllowedDirs,
+        full_disk_access: globalFullDiskAccess,
         openapi_specs: effectiveOpenAPI.filter(s => selSpecIds.includes(s.id)).map(s => ({
           id: s.id, title: s.title, base_url: s.base_url, spec_json: s.spec_json, auth: s.auth, response_exclude: s.response_exclude,
         })),

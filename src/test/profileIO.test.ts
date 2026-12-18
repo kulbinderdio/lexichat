@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import { buildExportEnvelope, parseImport, mergeImport, dedupeRegistry } from "../profileIO";
 import type { Profile, AppSettings, StoredOpenAPISpec, StoredMCPServer } from "../AdminPanel";
+import { fileAccessFor } from "../fileAccess";
+import { resolveProfileContext } from "../JobsPanel";
 
 const spec = (id: string): StoredOpenAPISpec => ({
   id, title: `Spec ${id}`, base_url: "https://api.example.com", spec_json: "{}",
@@ -66,6 +68,33 @@ describe("mergeImport", () => {
     expect(imported.allowedDirs).toEqual([]);
     expect(res.warnings.some(w => w.includes("Re-enter credentials"))).toBe(true);
     expect(res.warnings.some(w => w.includes("qwen3.6"))).toBe(true); // model missing
+  });
+
+  // Harness item 2: an imported profile starts with an empty folder list, and an empty list
+  // used to mean "every file". It must mean no file access, in chat and in jobs alike — even if
+  // the bundle was crafted to carry folders or a full-access flag, and even if this machine has
+  // full disk access switched on for its own profiles.
+  it("an imported profile with no folders gets no file access", () => {
+    const env = buildExportEnvelope(profile(), settings().toolRegistry);
+    const bundle = parseImport(env)!;
+    (bundle.profile as any).allowedDirs = ["/"];
+    (bundle.profile as any).fullDiskAccess = true;
+    const target = settings({ allowedDirs: ["/Users/dio/Documents"], fullDiskAccess: true });
+    const res = mergeImport(bundle, target, "new-id");
+    const imported = res.settings.profiles.at(-1)!;
+
+    expect(fileAccessFor(imported, res.settings)).toEqual({ dirs: [], fullDiskAccess: false });
+    // Jobs follow the same rule as chat: no falling back to the global folders.
+    const job = resolveProfileContext(imported, [], [], [], res.settings.allowedDirs);
+    expect(job.allowed_dirs).toEqual([]);
+    expect(job.full_disk_access).toBe(false);
+  });
+
+  it("a profile without its own folder list inherits the global folders and switch", () => {
+    const s = settings({ allowedDirs: ["/Users/dio/Documents"], fullDiskAccess: true });
+    const own = profile({ allowedDirs: undefined });
+    expect(fileAccessFor(own, s)).toEqual({ dirs: ["/Users/dio/Documents"], fullDiskAccess: true });
+    expect(fileAccessFor(undefined, settings())).toEqual({ dirs: [], fullDiskAccess: false });
   });
 
   it("does not duplicate an API already in the registry", () => {

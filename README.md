@@ -200,7 +200,7 @@ These ship with the app and cover local-file access and web search. They sit alo
 | `web_search` | DuckDuckGo web search |
 | `compose_email` | Build a base64url-encoded RFC 2822 email (for Gmail API) |
 
-All file tools are sandboxed — they only operate within directories you explicitly allow in Settings.
+All file tools are sandboxed — they only operate within directories you explicitly allow in Settings → Sandbox, plus files you attach to a chat. **With no folder set they can't access any file.** A profile without its own folder list uses the global folders; an imported profile starts with none. **Full disk access** (any file your account can reach) is a separate switch in the same tab — off by default, and never turned on by importing a profile.
 
 ---
 

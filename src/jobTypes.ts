@@ -37,6 +37,7 @@ export interface JobStep {
 export interface JobProfileContext {
   ollama_host: string;
   allowed_dirs: string[];
+  full_disk_access: boolean;
   openapi_specs: JobOpenAPISpec[];
   mcp_servers: JobMCPServer[];
   disabled_mcp_tools: string[];

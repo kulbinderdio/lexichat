@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { buildExportEnvelope, parseImport, mergeImport, type SkillBundle } from "./profileIO";
+import { fileAccessFor } from "./fileAccess";
 import { ChatParams, DEFAULT_CHAT_PARAMS, ChatParamsDefaults, AdvancedParamsContent } from "./ChatParamsPanel";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -225,6 +226,11 @@ export interface AppSettings {
   activeProfileId: string | null;
   chatParams?: ChatParams;
   allowedDirs?: string[];
+  // Let file tools reach any file (harness item 2). Global only — never part of a profile, so an
+  // import can't set it — and it applies only to profiles without their own folder list.
+  fullDiskAccess?: boolean;
+  // The one-time "file tools now need a folder" notice has been shown.
+  sandboxNoticeShown?: boolean;
   wikiEnabled?: boolean;
   // When true, run_python skips the per-session approval prompt (persisted here; seeded into the
   // Rust session flag at startup via set_code_exec_unlocked).
@@ -3136,7 +3142,16 @@ function SkillsTab({ skills, profile, onToggle, onReload }:
 
 // ── Sandbox tab ───────────────────────────────────────────────────────────────
 
-function SandboxTab({ dirs, onChange }: { dirs: string[]; onChange: (dirs: string[]) => void }) {
+function SandboxTab({ dirs, onChange, profileName, inherits, fullDiskAccess, onFullDiskAccess }: {
+  dirs: string[];
+  onChange: (dirs: string[]) => void;
+  /** The active profile, if any — its folders are what this tab edits. */
+  profileName?: string;
+  /** This context uses the global folders (and the global full-disk-access switch). */
+  inherits: boolean;
+  fullDiskAccess: boolean;
+  onFullDiskAccess: (on: boolean) => void;
+}) {
   const [loading, setLoading] = useState(false);
 
   const addFolder = async () => {
@@ -3158,10 +3173,17 @@ function SandboxTab({ dirs, onChange }: { dirs: string[]; onChange: (dirs: strin
     <div className="admin-scroll" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <div style={{ flex: 1 }}>
         <div style={{ padding: "16px 20px 8px", fontSize: 12, opacity: 0.6, lineHeight: 1.5 }}>
-          File tools can only access folders listed here. Add a folder to grant access.
-          {dirs.length === 0 && (
+          File tools can only access folders listed here, plus files you attach to a chat.
+          {profileName && (
+            <span style={{ display: "block", marginTop: 6 }}>
+              {inherits
+                ? <>Profile <b>{profileName}</b> uses the global folders. Adding or removing one gives it its own list.</>
+                : <>These folders belong to profile <b>{profileName}</b> only.</>}
+            </span>
+          )}
+          {dirs.length === 0 && !(inherits && fullDiskAccess) && (
             <span style={{ color: "#fb923c", display: "block", marginTop: 6 }}>
-              No folders selected — file tools are currently unrestricted.
+              No folders selected — file tools can't access any files. Add a folder to grant access.
             </span>
           )}
         </div>
@@ -3177,6 +3199,21 @@ function SandboxTab({ dirs, onChange }: { dirs: string[]; onChange: (dirs: strin
           </section>
         )}
       </div>
+      <section className="admin-section" style={{ padding: "12px 20px" }}>
+        <label style={{ display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12, cursor: inherits ? "pointer" : "default", opacity: inherits ? 1 : 0.5 }}>
+          <input type="checkbox" checked={fullDiskAccess} disabled={!inherits}
+            onChange={e => onFullDiskAccess(e.target.checked)} style={{ marginTop: 2 }} />
+          <span>
+            <b>Full disk access</b> — let file tools read, write, move and delete <i>any</i> file
+            your account can reach, not just the folders above. Off by default; never switched on
+            by importing a profile.
+            {!inherits && <span style={{ display: "block", marginTop: 4 }}>Not available to a profile with its own folder list.</span>}
+            {inherits && fullDiskAccess && (
+              <span style={{ color: "#fb923c", display: "block", marginTop: 4 }}>On — the model can change or delete any of your files.</span>
+            )}
+          </span>
+        </label>
+      </section>
       <div className="admin-footer-bar">
         <button className="btn primary" onClick={addFolder} disabled={loading}>
           {loading ? "…" : "+ Add Folder"}
@@ -3355,7 +3392,11 @@ export function AdminPanel({ settings, onSave, onClose }: Props) {
   const ctxMCP     = draft.toolRegistry.mcpServers;
   const ctxOpenAPI = draft.toolRegistry.openapiSpecs;
   const ctxSparql  = draft.toolRegistry.sparqlEndpoints;
-  const ctxDirs    = (activeProfile ? activeProfile.allowedDirs  : draft.allowedDirs)  ?? [];
+  // What the file tools actually get for this context (harness item 2): a profile without its own
+  // list inherits the global folders and the full-disk-access switch.
+  const ctxAccess  = fileAccessFor(activeProfile, draft);
+  const ctxDirs    = ctxAccess.dirs;
+  const ctxInherits = !activeProfile || activeProfile.allowedDirs === undefined;
 
   const setCtxMCP = (servers: StoredMCPServer[]) => {
     setDraft(d => {
@@ -3461,7 +3502,16 @@ export function AdminPanel({ settings, onSave, onClose }: Props) {
           {tab === "openapi" && <OpenAPITab stored={ctxOpenAPI} onChange={setCtxOpenAPI} />}
           {tab === "sparql"  && <SparqlTab stored={ctxSparql} onChange={setCtxSparql} />}
           {tab === "mcp"     && <MCPTab stored={ctxMCP} onChange={setCtxMCP} />}
-          {tab === "sandbox" && <SandboxTab dirs={ctxDirs} onChange={setCtxDirs} />}
+          {tab === "sandbox" && (
+            <SandboxTab
+              dirs={ctxDirs}
+              onChange={setCtxDirs}
+              profileName={activeProfile?.name}
+              inherits={ctxInherits}
+              fullDiskAccess={draft.fullDiskAccess === true}
+              onFullDiskAccess={on => setDraft(d => ({ ...d, fullDiskAccess: on }))}
+            />
+          )}
           {tab === "server"  && <ServerTab  settings={draft} onChange={setDraft} />}
           {tab === "defaults" && <DefaultsTab settings={draft} onChange={setDraft} />}
         </div>

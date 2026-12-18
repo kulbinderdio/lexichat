@@ -20,6 +20,7 @@ import { UsageRail, UsageHistoryModal } from "./UsagePanel";
 import { MaskEditor } from "./MaskEditor";
 import { HistoryPanel, ConversationMeta } from "./HistoryPanel";
 import { WikiGraphPanel } from "./WikiGraphPanel";
+import { fileAccessFor } from "./fileAccess";
 import "./App.css";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -55,6 +56,7 @@ interface ChatMessage {
   toolImageNote?: string;    // which image model produced toolImages (generate_image only)
   artifact?: { title: string; html: string }; // model-authored HTML artifact (create_artifact)
   savePrompt?: string[];     // run_python output files awaiting a folder — rendered with a Save button
+  addFolderPrompt?: boolean; // file tools have no folder — rendered with an "Add folder" button
   fullResult?: string;       // FULL untruncated tool result (connector viewer) — NOT persisted
   fullTruncated?: boolean;   // true if even fullResult hit the display cap
   wireBase?: number;         // backend wire length just before this user message — the truncation
@@ -2105,6 +2107,23 @@ export default function App() {
     }
   };
 
+  // "Add folder" on the one-time sandbox notice: add it where the file tools will use it — the
+  // active profile's own list if it has one, otherwise the global list.
+  const addFolderFromNotice = async (noticeId: string) => {
+    const dir = await open({ directory: true, title: "Choose a folder file tools may use" }).catch(() => null);
+    if (!dir || typeof dir !== "string") return;
+    const active = settings.profiles.find(p => p.id === settings.activeProfileId);
+    const next: AppSettings = active && active.allowedDirs !== undefined
+      ? { ...settings, profiles: settings.profiles.map(p => p.id === active.id
+          ? { ...p, allowedDirs: [...(p.allowedDirs ?? []).filter(d => d !== dir), dir] } : p) }
+      : { ...settings, allowedDirs: [...(settings.allowedDirs ?? []).filter(d => d !== dir), dir] };
+    saveSettings(next);
+    setSettings(next);
+    await syncServers(next);
+    setMessages(prev => prev.map(m => m.id === noticeId
+      ? { ...m, text: `File tools can now use ${dir}.`, addFolderPrompt: undefined } : m));
+  };
+
   // Save stashed run_python output file(s) when the user clicks the Save button on the notice.
   const saveOutputFiles = async (noticeId: string) => {
     const dir = await open({ directory: true, title: "Choose a folder to save the output file(s)" }).catch(() => null);
@@ -3331,7 +3350,8 @@ export default function App() {
     // Default backend (for the job designer + background jobs that carry no explicit server):
     // the profile's chosen server, else the first configured server.
     const defSrv = (s.servers ?? []).find(x => x.id === profile?.serverId) ?? (s.servers ?? [])[0];
-    const dirs = profile?.allowedDirs ?? s.allowedDirs ?? [];
+    // One rule for chat and jobs (harness item 2): see fileAccessFor.
+    const { dirs, fullDiskAccess } = fileAccessFor(profile, s);
     await invoke("set_mcp_servers",   { servers: mcp }).catch(() => {});
     await invoke("set_openapi_specs", { specs: openapi.filter(sp => sp.enabled !== false) }).catch(() => {});
     await invoke("set_sparql_endpoints", { endpoints: sparql.filter(ep => ep.enabled !== false) }).catch(() => {});
@@ -3339,6 +3359,7 @@ export default function App() {
       await invoke("set_backend", { args: { base_url: defSrv.baseUrl, provider: defSrv.provider, api_key: defSrv.apiKey ?? null } }).catch(() => {});
     }
     await invoke("set_allowed_dirs",  { dirs }).catch(() => {});
+    await invoke("set_full_disk_access", { args: { enabled: fullDiskAccess } }).catch(() => {});
   };
 
   // On first mount: migrate persisted allowed_dirs from Rust if not yet in frontend settings
@@ -3356,6 +3377,20 @@ export default function App() {
           saveSettings(s);
           setSettings(s);
         }
+      }
+      // Harness item 2: an empty folder list used to mean "every file" and now means none. Tell
+      // anyone left without file access, once, and offer to add a folder.
+      if (!s.sandboxNoticeShown) {
+        const active = s.profiles.find(p => p.id === s.activeProfileId);
+        const access = fileAccessFor(active, s);
+        if (access.dirs.length === 0 && !access.fullDiskAccess) {
+          setMessages(prev => [...prev, { id: uid(), role: "notice", addFolderPrompt: true,
+            text: "File tools now need a folder: with none set they can't read or change any file " +
+                  "(files you attach still work). Add a folder, or manage this in Settings → Sandbox." }]);
+        }
+        s = { ...s, sandboxNoticeShown: true };
+        saveSettings(s);
+        setSettings(s);
       }
       await syncServers(s);
     };
@@ -3466,6 +3501,7 @@ export default function App() {
           globalMcpServers={settings.toolRegistry.mcpServers}
           globalEnabledTools={settings.enabledTools ?? {}}
           globalAllowedDirs={settings.allowedDirs ?? []}
+          globalFullDiskAccess={settings.fullDiskAccess === true}
           onClose={() => setView("chat")}
         />
       )}
@@ -3547,6 +3583,9 @@ export default function App() {
                   <span>ℹ {msg.text}</span>
                   {msg.savePrompt && (
                     <button className="copy-btn" style={{ fontStyle: "normal" }} onClick={() => saveOutputFiles(msg.id)}>💾 Save…</button>
+                  )}
+                  {msg.addFolderPrompt && (
+                    <button className="copy-btn" style={{ fontStyle: "normal" }} onClick={() => addFolderFromNotice(msg.id)}>📁 Add folder…</button>
                   )}
                 </div>
               );

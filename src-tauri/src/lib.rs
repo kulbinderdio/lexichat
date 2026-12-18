@@ -34,6 +34,9 @@ pub struct AppState {
     pub mcp_servers:          Mutex<Vec<MCPServerConfig>>,
     pub mcp_connections:      tokio::sync::Mutex<HashMap<String, MCPConnection>>,
     pub allowed_dirs:         Mutex<Vec<String>>,
+    /// The active profile may use any file (harness item 2). Off by default and never set by an
+    /// import: the frontend sends it only from the global setting, for profiles that inherit it.
+    pub full_disk_access:     Mutex<bool>,
     pub skills:               Mutex<Vec<skills::RegisteredSkill>>,
     pub jobs:                 Mutex<Vec<jobs::ScheduledJob>>,
     pub job_runs:             Mutex<Vec<jobs::JobRun>>,
@@ -122,6 +125,15 @@ pub struct AppState {
     pub dev_run_seq: std::sync::atomic::AtomicU64,
 }
 
+impl AppState {
+    /// What the file tools may touch for the active profile: its folders, plus the filesystem
+    /// roots if full disk access is on. Empty means no file access.
+    pub fn file_tool_dirs(&self) -> Vec<String> {
+        let folders = self.allowed_dirs.lock().unwrap().clone();
+        tools::file_tool_allow_list(&folders, &[], *self.full_disk_access.lock().unwrap())
+    }
+}
+
 impl Default for AppState {
     fn default() -> Self {
         let saved = std::fs::read_to_string(allowed_dirs_path())
@@ -137,6 +149,7 @@ impl Default for AppState {
             mcp_servers:     Mutex::new(Vec::new()),
             mcp_connections: tokio::sync::Mutex::new(HashMap::new()),
             allowed_dirs:    Mutex::new(saved),
+            full_disk_access: Mutex::new(false),
             skills:          Mutex::new(skills::load_skills()),
             jobs:            Mutex::new(jobs::load_jobs()),
             job_runs:        Mutex::new(jobs::load_runs()),
@@ -887,7 +900,7 @@ async fn send_message(
 
     let specs_snapshot: Vec<openapi::RegisteredSpec> = state.openapi_specs.lock().unwrap().clone();
     let sparql_snapshot: Vec<sparql::RegisteredSparqlEndpoint> = state.sparql_endpoints.lock().unwrap().clone();
-    let allowed_dirs_snapshot: Vec<String> = state.allowed_dirs.lock().unwrap().clone();
+    let allowed_dirs_snapshot: Vec<String> = state.file_tool_dirs();
     // Offer a skill when (a) the active profile enables it (None = all) and (b) every tool it
     // `requires` is available — so run_python skills need the sandbox, but instructions-only skills
     // (citation-format, literature-review, …) show up anywhere.
@@ -1366,7 +1379,7 @@ async fn call_tool_from_code(
 
     let specs = state.openapi_specs.lock().unwrap().clone();
     let sparql = state.sparql_endpoints.lock().unwrap().clone();
-    let allowed_dirs = state.allowed_dirs.lock().unwrap().clone();
+    let allowed_dirs = state.file_tool_dirs();
     let builtins = state.run_callable_builtins.lock().unwrap().clone();
     let mut ext = external_tool_catalog(&specs, &sparql);
     // MCP tools (name + description + input schema) from the active connections.
@@ -1659,6 +1672,14 @@ fn read_image_data_url(path: String) -> Result<String, String> {
 fn set_allowed_dirs(dirs: Vec<String>, state: State<'_, AppState>) -> Result<(), String> {
     *state.allowed_dirs.lock().unwrap() = dirs;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct FullDiskAccessArgs { enabled: bool }
+
+#[tauri::command]
+fn set_full_disk_access(args: FullDiskAccessArgs, state: State<'_, AppState>) {
+    *state.full_disk_access.lock().unwrap() = args.enabled;
 }
 
 /// Parse a set of OpenAPI specs and return their tool lists without touching AppState.
@@ -2792,6 +2813,7 @@ pub fn run() {
             add_allowed_dir,
             remove_allowed_dir,
             set_allowed_dirs,
+            set_full_disk_access,
             respond_code_permission,
             set_code_exec_unlocked,
             set_image_gen_config,

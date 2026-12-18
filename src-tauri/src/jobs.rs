@@ -72,6 +72,9 @@ fn default_catch_up() -> bool { true }
 pub struct JobProfileContext {
     pub ollama_host:        String,
     pub allowed_dirs:       Vec<String>,
+    /// Snapshot of the profile's full-disk-access switch (harness item 2); false if absent.
+    #[serde(default)]
+    pub full_disk_access:   bool,
     pub openapi_specs:      Vec<JobOpenAPISpec>,
     pub mcp_servers:        Vec<JobMCPServer>,
     pub disabled_mcp_tools: Vec<String>,
@@ -541,7 +544,8 @@ pub async fn execute_job<R: tauri::Runtime>(
         let r = agent_loop(
             &backend, &job.model, &system_prompt, &[], &job_groups, 0,
             None, None, &conversation,
-            registered_specs, Vec::new(), &temp_mcp, ctx.allowed_dirs.clone(),
+            registered_specs, Vec::new(), &temp_mcp,
+            crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
             Vec::new(), // no attached-file sandbox paths in jobs
             10, 0, app, true, job.allow_code_exec, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), // jobs aren't user-cancellable
@@ -554,7 +558,7 @@ pub async fn execute_job<R: tauri::Runtime>(
     } else {
         // ── Fallback: use active AppState (global jobs / backward compat) ──────
         let specs        = state.openapi_specs.lock().unwrap().clone();
-        let allowed_dirs = state.allowed_dirs.lock().unwrap().clone();
+        let allowed_dirs = state.file_tool_dirs();
 
         // Per-step tool selection now happens inside the agent loop (see agent_loop).
         let mut all_tools = all_tools;

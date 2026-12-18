@@ -2795,8 +2795,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         // File tools may also touch the user's attached files (`sandbox_paths`), not just the
         // configured sandbox dirs — so "read/summarise this attached PDF" works even when the
         // file lives outside a sandbox folder. `check_path` still rejects anything else.
-        let mut allow = allowed_dirs.to_vec();
-        allow.extend(sandbox_paths.iter().cloned());
+        let allow = crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false);
         let result = crate::tools::dispatch_builtin(name, args, &allow, web_search_results).await;
 
         // In silent (job) mode, compose_email returns a large base64 string that
@@ -3386,6 +3385,49 @@ mod tests {
 
         let err = complete(&Backend::ollama(server.uri()), "missing", "s", "u").await.unwrap_err();
         assert!(err.to_string().contains("404"), "got: {err}");
+    }
+
+    /// Harness item 2: closing the empty sandbox must not lock the user out of their own
+    /// attachments. With no folder set, a file attached to the chat is still readable.
+    #[tokio::test]
+    async fn an_attached_file_is_readable_when_no_folder_is_set() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("invoice.txt");
+        std::fs::write(&file, "The invoice total is 42 pounds.").unwrap();
+        let path = file.to_string_lossy().to_string();
+
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call("read_file", serde_json::json!({ "path": path })),
+            test_rig::ollama_text("The total is 42 pounds."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let read_file = crate::tools::all_builtin_schemas().into_iter()
+            .find(|s| s["function"]["name"] == "read_file")
+            .and_then(|s| serde_json::from_value::<ToolSchema>(s).ok())
+            .unwrap();
+        let groups = vec![ToolGroup { label: "Files".into(), description: "Files".into(), tools: vec![read_file] }];
+        let conversation = Mutex::new(vec![WireMessage {
+            role: "user".into(), content: Some("What is the total on the attached invoice?".into()),
+            tool_calls: None, tool_call_id: None, name: None, images: None,
+        }]);
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+
+        let r = agent_loop(
+            &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
+            &conversation, vec![], vec![], &mcp,
+            vec![],            // allowed_dirs: no folder set
+            vec![path.clone()], // sandbox_paths: the attached file
+            10, 0, app.handle(), false, false, false, 5, 0,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
+        ).await;
+
+        assert!(r.is_ok(), "{r:?}");
+        let conv = conversation.lock().unwrap();
+        let result = conv.iter().find(|m| m.role == "tool").expect("read_file ran");
+        assert!(result.content.as_deref().unwrap_or("").contains("The invoice total is 42 pounds."),
+            "attached file should be readable: {:?}", result.content);
     }
 
     /// Drive the real agent loop against an Ollama that rejects the first sample's tool call
