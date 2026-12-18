@@ -1770,6 +1770,15 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // tools (and skips per-step selection) so a non-tool model degrades to plain chat.
     let mut disable_tools = false;
     let discoverable_total: usize = tool_groups.iter().map(|g| g.tools.len()).sum();
+    // Every tool this RUN may use (harness item 4): what it was given, plus the two meta-tools,
+    // which can only reach tools and skills of this run anyway. Checked against what the run may
+    // use, not what this step showed — per-step selection and discovery hide tools that are still
+    // allowed. Switching a tool off used to only hide it: dispatch ran any built-in by name.
+    let run_tools: std::collections::HashSet<&str> = always_tools.iter()
+        .chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
+        .map(|t| t.function.name.as_str())
+        .chain(["find_tools", "use_skill"])
+        .collect();
     // Discovery mode is only meaningful once there are more tools than we'd send wholesale.
     let discover_active = discover_tools && discoverable_total > SELECTION_THRESHOLD;
     // In discovery mode the model must be told specialized tools are loaded on demand.
@@ -2201,6 +2210,23 @@ pub async fn agent_loop<R: tauri::Runtime>(
             // artifact budget so the model doesn't endlessly "refine" a map/chart it already produced.
             total_tool_calls += 1;
             if artifact_emitted { post_artifact_tool_calls += 1; }
+
+            // A tool this run was not given (guessed, or injected by a document or web page) is
+            // refused, however it was asked for. See `run_tools`.
+            if !run_tools.contains(name.as_str()) {
+                let result = format!("Error: the tool '{name}' is not available in this chat. \
+                    Use only the tools you were given.");
+                if !silent {
+                    let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
+                    let _ = app.emit("agent-tool-result", ToolResultEvent {
+                        name: name.clone(), image_note: None, result: result.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
+                }
+                conversation.lock().unwrap().push(WireMessage {
+                    role: "tool".into(), content: Some(result),
+                    tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None,
+                });
+                continue;
+            }
 
             // Discovery meta-tool: load specialized tools matching the query so they become
             // callable next step. Handled here (not dispatch_tool) because it mutates the per-run
@@ -3385,6 +3411,114 @@ mod tests {
 
         let err = complete(&Backend::ollama(server.uri()), "missing", "s", "u").await.unwrap_err();
         assert!(err.to_string().contains("404"), "got: {err}");
+    }
+
+    fn builtin_schema(name: &str) -> ToolSchema {
+        crate::tools::all_builtin_schemas().into_iter()
+            .find(|s| s["function"]["name"] == name)
+            .and_then(|s| serde_json::from_value::<ToolSchema>(s).ok())
+            .unwrap_or_else(|| panic!("no built-in {name}"))
+    }
+
+    fn user_says(text: &str) -> Mutex<Vec<WireMessage>> {
+        Mutex::new(vec![WireMessage {
+            role: "user".into(), content: Some(text.into()),
+            tool_calls: None, tool_call_id: None, name: None, images: None,
+        }])
+    }
+
+    /// Harness item 4: switching a tool off used to only hide it. dispatch_tool ran any built-in
+    /// by name, so a guessed or injected delete_file worked in a chat that was only given read_file.
+    #[tokio::test]
+    async fn a_tool_not_offered_in_the_run_is_refused() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let file = base.join("keep.txt");
+        std::fs::write(&file, "precious").unwrap();
+
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call("delete_file", serde_json::json!({ "path": file.to_string_lossy() })),
+            test_rig::ollama_text("Done."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        // A read-only chat: only read_file is offered.
+        let groups = vec![ToolGroup { label: BUILTIN_GROUP.into(), description: "Files".into(),
+            tools: vec![builtin_schema("read_file")] }];
+        let conversation = user_says("Tidy up my folder.");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+
+        let r = agent_loop(
+            &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
+            &conversation, vec![], vec![], &mcp,
+            vec![base.to_string_lossy().to_string()], vec![],
+            10, 0, app.handle(), false, false, false, 5, 0,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
+        ).await;
+
+        assert!(r.is_ok(), "{r:?}");
+        assert!(file.exists(), "a tool that was never offered must not run");
+        let conv = conversation.lock().unwrap();
+        let result = conv.iter().find(|m| m.role == "tool").expect("a tool result");
+        assert!(result.content.as_deref().unwrap_or("").contains("delete_file"),
+            "the refusal names the tool: {:?}", result.content);
+    }
+
+    /// The check is on what the RUN may use, not what this step showed: a tool loaded later
+    /// through find_tools is part of the run and must still work.
+    #[tokio::test]
+    async fn a_tool_loaded_through_find_tools_can_be_called() {
+        use crate::test_rig;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _data = test_rig::TempDataDir::new();
+
+        // An API with more operations than are sent wholesale, so discovery mode is active.
+        let api = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/zebra"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("zebras: 7"))
+            .mount(&api).await;
+        let mut paths = serde_json::Map::new();
+        for i in 0..SELECTION_THRESHOLD + 5 {
+            paths.insert(format!("/widget{i}"), serde_json::json!({ "get": {
+                "operationId": format!("getWidget{i}"), "summary": format!("Get widget number {i}") } }));
+        }
+        paths.insert("/zebra".into(), serde_json::json!({ "get": {
+            "operationId": "getZebraInventory", "summary": "Fetch the zebra inventory" } }));
+        let spec_json = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Shop", "version": "1" },
+            "paths": paths }).to_string();
+        let tools = crate::openapi::parse_spec("Shop", &api.uri(), &spec_json).unwrap();
+        let zebra = tools.iter().find(|t| t.name.contains("zebra")).unwrap().name.clone();
+        let schemas: Vec<ToolSchema> = tools.iter()
+            .filter_map(|t| serde_json::from_value::<ToolSchema>(t.schema.clone()).ok()).collect();
+        let spec = RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: api.uri(),
+            auth: Default::default(), tools, response_exclude: vec![] };
+
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call("find_tools", serde_json::json!({ "query": "zebra inventory" })),
+            test_rig::ollama_tool_call(&zebra, serde_json::json!({})),
+            test_rig::ollama_text("There are 7 zebras."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let groups = vec![ToolGroup { label: "Shop".into(), description: "Shop API".into(), tools: schemas }];
+        let conversation = user_says("How many zebras are in stock?");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+
+        let r = agent_loop(
+            &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
+            &conversation, vec![spec], vec![], &mcp, vec![], vec![],
+            10, 0, app.handle(), false, false, false, 6, 0,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            true, // discover_tools
+            vec![],
+        ).await;
+
+        assert!(r.is_ok(), "{r:?}");
+        let conv = conversation.lock().unwrap();
+        let results: Vec<&str> = conv.iter().filter(|m| m.role == "tool")
+            .map(|m| m.content.as_deref().unwrap_or("")).collect();
+        assert!(results.iter().any(|c| c.contains("zebras: 7")), "loaded tool should run: {results:?}");
     }
 
     /// Harness item 2: closing the empty sandbox must not lock the user out of their own

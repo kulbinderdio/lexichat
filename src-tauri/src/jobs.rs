@@ -748,6 +748,32 @@ mod tests {
         assert!(state.jobs.lock().unwrap()[0].last_run_at.is_some(), "last_run_at updated");
     }
 
+    /// Harness item 4: jobs deliberately get the wiki WITHOUT wiki_delete (see
+    /// `wiki_schemas_for_jobs`), but leaving the schema out only hid it — dispatch ran it by name.
+    #[tokio::test]
+    async fn wiki_delete_is_refused_in_a_scheduled_job() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        let page = crate::wiki::wiki_dir().join("notes.md");
+        std::fs::write(&page, "# Notes\nKeep me.").unwrap();
+
+        let model = crate::test_rig::scripted_ollama(vec![
+            crate::test_rig::ollama_tool_call("wiki_delete", serde_json::json!({ "path": "notes.md" })),
+            crate::test_rig::ollama_text("Cleaned up the wiki."),
+        ]).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = crate::ollama::Backend::ollama(model.uri());
+        let mut job = test_job("Wiki tidy");
+        job.enabled_builtin_tools = vec!["wiki_read".into(), "wiki_write".into(), "wiki_delete".into()];
+        state.jobs.lock().unwrap().push(job.clone());
+
+        let run = super::run_scheduled_job(app.handle(), job).await;
+
+        assert!(matches!(run.status, super::RunStatus::Success), "job failed: {:?}", run.error);
+        assert!(page.exists(), "a job must not be able to delete wiki pages");
+    }
+
     /// Switching a job's schedule type in the UI used to MERGE the new type over the old fields,
     /// producing e.g. Weekly with a leftover `hours` and no `weekday`. That fails to deserialize,
     /// so save_job rejected the whole job and the Save button looked dead. Guard both halves.

@@ -119,6 +119,9 @@ pub struct AppState {
     /// Built-in tool names the active run may call from code (the profile's enabled built-ins,
     /// minus run_python itself). Used to gate `call_tool_from_code`.
     pub run_callable_builtins: Mutex<std::collections::HashSet<String>>,
+    /// Every tool name the current chat run was given (built-ins, OpenAPI, SPARQL, and MCP tools
+    /// minus the ones the profile switched off). Code mode may only list and call these.
+    pub run_tool_names: Mutex<std::collections::HashSet<String>>,
     /// Dev control server (debug builds): in-flight `/dev/run` requests, keyed by id. The server
     /// parks a oneshot here and the frontend resolves it via `dev_control_report` with the trace.
     pub pending_dev_run: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<serde_json::Value>>>,
@@ -177,6 +180,7 @@ impl Default for AppState {
             code_tools_allowed: Mutex::new(false),
             debug_full_context: Mutex::new(false),
             run_callable_builtins: Mutex::new(std::collections::HashSet::new()),
+            run_tool_names: Mutex::new(std::collections::HashSet::new()),
             pending_dev_run: Mutex::new(HashMap::new()),
             dev_run_seq: std::sync::atomic::AtomicU64::new(0),
         }
@@ -898,6 +902,13 @@ async fn send_message(
         }
     }
 
+    // Code mode may list and call only what this run was given (harness item 4) — before, it
+    // offered every tool of every connected MCP server, including ones the profile switched off.
+    *state.run_tool_names.lock().unwrap() = always_tools.iter()
+        .chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
+        .map(|t| t.function.name.clone())
+        .collect();
+
     let specs_snapshot: Vec<openapi::RegisteredSpec> = state.openapi_specs.lock().unwrap().clone();
     let sparql_snapshot: Vec<sparql::RegisteredSparqlEndpoint> = state.sparql_endpoints.lock().unwrap().clone();
     let allowed_dirs_snapshot: Vec<String> = state.file_tool_dirs();
@@ -1366,6 +1377,15 @@ async fn call_tool_from_code(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
+    code_mode_call(&state, &app, call).await
+}
+
+/// The body of `call_tool_from_code`, callable from tests with a mock app.
+async fn code_mode_call<R: tauri::Runtime>(
+    state: &AppState,
+    app: &AppHandle<R>,
+    call: CallToolFromCodeArgs,
+) -> Result<serde_json::Value, String> {
     // Channel self-test (dev): echo args straight back, bypassing gates — isolates the
     // worker↔runner↔Rust round-trip from model/tool/permission concerns.
     if call.name == "__echo__" {
@@ -1381,12 +1401,15 @@ async fn call_tool_from_code(
     let sparql = state.sparql_endpoints.lock().unwrap().clone();
     let allowed_dirs = state.file_tool_dirs();
     let builtins = state.run_callable_builtins.lock().unwrap().clone();
+    // Only tools this run was given (see `run_tool_names`): connected is not the same as enabled.
+    let run_tools = state.run_tool_names.lock().unwrap().clone();
     let mut ext = external_tool_catalog(&specs, &sparql);
     // MCP tools (name + description + input schema) from the active connections.
     let mcp: Vec<(String, String, serde_json::Value)> = state.mcp_connections.lock().await.values()
         .flat_map(|c| c.tools.iter().map(|t| (t.name.clone(), t.description.clone(), t.input_schema.clone())))
         .collect();
     ext.extend(mcp);
+    ext.retain(|(n, _, _)| run_tools.contains(n));
 
     // Discovery: list all callable tools, with parameter schemas so code can build correct args.
     if call.name == "__list__" {
@@ -1405,7 +1428,7 @@ async fn call_tool_from_code(
 
     let result = ollama::call_one_tool(
         &call.name, &call.args, &specs, &sparql, &state.mcp_connections,
-        &allowed_dirs, &[], 10, &app,
+        &allowed_dirs, &[], 10, app,
     ).await;
 
     // Hard size cap to protect worker memory.
@@ -2888,6 +2911,44 @@ mod tests {
     use super::supersede_run;
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// Harness item 4: code mode offered every tool of every connected MCP server, so a Python
+    /// script could call one the profile had switched off.
+    #[tokio::test]
+    async fn code_cannot_call_an_mcp_tool_the_profile_has_off() {
+        use tauri::Manager;
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not available — skipping");
+            return;
+        }
+        let _data = crate::test_rig::TempDataDir::new();
+        let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
+        let conn = super::MCPConnection::connect(super::MCPServerConfig {
+            id: "stub".into(), name: "Stub".into(), command: format!("node {stub}"),
+            args: vec![], env: std::collections::HashMap::new(), enabled: true,
+            auth: super::AuthConfig::None, enable_apps: false,
+        }).await.expect("connect to stub");
+        assert!(conn.tools.iter().any(|t| t.name == "stub_report_env"), "stub offers report_env");
+
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<super::AppState>();
+        state.mcp_connections.lock().await.insert("stub".into(), conn);
+        *state.code_tools_allowed.lock().unwrap() = true;
+        // What send_message records for a run whose profile has stub_report_env switched off.
+        *state.run_tool_names.lock().unwrap() = ["stub_echo".to_string()].into_iter().collect();
+        let call = |name: &str, args: serde_json::Value| super::CallToolFromCodeArgs { name: name.into(), args };
+
+        let off = super::code_mode_call(&state, app.handle(), call("stub_report_env", serde_json::json!({}))).await;
+        assert!(off.is_err(), "a switched-off MCP tool must be refused: {off:?}");
+
+        let listed = super::code_mode_call(&state, app.handle(), call("__list__", serde_json::json!({}))).await.unwrap();
+        let names: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert!(!names.contains(&"stub_report_env"), "nor listed: {names:?}");
+        assert!(names.contains(&"stub_echo"), "enabled tools are listed: {names:?}");
+
+        let on = super::code_mode_call(&state, app.handle(), call("stub_echo", serde_json::json!({ "text": "hi" }))).await;
+        assert_eq!(on, Ok(serde_json::json!("hi")));
+    }
 
     /// Harness item 1: a test that saves a job, a run, a chat or a wiki page must never write
     /// into the user's real data folder — before the rig, every one of these paths was real.
