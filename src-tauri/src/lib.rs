@@ -2857,7 +2857,7 @@ pub fn run() {
                     }
                 }
             }
-            let _ = event; // suppress unused warning on non-mac
+            let _ = (app, event); // suppress unused warnings on non-mac
         });
 }
 
