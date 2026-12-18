@@ -204,6 +204,8 @@ All file tools are sandboxed — they only operate within directories you explic
 
 **Approvals.** Reading runs freely, but anything that changes or sends asks first: deleting, overwriting or moving a file, deleting a wiki page, API writes, every Python script, and tools on MCP servers you haven't marked as trusted. The prompt shows the real file path, request address, email recipient or server — taken from the request itself, not from the assistant's description. "Allow for this session" covers that one exact action until LexiChat quits. Scheduled jobs can't ask, so they need **Allow changes without asking** (and **Allow this job to run code** for Python) switched on per job.
 
+**Undo.** Before the assistant overwrites a file or moves one on top of another, LexiChat keeps a copy in its own data folder, and an **Undo** button appears next to the change in the chat. Copies are kept for 30 days or until they reach 500 MB. Deleted files go to the system bin (Trash / Recycle Bin), never straight to permanent deletion — where there is no bin, the file is left alone.
+
 ---
 
 ## Architecture Overview

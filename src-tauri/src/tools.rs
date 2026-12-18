@@ -294,12 +294,33 @@ fn write_file(args: &Value, allowed_dirs: &[String]) -> String {
             return format!("Error creating directories: {e}");
         }
     }
+    // Overwriting keeps a copy first (harness item 6); if the copy can't be made, nothing changes.
+    let undo = if Path::new(path).is_file() {
+        match crate::snapshots::before_change(path, None) {
+            Ok(id) => Some(id),
+            Err(e) => return format!("Error: {e}"),
+        }
+    } else { None };
     let lower = path.to_lowercase();
-    if lower.ends_with(".docx") { return write_docx(path, content); }
-    if lower.ends_with(".pdf")  { return write_pdf(path, content); }
-    match fs::write(path, content) {
-        Ok(_)  => format!("Written {} bytes to '{path}'", content.len()),
-        Err(e) => format!("Error writing '{path}': {e}"),
+    let result = if lower.ends_with(".docx") { write_docx(path, content) }
+        else if lower.ends_with(".pdf") { write_pdf(path, content) }
+        else {
+            match fs::write(path, content) {
+                Ok(_)  => format!("Written {} bytes to '{path}'", content.len()),
+                Err(e) => format!("Error writing '{path}': {e}"),
+            }
+        };
+    with_undo(result, undo)
+}
+
+/// Append the undo marker the chat turns into an Undo button — or drop the snapshot if the change
+/// itself failed. `ToolResultRow` in App.tsx parses `[undo id: …]`.
+fn with_undo(result: String, undo: Option<String>) -> String {
+    match undo {
+        Some(id) if !result.starts_with("Error") =>
+            format!("{result} The previous version was kept and can be restored. [undo id: {id}]"),
+        Some(id) => { crate::snapshots::discard(&id); result }
+        None => result,
     }
 }
 
@@ -1121,10 +1142,16 @@ fn move_file(args: &Value, allowed_dirs: &[String]) -> String {
     let dest = args["destination"].as_str().unwrap_or("");
     if let Err(e) = check_path(src, allowed_dirs) { return e; }
     if let Err(e) = check_path(dest, allowed_dirs) { return e; }
-    match fs::rename(src, dest) {
-        Ok(_)  => format!("Moved '{src}' → '{dest}'"),
+    // Record the move (and any file it replaces) so it can be undone; no record, no move.
+    let undo = match crate::snapshots::before_change(dest, Some(src)) {
+        Ok(id) => id,
+        Err(e) => return format!("Error: {e}"),
+    };
+    let result = match fs::rename(src, dest) {
+        Ok(_)  => format!("Moved '{src}' → '{dest}'."),
         Err(e) => format!("Error: {e}"),
-    }
+    };
+    with_undo(result, Some(undo))
 }
 
 fn delete_file(args: &Value, allowed_dirs: &[String]) -> String {
@@ -1133,9 +1160,13 @@ fn delete_file(args: &Value, allowed_dirs: &[String]) -> String {
     if Path::new(path).is_dir() {
         return "Cannot delete directories with this tool.".into();
     }
-    match fs::remove_file(path) {
-        Ok(_)  => format!("Deleted '{path}'"),
-        Err(e) => format!("Error: {e}"),
+    // To the system bin, never a permanent delete (harness item 6). Where there is no bin the
+    // file stays, and the model is told why.
+    match crate::snapshots::to_bin(path) {
+        Ok(_)  => format!("Moved '{path}' to the system bin (it can be restored from there)."),
+        Err(e) => format!("Error: '{path}' was not deleted: it could not be moved to the system \
+                           bin ({e}). Files are never deleted permanently; tell the user, who can \
+                           delete it themselves."),
     }
 }
 
@@ -2262,6 +2293,83 @@ mod tests {
     }
 
     // ── `..` in the part that does not exist yet (harness item 3) ───────────────
+
+    // ── Undo for file changes (harness item 6) ──────────────────────────────────
+
+    fn undo_id(result: &str) -> String {
+        let start = result.find("[undo id: ").unwrap_or_else(|| panic!("no undo marker: {result}")) + 10;
+        result[start..].trim_end_matches(']').to_string()
+    }
+
+    #[test]
+    fn undoing_an_overwrite_restores_the_original_exactly() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let (_root, base, allowed) = root_with_allowed();
+        let file = base.join("allowed").join("budget.csv");
+        let original: Vec<u8> = (0u8..=255).cycle().take(4096).collect(); // not valid UTF-8 on purpose
+        fs::write(&file, &original).unwrap();
+
+        let out = write_file(&serde_json::json!({ "path": file.to_string_lossy(), "content": "oops" }), &allowed);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "oops");
+        crate::snapshots::undo(&undo_id(&out)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original, "byte-for-byte the original");
+        // The snapshot lives in the app's data folder, never beside the original.
+        assert_eq!(fs::read_dir(base.join("allowed")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn if_the_snapshot_cannot_be_saved_the_overwrite_does_not_happen() {
+        let data = crate::test_rig::TempDataDir::new();
+        // A plain file where the snapshot folder should be: no snapshot can be created.
+        fs::write(data.path().join("snapshots"), "in the way").unwrap();
+        let (_root, base, allowed) = root_with_allowed();
+        let file = base.join("allowed").join("notes.docx");
+        fs::write(&file, "original").unwrap();
+
+        let out = write_file(&serde_json::json!({ "path": file.to_string_lossy(), "content": "new" }), &allowed);
+        assert!(out.starts_with("Error"), "{out}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original", "the original is left alone");
+
+        let src = base.join("allowed").join("other.txt");
+        fs::write(&src, "other").unwrap();
+        let out = move_file(&serde_json::json!({ "source": src.to_string_lossy(), "destination": file.to_string_lossy() }), &allowed);
+        assert!(out.starts_with("Error"), "{out}");
+        assert!(src.exists() && fs::read_to_string(&file).unwrap() == "original", "no move either");
+    }
+
+    #[test]
+    fn a_new_file_needs_no_snapshot() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let (_root, base, allowed) = root_with_allowed();
+        let out = write_file(&serde_json::json!({ "path": base.join("allowed").join("new.txt").to_string_lossy(), "content": "hi" }), &allowed);
+        assert!(!out.contains("[undo id:"), "{out}");
+    }
+
+    #[test]
+    fn undoing_a_move_onto_an_existing_file_puts_both_back() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let (_root, base, allowed) = root_with_allowed();
+        let (a, b) = (base.join("allowed").join("a.txt"), base.join("allowed").join("b.txt"));
+        fs::write(&a, "A").unwrap();
+        fs::write(&b, "B").unwrap();
+        let out = move_file(&serde_json::json!({ "source": a.to_string_lossy(), "destination": b.to_string_lossy() }), &allowed);
+        assert!(!a.exists() && fs::read_to_string(&b).unwrap() == "A");
+        crate::snapshots::undo(&undo_id(&out)).unwrap();
+        assert_eq!((fs::read_to_string(&a).unwrap(), fs::read_to_string(&b).unwrap()), ("A".into(), "B".into()));
+    }
+
+    #[test]
+    fn delete_sends_the_file_to_the_bin_not_oblivion() {
+        let data = crate::test_rig::TempDataDir::new();
+        let (_root, base, allowed) = root_with_allowed();
+        let file = base.join("allowed").join("old.txt");
+        fs::write(&file, "keep me somewhere").unwrap();
+        let out = delete_file(&serde_json::json!({ "path": file.to_string_lossy() }), &allowed);
+        assert!(out.contains("system bin"), "{out}");
+        assert!(!file.exists());
+        // Under test the "bin" is in the temporary data folder, never the user's real one.
+        assert_eq!(fs::read_to_string(data.path().join("test-bin").join("old.txt")).unwrap(), "keep me somewhere");
+    }
 
     /// A temp root (canonicalised: /var → /private/var on macOS) holding an allowed folder.
     fn root_with_allowed() -> (TempDir, std::path::PathBuf, Vec<String>) {

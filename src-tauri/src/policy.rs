@@ -87,7 +87,7 @@ pub fn decide(name: &str, args: &Value, facts: &ToolFacts, allow_list: &[String]
 
     match (name, facts) {
         ("delete_file", _) if path_ok(arg("path")) =>
-            ask(name, args, "Delete this file?", vec![detail("File", shown(arg("path")))], None),
+            ask(name, args, "Move this file to the bin?", vec![detail("File", shown(arg("path")))], None),
         ("move_file", _) if path_ok(arg("source")) && path_ok(arg("destination")) => {
             let mut d = vec![detail("From", shown(arg("source"))), detail("To", shown(arg("destination")))];
             if std::path::Path::new(arg("destination")).exists() {

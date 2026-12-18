@@ -2026,7 +2026,10 @@ export function ToolResultRow({
   if (urls.length > 0) {
     return <UrlListResult name={name} result={result} onSend={onSend} />;
   }
-  const preview = result.length > 120 ? result.slice(0, 120) + "…" : result;
+  // A file change the backend kept a copy of (harness item 6) carries "[undo id: …]".
+  const undoId = /\[undo id: ([0-9a-f-]+)\]/.exec(result)?.[1];
+  const shown = undoId ? result.replace(/\s*The previous version was kept[^[]*\[undo id: [0-9a-f-]+\]/, "") : result;
+  const preview = shown.length > 120 ? shown.slice(0, 120) + "…" : shown;
   return (
     <div className="msg-tool-result">
       <div className="tool-result-inner">
@@ -2034,8 +2037,24 @@ export function ToolResultRow({
         <span className="tool-result-name">{name}</span>
         <span className="tool-result-dot">·</span>
         <span className="tool-result-preview">{preview}</span>
+        {undoId && <UndoFileChange id={undoId} />}
       </div>
     </div>
+  );
+}
+
+/** Undo button for a file overwrite or move: restores the copy the backend kept. */
+function UndoFileChange({ id }: { id: string }) {
+  const [state, setState] = useState<{ busy: boolean; note?: string }>({ busy: false });
+  if (state.note) return <span className="tool-result-preview" style={{ marginLeft: 8 }}>{state.note}</span>;
+  return (
+    <button className="copy-btn" style={{ marginLeft: 8 }} disabled={state.busy}
+      title="Restore the file as it was before this change"
+      onClick={async () => {
+        setState({ busy: true });
+        try { setState({ busy: false, note: "↶ " + await invoke<string>("undo_file_change", { args: { id } }) }); }
+        catch (e) { setState({ busy: false, note: "Undo failed: " + String(e) }); }
+      }}>↶ Undo</button>
   );
 }
 

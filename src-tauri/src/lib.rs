@@ -13,6 +13,7 @@ mod skills;
 mod image_gen;
 mod usage;
 mod policy;
+mod snapshots;
 #[cfg(test)]
 mod test_rig;
 
@@ -1021,6 +1022,17 @@ pub(crate) fn answer_approval(state: &AppState, id: u64, answer: ApprovalAnswer)
     if let Some(p) = state.pending_approvals.lock().unwrap().remove(&id) {
         let _ = p.tx.send(answer);
     }
+}
+
+#[derive(Deserialize)]
+struct UndoFileChangeArgs {
+    id: String,
+}
+
+/// The chat's Undo button on a file change: restore what `snapshots` kept (harness item 6).
+#[tauri::command]
+fn undo_file_change(args: UndoFileChangeArgs) -> Result<String, String> {
+    snapshots::undo(&args.id)
 }
 
 #[derive(Deserialize)]
@@ -2874,6 +2886,7 @@ pub fn run() {
             set_allowed_dirs,
             set_full_disk_access,
             respond_permission,
+            undo_file_change,
             set_code_exec_unlocked,
             set_image_gen_config,
             download_image_model,
