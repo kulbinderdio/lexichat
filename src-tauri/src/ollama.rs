@@ -1529,6 +1529,22 @@ fn fit_wire_to_context(
 /// the step (or give its real answer), so a run with more to do isn't cut off mid-narration.
 /// Deliberately conservative — the cost of a false positive is one extra step, so we only trip on
 /// strong signals to avoid re-prompting genuine final answers.
+/// Written replies in a row a job may be nudged past before its last one counts as the report.
+const MAX_JOB_NUDGES: usize = 3;
+
+/// A structured-step job's progress note ("✓ Step 2 complete: …") as the LAST line of a reply:
+/// the model has stopped between steps, not finished. A report after the note is a finish.
+fn ends_with_step_note(text: &str) -> bool {
+    let Some(last) = text.trim().lines().rev().map(str::trim).find(|l| !l.is_empty()) else { return false };
+    let l = last.to_lowercase();
+    let Some(i) = l.find("step ") else { return false };
+    let rest = &l[i + 5..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    !digits.is_empty() && (rest[digits.len()..].trim_start().starts_with("complete")
+        || rest[digits.len()..].trim_start().starts_with("failed")
+        || rest[digits.len()..].trim_start().starts_with("done"))
+}
+
 fn looks_like_continuation(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() { return false; }
@@ -2131,25 +2147,24 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 continue;
             }
 
-            // In silent (job) mode the model often outputs a step-completion note
-            // and stops, expecting a human to say "continue". There's no human here —
-            // push a continuation prompt so the remaining workflow steps execute.
-            // BUT: if the model responds to two consecutive continuations with only
-            // text (no tool calls), it has genuinely finished — stop the loop.
+            // In silent (job) mode there is no human to say "continue". Small models do stop after
+            // announcing a step ("Now I'll fetch…:") or after a structured step's "Step N complete"
+            // note, so those get a bounded nudge. Any other written reply IS the job's report and
+            // ends the run. (Harness item 10: the old rule nudged after every reply with "Call the
+            // next tool now. Do not output text", so a finished job repeated actions and a short
+            // second reply replaced its report.) The nudge lets the model finish either way.
             if silent && !full_text.is_empty() {
                 consecutive_text_without_tools += 1;
-                if consecutive_text_without_tools >= 2 || continuations >= 20 {
-                    // Model is done — two text-only responses in a row = workflow complete
-                    if !silent {
-                        let _ = app.emit("agent-done", DoneEvent { error: None });
-                    }
+                let unfinished = looks_like_continuation(&full_text) || ends_with_step_note(&full_text);
+                if !unfinished || consecutive_text_without_tools > MAX_JOB_NUDGES || continuations >= 20 {
                     return Ok(finish(&cut_short, &refused));
                 }
                 continuations += 1;
                 let mut conv = conversation.lock().unwrap();
                 conv.push(WireMessage {
                     role: "user".into(),
-                    content: Some("Continue executing the workflow. Call the next tool now. Do not output text — call the tool directly.".into()),
+                    content: Some("If any work remains, call the next tool now. If everything is \
+                        done, reply with your complete final report.".into()),
                     tool_calls: None, tool_call_id: None, name: None, images: None,
                 });
                 continue;
@@ -3472,6 +3487,15 @@ mod tests {
     }
 
     #[test]
+    fn ends_with_step_note_only_when_a_step_note_is_the_last_line() {
+        assert!(ends_with_step_note("✓ Step 1 complete: it is 09:00."));
+        assert!(ends_with_step_note("Fetched the data.\nX Step 3 failed: timeout"));
+        assert!(!ends_with_step_note("✓ Step 2 complete: ok.\n\nMorning report: sales up 4%."));
+        assert!(!ends_with_step_note("The report covers step 3 of the plan."));
+        assert!(!ends_with_step_note(""));
+    }
+
+    #[test]
     fn looks_like_continuation_trips_on_preambles_not_final_answers() {
         // The exact test-#4 case: had the data, narrated the next step, ended on a colon.
         assert!(looks_like_continuation(
@@ -3799,7 +3823,7 @@ mod tests {
             prompt: "p".into(), model: "m".into(), system_prompt: None, enabled_builtin_tools: vec![],
             output_file: None, created_at: chrono::Utc::now(), last_run_at: None, profile_id: None,
             profile_name: None, profile_context: None, steps: vec![], catch_up: true,
-            allow_code_exec: false, allow_changes: false,
+            allow_code_exec: false, allow_changes: false, num_ctx: None,
         };
         let run = crate::jobs::run_scheduled_job(app.handle(), job).await;
         match &run.outcome {

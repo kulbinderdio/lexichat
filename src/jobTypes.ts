@@ -44,6 +44,8 @@ export interface JobProfileContext {
   mcp_servers: JobMCPServer[];
   disabled_mcp_tools: string[];
   snapshot_at: string;
+  /** The profile's context size when the job was saved (harness item 10). */
+  num_ctx?: number | null;
 }
 
 export interface ScheduledJob {
@@ -71,6 +73,20 @@ export interface ScheduledJob {
   /** Let this job delete, overwrite or move files and make API / MCP writes. A job can't answer
    *  the approval prompt a chat would show, so without this those calls are refused. Off by default. */
   allow_changes?: boolean;
+  /** Context size for this job's model. Unset: the profile's, else 32768 (see jobContextSize). */
+  num_ctx?: number | null;
+}
+
+export const JOB_DEFAULT_NUM_CTX = 32768;
+
+/** The context size a job runs with: its own, else its profile's when saved, else 32768.
+ *  Mirrors `jobs::job_num_ctx` in Rust. */
+export function jobContextSize(job: Pick<ScheduledJob, "num_ctx" | "profile_context">): number {
+  const own = job.num_ctx;
+  if (own && own > 0) return own;
+  const prof = job.profile_context?.num_ctx;
+  if (prof && prof > 0) return prof;
+  return JOB_DEFAULT_NUM_CTX;
 }
 
 export interface TraceToolCall {

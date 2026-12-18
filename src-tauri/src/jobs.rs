@@ -67,6 +67,11 @@ pub struct ScheduledJob {
     /// answer an approval prompt, so without this such calls are refused (harness item 5).
     #[serde(default)]
     pub allow_changes: bool,
+    /// Context size for this job's model (harness item 10). None: the profile's value at save
+    /// time, else 32768. Sent to the model and used to trim old tool results, so a long job keeps
+    /// its system prompt instead of having the server cut it.
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
 }
 
 fn default_catch_up() -> bool { true }
@@ -84,6 +89,9 @@ pub struct JobProfileContext {
     pub mcp_servers:        Vec<JobMCPServer>,
     pub disabled_mcp_tools: Vec<String>,
     pub snapshot_at:        String,  // ISO-8601, shown in UI for staleness check
+    /// The profile's context size when the job was saved (harness item 10); absent in older jobs.
+    #[serde(default)]
+    pub num_ctx:            Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,6 +543,14 @@ pub async fn execute_job<R: tauri::Runtime>(
         "{date_prefix}{base_prompt}{dirs_note}\n\nIMPORTANT: Always finish with a written summary or report of what you found or did. Never end on a tool call alone — always produce a final text response."
     );
 
+    // Harness item 10: every job has a context size (its own, else its profile's, else 32768). It
+    // goes to the model, and the agent loop trims old tool results to fit it — without one, the
+    // server applied its own small default and cut from the front: the system prompt went first.
+    let options = Some(crate::ollama::ChatOptions {
+        num_ctx: Some(job_num_ctx(job) as i32),
+        ..Default::default()
+    });
+
     let result = if let Some(ref ctx) = job.profile_context {
         // ── Profile-specific isolated path ────────────────────────────────────
         // Parse OpenAPI specs from snapshot, build isolated MCP connections.
@@ -543,23 +559,16 @@ pub async fn execute_job<R: tauri::Runtime>(
         // Per-step tool selection now happens inside the agent loop (see agent_loop).
         let mut all_tools = all_tools;
 
-        let mut registered_specs: Vec<crate::openapi::RegisteredSpec> = Vec::new();
-        for sp in &ctx.openapi_specs {
-            if let Ok(tools) = crate::openapi::parse_spec(&sp.title, &sp.base_url, &sp.spec_json) {
-                let extra: Vec<ToolSchema> = tools.iter()
-                    .filter(|t| !use_step_tools || step_tool_names.contains(&t.name))
-                    .filter_map(|t| serde_json::from_value::<ToolSchema>(t.schema.clone()).ok())
-                    .collect();
-                all_tools.extend(extra);
-                registered_specs.push(crate::openapi::RegisteredSpec {
-                    id:       sp.id.clone(),
-                    title:    sp.title.clone(),
-                    base_url: sp.base_url.clone(),
-                    auth:     sp.auth.clone(),
-                    tools,
-                    response_exclude: sp.response_exclude.clone(),
-                });
-            }
+        let registered_specs = match load_job_specs(&ctx.openapi_specs) {
+            Ok(s) => s,
+            Err(e) => return (started_at, String::new(), Vec::new(), RunOutcome::Failed { error: e }),
+        };
+        for spec in &registered_specs {
+            let extra: Vec<ToolSchema> = spec.tools.iter()
+                .filter(|t| !use_step_tools || step_tool_names.contains(&t.name))
+                .filter_map(|t| serde_json::from_value::<ToolSchema>(t.schema.clone()).ok())
+                .collect();
+            all_tools.extend(extra);
         }
 
         // Connect MCP servers on-demand — isolated, dropped (and killed) after run
@@ -577,15 +586,20 @@ pub async fn execute_job<R: tauri::Runtime>(
                 // Snapshotted with the job when it was saved.
                 trusted: srv.trusted,
             };
-            if let Ok(conn) = crate::mcp::MCPConnection::connect(cfg).await {
-                let extra: Vec<ToolSchema> = conn.tools.iter()
-                    .filter(|t| !ctx.disabled_mcp_tools.contains(&t.name))
-                    .filter(|t| !use_step_tools || step_tool_names.contains(&t.name))
-                    .filter_map(|t| serde_json::from_value::<ToolSchema>(t.schema.clone()).ok())
-                    .collect();
-                all_tools.extend(extra);
-                temp_conns.insert(srv.id.clone(), conn);
-            }
+            // Harness item 10: a server that won't connect used to be skipped silently. Fail the
+            // job before the first model call and name it (connections made so far drop here).
+            let conn = match crate::mcp::MCPConnection::connect(cfg).await {
+                Ok(c) => c,
+                Err(e) => return (started_at, String::new(), Vec::new(), RunOutcome::Failed {
+                    error: format!("The MCP server '{}' could not connect: {e}", srv.name) }),
+            };
+            let extra: Vec<ToolSchema> = conn.tools.iter()
+                .filter(|t| !ctx.disabled_mcp_tools.contains(&t.name))
+                .filter(|t| !use_step_tools || step_tool_names.contains(&t.name))
+                .filter_map(|t| serde_json::from_value::<ToolSchema>(t.schema.clone()).ok())
+                .collect();
+            all_tools.extend(extra);
+            temp_conns.insert(srv.id.clone(), conn);
         }
 
         let temp_mcp = tokio::sync::Mutex::new(temp_conns);
@@ -593,7 +607,7 @@ pub async fn execute_job<R: tauri::Runtime>(
         let job_groups = job_tool_groups(all_tools);
         let r = agent_loop(
             &backend, &job.model, &system_prompt, &[], &job_groups, 0,
-            None, None, &conversation,
+            options.clone(), None, &conversation,
             registered_specs, Vec::new(), &temp_mcp,
             crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
             Vec::new(), // no attached-file sandbox paths in jobs
@@ -626,7 +640,7 @@ pub async fn execute_job<R: tauri::Runtime>(
         let job_groups = job_tool_groups(all_tools);
         agent_loop(
             &backend, &job.model, &system_prompt, &[], &job_groups, 0,
-            None, None, &conversation,
+            options.clone(), None, &conversation,
             specs, Vec::new(), &state.mcp_connections, allowed_dirs,
             Vec::new(), // no attached-file sandbox paths in jobs
             10, 0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
@@ -638,22 +652,71 @@ pub async fn execute_job<R: tauri::Runtime>(
 
     let conv = conversation.lock().unwrap().clone();
     let trace = build_trace(&conv);
-    let output = conv.iter().rev()
-        .find(|m| m.role == "assistant" && m.content.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false))
-        .and_then(|m| m.content.clone())
-        .unwrap_or_default();
+    let output = job_report(&conv);
 
-    if let Some(ref path) = job.output_file {
-        if !output.is_empty() {
-            let _ = crate::tools::save_document(path, &output);
-        }
-    }
-
-    let outcome = match result {
+    let mut outcome = match result {
         Ok(o) => o,
         Err(e) => RunOutcome::Failed { error: e.to_string() },
     };
+    if let Some(ref path) = job.output_file {
+        if !output.is_empty() {
+            // Harness item 10: a report that couldn't be saved used to be ignored, and the job
+            // still showed as a success.
+            if let Err(e) = crate::tools::save_document(path, &output) {
+                if outcome == RunOutcome::Completed {
+                    outcome = RunOutcome::Failed { error: format!("The report could not be saved to '{path}': {e}") };
+                }
+            }
+        }
+    }
     (started_at, output, trace, outcome)
+}
+
+/// The context size a job runs with: its own, else its profile's when it was saved, else 32768.
+pub fn job_num_ctx(job: &ScheduledJob) -> u32 {
+    job.num_ctx
+        .or_else(|| job.profile_context.as_ref().and_then(|c| c.num_ctx))
+        .filter(|n| *n > 0)
+        .unwrap_or(32768)
+}
+
+/// The job's report: the longest written reply after the last tool result, so a short sign-off
+/// ("Done.") that follows the report never replaces it. With no tool calls at all, the same rule
+/// applies to the whole run.
+pub fn job_report(conv: &[crate::ollama::WireMessage]) -> String {
+    let after_tools = conv.iter().rposition(|m| m.role == "tool").map(|i| i + 1).unwrap_or(0);
+    let pick = |msgs: &[crate::ollama::WireMessage]| msgs.iter()
+        .filter(|m| m.role == "assistant")
+        .filter_map(|m| m.content.as_deref())
+        .filter(|c| !c.trim().is_empty())
+        .max_by_key(|c| c.trim().len())
+        .map(String::from);
+    pick(&conv[after_tools..])
+        // Nothing written after the last tool: fall back to the last thing written at all.
+        .or_else(|| conv.iter().rev()
+            .filter(|m| m.role == "assistant")
+            .find_map(|m| m.content.clone().filter(|c| !c.trim().is_empty())))
+        .unwrap_or_default()
+}
+
+/// Parse a job's API specifications.
+pub fn load_job_specs(specs: &[JobOpenAPISpec]) -> Result<Vec<crate::openapi::RegisteredSpec>, String> {
+    // Harness item 10: a spec that won't parse used to be skipped silently, and the job then ran
+    // without its tools. Fail the job before the first model call and say which one.
+    let mut out = Vec::new();
+    for sp in specs {
+        let tools = crate::openapi::parse_spec(&sp.title, &sp.base_url, &sp.spec_json)
+            .map_err(|e| format!("The API specification '{}' could not be read: {e}", sp.title))?;
+        out.push(crate::openapi::RegisteredSpec {
+            id:       sp.id.clone(),
+            title:    sp.title.clone(),
+            base_url: sp.base_url.clone(),
+            auth:     sp.auth.clone(),
+            tools,
+            response_exclude: sp.response_exclude.clone(),
+        });
+    }
+    Ok(out)
 }
 
 /// Status and error text for a run's outcome. Only a completed run is a success: a run that hit a
@@ -790,6 +853,7 @@ mod tests {
             catch_up: true,
             allow_code_exec: false,
             allow_changes: false,
+            num_ctx: None,
         }
     }
 
@@ -818,6 +882,175 @@ mod tests {
         assert!(data.path().join("job_runs.json").exists());
         assert!(super::load_runs().iter().any(|r| r.id == run.id));
         assert!(state.jobs.lock().unwrap()[0].last_run_at.is_some(), "last_run_at updated");
+    }
+
+    // ── Repair scheduled jobs (harness item 10) ───────────────────────────────
+
+    /// Run `job` against a scripted model; returns the run and every request body the model got.
+    async fn run_job(job: super::ScheduledJob, script: Vec<String>) -> (super::JobRun, Vec<serde_json::Value>) {
+        use tauri::Manager;
+        let model = crate::test_rig::scripted_ollama(script).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = crate::ollama::Backend::ollama(model.uri());
+        state.jobs.lock().unwrap().push(job.clone());
+        let run = super::run_scheduled_job(app.handle(), job).await;
+        let bodies = model.received_requests().await.unwrap().iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
+        (run, bodies)
+    }
+
+    fn profile_context(dirs: Vec<String>) -> super::JobProfileContext {
+        super::JobProfileContext {
+            ollama_host: String::new(), allowed_dirs: dirs, full_disk_access: false,
+            openapi_specs: vec![], mcp_servers: vec![], disabled_mcp_tools: vec![],
+            snapshot_at: "2026-12-18T00:00:00Z".into(), num_ctx: None,
+        }
+    }
+
+    const REPORT: &str = "Morning report. Sales were up 4% on last week, with the north region \
+        leading at 9%. Two suppliers are late on deliveries: Acme (3 days) and Birch (1 day). No \
+        action is needed today; the Acme delay should be raised at Thursday's review.";
+
+    #[tokio::test]
+    async fn a_long_job_keeps_its_system_prompt_in_every_request() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let mut script = Vec::new();
+        for i in 0..8 {
+            let f = base.join(format!("log{i}.txt"));
+            std::fs::write(&f, format!("entry {i}: {}\n", "sales figures and notes ".repeat(400))).unwrap();
+            script.push(crate::test_rig::ollama_tool_call("read_file", serde_json::json!({ "path": f.to_string_lossy() })));
+        }
+        script.push(crate::test_rig::ollama_text(REPORT));
+        let mut job = test_job("Long");
+        job.system_prompt = Some("SYSTEM-MARKER: you write the morning report.".into());
+        job.enabled_builtin_tools = vec!["read_file".into()];
+        job.profile_context = Some(profile_context(vec![base.to_string_lossy().to_string()]));
+        job.num_ctx = Some(8192);
+
+        let (run, bodies) = run_job(job, script).await;
+
+        assert!(bodies.len() >= 9, "{} requests", bodies.len());
+        for (i, b) in bodies.iter().enumerate() {
+            let num_ctx = b["options"]["num_ctx"].as_u64()
+                .unwrap_or_else(|| panic!("request {i} sets no context size, so the server picks one and cuts the front"));
+            assert_eq!(num_ctx, 8192);
+            let msgs = b["messages"].as_array().unwrap();
+            assert!(msgs[0]["content"].as_str().unwrap().contains("SYSTEM-MARKER"), "request {i}");
+            let used: usize = msgs.iter()
+                .map(|m| crate::ollama::estimate_tokens(m["content"].as_str().unwrap_or("")) + 4).sum();
+            assert!(used <= num_ctx as usize, "request {i} needs ~{used} tokens, over {num_ctx}: the system prompt would be cut");
+        }
+        assert_eq!(run.outcome, Some(RunOutcome::Completed));
+    }
+
+    #[tokio::test]
+    async fn after_a_finished_report_the_job_stops_and_saves_the_whole_report() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report.md");
+        let mut job = test_job("Report");
+        job.enabled_builtin_tools = vec!["get_current_datetime".into()];
+        job.output_file = Some(out.to_string_lossy().to_string());
+
+        let (run, bodies) = run_job(job, vec![
+            crate::test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({})),
+            crate::test_rig::ollama_text(REPORT),
+            // What a nudged model does next: repeat an action, then a short sign-off.
+            crate::test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({ "again": true })),
+            crate::test_rig::ollama_text("Done."),
+        ]).await;
+
+        assert_eq!(bodies.len(), 2, "the job asked the model for more after its report");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), REPORT);
+        assert_eq!(run.output, REPORT);
+        assert_eq!(run.outcome, Some(RunOutcome::Completed));
+    }
+
+    /// A short closing remark after the report never replaces it.
+    #[tokio::test]
+    async fn a_short_remark_after_the_report_does_not_replace_it() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut job = test_job("Report");
+        job.enabled_builtin_tools = vec!["get_current_datetime".into()];
+        let report_then_intent = format!("{REPORT}\n\nNext I will file this:");
+        let (run, _) = run_job(job, vec![
+            crate::test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({})),
+            crate::test_rig::ollama_text(&report_then_intent), // ends on a colon: gets one nudge
+            crate::test_rig::ollama_text("Done."),
+        ]).await;
+        assert_eq!(run.output, report_then_intent);
+    }
+
+    /// Structured-step jobs: a model that stops after "Step 1 complete" is still nudged on.
+    #[tokio::test]
+    async fn a_step_job_that_stops_after_a_step_is_nudged_to_the_next() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut job = test_job("Steps");
+        job.steps = vec![
+            super::JobStep { id: "1".into(), step_type: "tool".into(), instruction: None,
+                tool_name: Some("get_current_datetime".into()), tool_hint: None },
+            super::JobStep { id: "2".into(), step_type: "tool".into(), instruction: None,
+                tool_name: Some("get_current_datetime".into()), tool_hint: None },
+        ];
+        let (run, bodies) = run_job(job, vec![
+            crate::test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({ "step": 1 })),
+            crate::test_rig::ollama_text("✓ Step 1 complete: it is 09:00."),
+            crate::test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({ "step": 2 })),
+            crate::test_rig::ollama_text(&format!("✓ Step 2 complete: it is 09:00.\n\n{REPORT}")),
+        ]).await;
+        assert_eq!(bodies.len(), 4, "step 2 ran");
+        assert_eq!(run.outcome, Some(RunOutcome::Completed));
+        assert!(run.output.contains("Morning report"));
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_mcp_server_cannot_connect_fails_and_names_it() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut job = test_job("Weather digest");
+        let mut ctx = profile_context(vec![]);
+        ctx.mcp_servers = vec![super::JobMCPServer {
+            id: "w".into(), name: "Weather Station".into(),
+            command: "/nonexistent/lexichat-test/weather-mcp".into(), args: vec![],
+            env: Default::default(), auth: Default::default(), trusted: false,
+        }];
+        job.profile_context = Some(ctx);
+        let (run, bodies) = run_job(job, vec![crate::test_rig::ollama_text(REPORT)]).await;
+        assert!(bodies.is_empty(), "the job must fail before asking the model");
+        match &run.outcome {
+            Some(RunOutcome::Failed { error }) => assert!(error.contains("Weather Station"), "{error}"),
+            other => panic!("expected failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_job_with_an_unreadable_api_specification_fails_and_names_it() {
+        let specs = vec![super::JobOpenAPISpec {
+            id: "c".into(), title: "Crime Figures".into(), base_url: "http://127.0.0.1:9".into(),
+            spec_json: "this is not an OpenAPI document".into(),
+            auth: Default::default(), response_exclude: vec![],
+        }];
+        let err = super::load_job_specs(&specs).expect_err("an unreadable spec must fail the job");
+        assert!(err.contains("Crime Figures"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_job_that_cannot_save_its_output_file_fails_and_says_why() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let blocker = tempfile::NamedTempFile::new().unwrap(); // a file, so nothing can go under it
+        let out = blocker.path().join("reports").join("today.md");
+        let mut job = test_job("Report");
+        job.output_file = Some(out.to_string_lossy().to_string());
+        let (run, _) = run_job(job, vec![crate::test_rig::ollama_text(REPORT)]).await;
+        assert!(!matches!(run.status, super::RunStatus::Success));
+        match &run.outcome {
+            Some(RunOutcome::Failed { error }) =>
+                assert!(error.contains("today.md") && error.to_lowercase().contains("save"), "{error}"),
+            other => panic!("expected failed, got {other:?}"),
+        }
+        assert_eq!(run.output, REPORT, "the report is still kept on the run");
     }
 
     /// Harness item 9: a job that ran out of budget used to be recorded as a success.

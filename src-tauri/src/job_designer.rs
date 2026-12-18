@@ -234,6 +234,7 @@ fn assemble(spec: DraftSpec, args: &DraftJobArgs) -> Result<DraftedJob, String> 
         // An AI-designed job never grants itself code execution; that stays the user's call.
         allow_code_exec: false,
         allow_changes: false,
+        num_ctx: None,
     };
 
     Ok(DraftedJob { job, warnings })

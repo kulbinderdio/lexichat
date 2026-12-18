@@ -3,12 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Profile, StoredMCPServer } from "./AdminPanel";
 import { fileAccessFor } from "./fileAccess";
+import { resolveParams, DEFAULT_CHAT_PARAMS } from "./ChatParamsPanel";
 import { externalize, storeSecrets } from "./secrets";
 import { save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ScheduledJob, JobRun, JobSchedule, TraceStep, JobStep } from "./jobTypes";
-import { describeOutcome, OUTCOME_COLOURS } from "./jobTypes";
+import { describeOutcome, OUTCOME_COLOURS, jobContextSize } from "./jobTypes";
 import { dayKey, keyToDate, prevOccurrence, expectedDays, cellState,
          type CellState } from "./runCalendar";
 
@@ -145,6 +146,8 @@ export function resolveProfileContext(
         trusted: s.trusted === true })),
     disabled_mcp_tools: disabledMcpTools,
     snapshot_at: new Date().toISOString(),
+    // The profile's context size, so a job without its own runs like the profile's chats.
+    num_ctx: resolveParams(profile.chatParams ?? DEFAULT_CHAT_PARAMS).numCtx ?? null,
   };
 }
 
@@ -1201,6 +1204,22 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
                           this it is refused them. Applies to this job only.
                         </span>
                       </span>
+                    </label>
+                    <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12,
+                                    marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
+                      <span style={{ flex: 1 }}>
+                        Context size (tokens)
+                        <span style={{ display: "block", fontSize: 10, color: "var(--text-tertiary)" }}>
+                          How much the model keeps in view. Older tool results are trimmed to fit, so a
+                          long job keeps its instructions. Blank uses the profile's size, else 32768.
+                        </span>
+                      </span>
+                      <input type="number" min={2048} step={1024} aria-label="Context size"
+                        value={job.num_ctx ?? ""}
+                        placeholder={String(jobContextSize({ num_ctx: null, profile_context: selectedProfile
+                          ? resolveProfileContext(selectedProfile, [], [], []) : job.profile_context }))}
+                        onChange={e => set({ num_ctx: e.target.value ? Math.max(0, Math.floor(Number(e.target.value))) || null : null })}
+                        style={{ width: 90 }} />
                     </label>
                   </ToolSection>
                   {effectiveOpenAPI.length > 0 && (
