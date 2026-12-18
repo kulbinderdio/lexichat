@@ -90,6 +90,10 @@ test's own thread; code spawned onto another runtime falls back to the per-proce
 - **Rust pure logic** → add to the file's `#[cfg(test)] mod tests`.
 - **Rust HTTP path** → `#[tokio::test]` with a `wiremock::MockServer` (see `sparql.rs`/`openapi.rs`).
 - **Agent loop / jobs** → `test_rig::scripted_ollama` + `mock_app_with_state`, inside a `TempDataDir`.
+  Call `agent_loop(AgentSetup { …, ..AgentSetup::basic(&backend, model, prompt, &mcp) }, &run, mode, app)`
+  with `run = RunContext::with_messages(vec![…])`; a whole chat turn is `lib::chat_turn(args, &state, &handle)`.
+- **A guard** → call it directly: `CallGuards::new(…).check(GUARDS_AFTER_META_TOOLS, name, &args)`,
+  `TurnBudget::spent`, `RepeatedCalls::record`.
 - **React component** → `src/**/*.test.tsx`; drive `vi.mocked(invoke)` return values.
 - **User flow** → `e2e/*.spec.ts`; use `window.__mockEmit` to simulate backend events.
 
