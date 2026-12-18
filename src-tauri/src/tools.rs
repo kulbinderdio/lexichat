@@ -90,17 +90,31 @@ pub(crate) fn check_path(path: &str, allowed_dirs: &[String]) -> Result<(), Stri
              with a different path."
         ));
     }
-    // Try to canonicalize (resolves symlinks, "..", etc.)
-    // On Windows canonicalize() adds a \\?\ prefix — we must canonicalize
-    // both sides so the comparison is apples-to-apples.
+    // Refuse `..` outright, before touching the disk (harness item 3). For a path that does not
+    // exist yet only its existing ancestor can be resolved, so a `..` in the missing part —
+    // `<allowed>/new/../../other/file` — was never seen by the check, and write_file /
+    // create_directory then created it, outside the folder.
+    if std::path::Path::new(path).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!(
+            "Access denied: '{path}' contains '..'. Use a plain absolute path inside one of the \
+             allowed folders: {}.", allowed_dirs.join(", ")
+        ));
+    }
+    // Resolve links on the part that exists, then re-attach the part that does not (which, with
+    // no `..`, can only go deeper). On Windows canonicalize() adds a \\?\ prefix — we
+    // canonicalize both sides so the comparison is apples-to-apples.
     let canonical = std::fs::canonicalize(path)
         .unwrap_or_else(|_| {
-            // File may not exist yet (e.g. write_file). Walk parent chain.
+            // File may not exist yet (e.g. write_file). Walk up to the nearest existing ancestor.
             let p = std::path::Path::new(path);
             let mut cur = p;
             loop {
                 if cur.exists() {
-                    return std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+                    let base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+                    return match p.strip_prefix(cur) {
+                        Ok(rest) => base.join(rest),
+                        Err(_) => base,
+                    };
                 }
                 match cur.parent() {
                     Some(parent) => cur = parent,
@@ -2245,6 +2259,80 @@ mod tests {
         // Try to escape via ../
         let escape = format!("{}/../../etc/passwd", inner.to_string_lossy());
         assert!(check_path(&escape, &allowed).is_err());
+    }
+
+    // ── `..` in the part that does not exist yet (harness item 3) ───────────────
+
+    /// A temp root (canonicalised: /var → /private/var on macOS) holding an allowed folder.
+    fn root_with_allowed() -> (TempDir, std::path::PathBuf, Vec<String>) {
+        let root = tmp();
+        let base = fs::canonicalize(root.path()).unwrap();
+        let allowed = base.join("allowed");
+        fs::create_dir(&allowed).unwrap();
+        let list = vec![allowed.to_string_lossy().to_string()];
+        (root, base, list)
+    }
+
+    /// check_path used to climb from a missing path to the nearest existing folder and check only
+    /// that, ignoring `..` in the missing part — which write_file then created, outside the folder.
+    #[test]
+    fn writing_through_a_missing_folder_and_dotdot_is_refused() {
+        let (_root, base, allowed) = root_with_allowed();
+        let sneaky = base.join("allowed").join("new").join("..").join("..").join("other").join("file.txt");
+        let out = write_file(&serde_json::json!({ "path": sneaky.to_string_lossy(), "content": "escaped" }), &allowed);
+        assert!(out.contains("Access denied") || out.contains(".."), "write was not refused: {out}");
+        assert!(!base.join("other").exists(), "nothing may be created outside the folder");
+        assert!(!base.join("allowed").join("new").exists(), "nothing may be created at all");
+    }
+
+    #[test]
+    fn creating_a_folder_through_dotdot_is_refused() {
+        let (_root, base, allowed) = root_with_allowed();
+        let sneaky = base.join("allowed").join("new").join("..").join("..").join("escaped");
+        let out = create_directory(&serde_json::json!({ "path": sneaky.to_string_lossy() }), &allowed);
+        assert!(out.contains("Access denied") || out.contains(".."), "mkdir was not refused: {out}");
+        assert!(!base.join("escaped").exists());
+        assert!(!base.join("allowed").join("new").exists());
+    }
+
+    #[test]
+    fn moving_to_a_dotdot_destination_is_refused() {
+        let (_root, base, allowed) = root_with_allowed();
+        let src = base.join("allowed").join("a.txt");
+        fs::write(&src, "stay").unwrap();
+        let dest = base.join("allowed").join("new").join("..").join("..").join("a.txt");
+        let out = move_file(&serde_json::json!({
+            "source": src.to_string_lossy(), "destination": dest.to_string_lossy() }), &allowed);
+        assert!(out.contains("Access denied") || out.contains(".."), "move was not refused: {out}");
+        assert!(src.exists() && !base.join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_new_file_in_a_new_subfolder_still_works() {
+        let (_root, base, allowed) = root_with_allowed();
+        let target = base.join("allowed").join("sub").join("deeper").join("new.txt");
+        let out = write_file(&serde_json::json!({ "path": target.to_string_lossy(), "content": "hello" }), &allowed);
+        assert!(!out.contains("Access denied"), "{out}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_inside_the_folder_pointing_outside_is_refused() {
+        let (_root, base, allowed) = root_with_allowed();
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("allowed").join("link")).unwrap();
+
+        let via_link = base.join("allowed").join("link").join("secret.txt");
+        assert!(read_file(&serde_json::json!({ "path": via_link.to_string_lossy() }), &allowed)
+            .contains("Access denied"));
+        // …including a file that does not exist yet behind the link.
+        let new_via_link = base.join("allowed").join("link").join("new").join("x.txt");
+        let out = write_file(&serde_json::json!({ "path": new_via_link.to_string_lossy(), "content": "x" }), &allowed);
+        assert!(out.contains("Access denied"), "{out}");
+        assert!(!outside.join("new").exists());
     }
 
     #[test]
