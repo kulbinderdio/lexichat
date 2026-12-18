@@ -1,12 +1,13 @@
 name: Tests
 
-# Runs the automated test suite on every push and pull request.
-# (build.yml stays release-only, triggered by v* tags.)
+# Runs the full check (`npm run check`: types, lint, Vitest, cargo test, Playwright) on every
+# push and pull request. build.yml also calls it, so a release cannot build from failing code.
 on:
   push:
     branches-ignore:
       - 'gh-pages'
   pull_request:
+  workflow_call:
 
 jobs:
   test:
@@ -19,11 +20,20 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version-file: .nvmrc
           cache: npm
 
-      - name: Setup Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+      # The version pinned in rust-toolchain.toml, with Clippy for `npm run lint`.
+      - name: Read pinned Rust version
+        id: rust
+        shell: bash
+        run: echo "version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+          components: clippy
 
       - name: Cache Rust build artefacts
         uses: Swatinem/rust-cache@v2
@@ -43,17 +53,8 @@ jobs:
       - name: Install JS dependencies
         run: npm ci
 
-      - name: Typecheck (tsc)
-        run: npx tsc --noEmit
-
-      - name: Frontend unit tests (Vitest)
-        run: npm run test
-
-      - name: Rust tests (cargo test)
-        run: npm run test:rust
-
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium
 
-      - name: End-to-end tests (Playwright)
-        run: npm run test:e2e
+      - name: Full check (types, lint, Vitest, cargo test, Playwright)
+        run: npm run check

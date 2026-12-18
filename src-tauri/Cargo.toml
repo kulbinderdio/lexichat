@@ -50,3 +50,39 @@ wiremock = "0.6"
 # Mock AppHandle so the agent loop can be driven in tests.
 tauri = { version = "2", features = ["tray-icon", "test"] }
 
+
+# Baseline for `cargo clippy --all-targets -- -D warnings` (harness item 1). Each lint below
+# already fired when Clippy was introduced; they are allowed so new warnings fail the check
+# without a codebase-wide cleanup. Remove a line once its warnings are fixed.
+[lints.rust]
+dead_code = "allow"
+unused_assignments = "allow"
+unused_doc_comments = "allow"
+
+[lints.clippy]
+collapsible_if = "allow"
+derivable_impls = "allow"
+doc_lazy_continuation = "allow"
+drop_non_drop = "allow"
+empty_line_after_doc_comments = "allow"
+empty_line_after_outer_attr = "allow"
+expect_fun_call = "allow"
+int_plus_one = "allow"
+manual_contains = "allow"
+manual_map = "allow"
+manual_pattern_char_comparison = "allow"
+manual_range_contains = "allow"
+manual_repeat_n = "allow"
+manual_split_once = "allow"
+manual_str_repeat = "allow"
+manual_strip = "allow"
+needless_borrow = "allow"
+redundant_closure = "allow"
+single_match = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+unnecessary_map_or = "allow"
+unnecessary_sort_by = "allow"
+unnecessary_unwrap = "allow"
+useless_format = "allow"
+while_let_loop = "allow"

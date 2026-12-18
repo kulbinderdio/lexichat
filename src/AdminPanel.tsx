@@ -355,9 +355,9 @@ function ImageGenTab({ settings, onChange }: { settings: AppSettings; onChange: 
   // "model metadata validation failed". So: if a preset ships this file, apply that preset's whole
   // wiring; otherwise treat it as a single-file checkpoint and CLEAR any component paths left over
   // from a previous selection (which would otherwise force the component form onto an SDXL file).
-  const useLocalModel = (m: LocalModel) => {
+  const applyLocalModel = (m: LocalModel) => {
     const owning = MODEL_PRESETS.find(p => p.filename === m.name);
-    if (owning && presetInstalled(owning)) { useInstalledPreset(owning); return; }
+    if (owning && presetInstalled(owning)) { applyInstalledPreset(owning); return; }
     // Not a preset: pair it with the matching VAE/encoder on disk. Always writes all three paths,
     // so a previous set's files can never be left behind (which is what produced a Qwen-Image-2.1
     // model running with the Qwen-Image v1 VAE, failing at every generation).
@@ -374,7 +374,7 @@ function ImageGenTab({ settings, onChange }: { settings: AppSettings; onChange: 
   };
 
   // Point the app at an already-downloaded preset without downloading anything.
-  const useInstalledPreset = (p: ModelPreset) => {
+  const applyInstalledPreset = (p: ModelPreset) => {
     const find = (f: string) => local.find(l => l.name === f)?.path ?? "";
     setIg({
       model_path: find(p.filename), steps: p.steps, size: p.size, cfg_scale: p.cfg,
@@ -521,7 +521,7 @@ function ImageGenTab({ settings, onChange }: { settings: AppSettings; onChange: 
               : preset && !isCustom && presetInstalled(preset)
                 // Already on disk: switching must not mean re-downloading 16 GB.
                 ? <>
-                    <button onClick={() => useInstalledPreset(preset)} style={{ ...btn, fontWeight: 600 }}>
+                    <button onClick={() => applyInstalledPreset(preset)} style={{ ...btn, fontWeight: 600 }}>
                       Use this model
                     </button>
                     <button onClick={download} style={btn} title="Download the files again">
@@ -551,7 +551,7 @@ function ImageGenTab({ settings, onChange }: { settings: AppSettings; onChange: 
                       <span className="admin-row-sub">{(m.size_mb / 1024).toFixed(1)} GB{active ? " · in use" : ""}</span>
                     </div>
                     {!active && (
-                      <button style={btn} onClick={() => useLocalModel(m)}>Use</button>
+                      <button style={btn} onClick={() => applyLocalModel(m)}>Use</button>
                     )}
                   </div>
                 );
