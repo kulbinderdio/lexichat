@@ -25,7 +25,10 @@ pub struct UsageRecord {
     #[serde(default)] pub error: bool,
 }
 
-fn usage_file() -> Option<PathBuf> {
+pub(crate) fn usage_file() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(crate::dirs_path().join("usage.jsonl"));
+    #[cfg(not(test))]
     dirs::data_dir().map(|d| d.join("lexichat").join("usage.jsonl"))
 }
 

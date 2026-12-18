@@ -367,10 +367,10 @@ fn job_tool_groups(tools: Vec<crate::ollama::ToolSchema>) -> Vec<crate::ollama::
     }
 }
 
-pub async fn execute_job(
+pub async fn execute_job<R: tauri::Runtime>(
     job: &ScheduledJob,
     state: &crate::AppState,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
 ) -> (DateTime<Utc>, String, Vec<TraceStep>, Option<String>) {
     use crate::ollama::{agent_loop, ToolSchema, WireMessage};
     use std::sync::Mutex;
@@ -600,7 +600,7 @@ pub async fn execute_job(
 
 // ── Background scheduler ───────────────────────────────────────────────────────
 
-pub fn spawn_scheduler(app: tauri::AppHandle) {
+pub fn spawn_scheduler<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
     tauri::async_runtime::spawn(async move {
         // 30s tick — catches every target-minute window even near boundaries
         let mut interval =
@@ -643,50 +643,106 @@ pub fn spawn_scheduler(app: tauri::AppHandle) {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
-                    let state: tauri::State<crate::AppState> = app.state();
-                    let (started_at, output, trace, error) = execute_job(&job, &state, &app).await;
-                    let finished_at = Utc::now();
-                    let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
-                    let run = JobRun {
-                        id:          crate::uuid_v4(),
-                        job_id:      job.id.clone(),
-                        job_name:    job.name.clone(),
-                        profile_name: job.profile_name.clone(),
-                        started_at,
-                        finished_at,
-                        duration_ms,
-                        status:      if error.is_none() { RunStatus::Success } else { RunStatus::Error },
-                        output,
-                        error,
-                        trace,
-                        _ran_at_legacy: None,
-                    };
-                    let _ = append_run(run.clone());
-
-                    // Update last_run_at in both memory and disk
-                    {
-                        let mut stored = state.jobs.lock().unwrap();
-                        if let Some(j) = stored.iter_mut().find(|j| j.id == job.id) {
-                            j.last_run_at = Some(Utc::now());
-                        }
-                        let list = stored.clone();
-                        drop(stored);
-                        let _ = save_jobs(&list);
-                    }
-
-                    use tauri::Emitter;
-                    let _ = app.emit("job-run-done", &run);
-                    crate::update_tray_tooltip(&app);
+                    run_scheduled_job(&app, job).await;
                 });
             }
         }
     });
 }
 
+/// One scheduled run: execute the job, record the run, stamp `last_run_at` (memory and disk),
+/// and tell the UI. Split out of the scheduler tick so a test can drive a single run.
+pub async fn run_scheduled_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job: ScheduledJob) -> JobRun {
+    let state: tauri::State<crate::AppState> = app.state();
+    let (started_at, output, trace, error) = execute_job(&job, &state, app).await;
+    let finished_at = Utc::now();
+    let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
+    let run = JobRun {
+        id:          crate::uuid_v4(),
+        job_id:      job.id.clone(),
+        job_name:    job.name.clone(),
+        profile_name: job.profile_name.clone(),
+        started_at,
+        finished_at,
+        duration_ms,
+        status:      if error.is_none() { RunStatus::Success } else { RunStatus::Error },
+        output,
+        error,
+        trace,
+        _ran_at_legacy: None,
+    };
+    let _ = append_run(run.clone());
+
+    // Update last_run_at in both memory and disk
+    {
+        let mut stored = state.jobs.lock().unwrap();
+        if let Some(j) = stored.iter_mut().find(|j| j.id == job.id) {
+            j.last_run_at = Some(Utc::now());
+        }
+        let list = stored.clone();
+        drop(stored);
+        let _ = save_jobs(&list);
+    }
+
+    use tauri::Emitter;
+    let _ = app.emit("job-run-done", &run);
+    crate::update_tray_tooltip(app);
+    run
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+
+    fn test_job(name: &str) -> super::ScheduledJob {
+        super::ScheduledJob {
+            id: "job-1".into(),
+            name: name.into(),
+            enabled: true,
+            schedule: super::JobSchedule::Manual,
+            prompt: "Write the morning report.".into(),
+            model: "test-model".into(),
+            system_prompt: None,
+            enabled_builtin_tools: vec![],
+            output_file: None,
+            created_at: chrono::Utc::now(),
+            last_run_at: None,
+            profile_id: None,
+            profile_name: None,
+            profile_context: None,
+            steps: vec![],
+            catch_up: true,
+            allow_code_exec: false,
+        }
+    }
+
+    /// Harness item 1: a scheduled job can be driven end to end by a fake model server, the way
+    /// a chat already could. Before the rig, job execution took the real Tauri runtime and wrote
+    /// runs into the user's real data folder, so it could not be tested at all.
+    #[tokio::test]
+    async fn a_fake_model_server_drives_a_scheduled_job() {
+        use tauri::Manager;
+        let data = crate::test_rig::TempDataDir::new();
+        let model = crate::test_rig::scripted_ollama(vec![
+            crate::test_rig::ollama_text("Morning report: 3 items need attention."),
+        ]).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = crate::ollama::Backend::ollama(model.uri());
+        let job = test_job("Morning report");
+        state.jobs.lock().unwrap().push(job.clone());
+
+        let run = super::run_scheduled_job(app.handle(), job).await;
+
+        assert!(matches!(run.status, super::RunStatus::Success), "job failed: {:?}", run.error);
+        assert_eq!(run.output, "Morning report: 3 items need attention.");
+        assert!(!model.received_requests().await.unwrap().is_empty(), "the fake model was called");
+        // The run is recorded — in the temporary folder, not the real one.
+        assert!(data.path().join("job_runs.json").exists());
+        assert!(super::load_runs().iter().any(|r| r.id == run.id));
+        assert!(state.jobs.lock().unwrap()[0].last_run_at.is_some(), "last_run_at updated");
+    }
 
     /// Switching a job's schedule type in the UI used to MERGE the new type over the old fields,
     /// producing e.g. Weekly with a leftover `hours` and no `weekday`. That fails to deserialize,

@@ -1,0 +1,143 @@
+//! Shared test rig (harness item 1). Everything a test needs to run LexiChat's real code against
+//! fakes: a temporary data folder, local web addresses, a scripted model server and a mock app.
+//!
+//! Isolation uses thread-locals, as `wiki::set_test_wiki_dir` does: Rust runs each `#[test]` on
+//! its own thread, and `#[tokio::test]` defaults to a current-thread runtime, so a redirect set by
+//! one test is invisible to every other. Code that runs on another thread (e.g. a task spawned on
+//! Tauri's runtime) falls back to a per-process temporary folder — still never the real one.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+// ── Data folder ───────────────────────────────────────────────────────────────
+
+thread_local! {
+    static DATA_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// The data folder `crate::dirs_path()` returns under test.
+pub(crate) fn data_dir() -> PathBuf {
+    let dir = DATA_DIR.with(|d| d.borrow().clone()).unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("lexichat-test-{}", std::process::id()))
+    });
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// A temporary data folder for the current test thread, removed when dropped.
+pub(crate) struct TempDataDir {
+    dir: tempfile::TempDir,
+}
+
+impl TempDataDir {
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().expect("create temp data dir");
+        DATA_DIR.with(|d| *d.borrow_mut() = Some(dir.path().to_path_buf()));
+        Self { dir }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for TempDataDir {
+    fn drop(&mut self) {
+        DATA_DIR.with(|d| *d.borrow_mut() = None);
+    }
+}
+
+// ── Web addresses ─────────────────────────────────────────────────────────────
+
+/// Points the web tools (search, Jina fallback) at a local server for the current test thread.
+/// Paths under the base: `/ddg-api/`, `/ddg-html/`, `/jina/<url>`.
+pub(crate) struct WebAt;
+
+impl WebAt {
+    pub(crate) fn local(base: &str) -> Self {
+        crate::tools::set_test_web_endpoints(Some(crate::tools::WebEndpoints::at(base)));
+        Self
+    }
+}
+
+impl Drop for WebAt {
+    fn drop(&mut self) {
+        crate::tools::set_test_web_endpoints(None);
+    }
+}
+
+// ── Scripted model server ─────────────────────────────────────────────────────
+
+/// One streamed Ollama `/api/chat` response whose whole reply is `text`.
+pub(crate) fn ollama_text(text: &str) -> String {
+    let msg = serde_json::json!({ "message": { "role": "assistant", "content": text }, "done": false });
+    let end = serde_json::json!({ "message": { "role": "assistant", "content": "" }, "done": true });
+    format!("{msg}\n{end}\n")
+}
+
+struct Script {
+    replies: Vec<String>,
+    next: Arc<AtomicUsize>,
+}
+
+impl wiremock::Respond for Script {
+    fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let n = self.next.fetch_add(1, Ordering::SeqCst);
+        let body = self.replies[n.min(self.replies.len() - 1)].clone();
+        wiremock::ResponseTemplate::new(200).set_body_raw(body, "application/x-ndjson")
+    }
+}
+
+/// A fake Ollama that answers `/api/chat` with `replies` in order, then repeats the last one.
+/// Build replies with `ollama_text`, or pass a raw line such as `{"error":…}`.
+/// `server.received_requests()` shows what the loop actually sent.
+pub(crate) async fn scripted_ollama(replies: Vec<String>) -> wiremock::MockServer {
+    assert!(!replies.is_empty(), "a scripted model needs at least one reply");
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/api/chat"))
+        .respond_with(Script { replies, next: Arc::new(AtomicUsize::new(0)) })
+        .mount(&server)
+        .await;
+    server
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
+
+/// A mock Tauri app with a fresh `AppState`. Call after `TempDataDir::new()`, since the state
+/// loads jobs, runs, skills and allowed folders from the data folder.
+pub(crate) fn mock_app_with_state() -> tauri::App<tauri::test::MockRuntime> {
+    use tauri::Manager;
+    let app = tauri::test::mock_app();
+    app.manage(crate::AppState::default());
+    app
+}
+
+#[cfg(test)]
+mod tests {
+    /// The rig's own helper drives the real agent loop: one scripted reply, one finished turn.
+    #[tokio::test]
+    async fn scripted_ollama_drives_a_chat_turn() {
+        let _data = super::TempDataDir::new();
+        let model = super::scripted_ollama(vec![super::ollama_text("Hello from the fake model.")]).await;
+        let app = tauri::test::mock_app();
+        let conversation = std::sync::Mutex::new(vec![crate::ollama::WireMessage {
+            role: "user".into(), content: Some("hi".into()),
+            tool_calls: None, tool_call_id: None, name: None, images: None,
+        }]);
+        let mcp = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let r = crate::ollama::agent_loop(
+            &crate::ollama::Backend::ollama(model.uri()), "m", "sys", &[], &[], 0, None, None,
+            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(),
+            false, false, false, 5, 0,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
+        ).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(conversation.lock().unwrap().last().unwrap().content.as_deref(),
+            Some("Hello from the fake model."));
+    }
+
+    use std::sync::Arc;
+}

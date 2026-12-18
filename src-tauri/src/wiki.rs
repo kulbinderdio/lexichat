@@ -20,10 +20,20 @@ pub(crate) fn set_test_wiki_dir(dir: Option<PathBuf>) {
 
 pub fn wiki_dir() -> PathBuf {
     #[cfg(test)]
-    if let Some(dir) = TEST_WIKI_DIR.with(|d| d.borrow().clone()) {
+    {
+        // A test's own wiki if it set one, else the wiki inside the test data folder — never
+        // the real one, even for a test that forgot to redirect it.
+        let dir = TEST_WIKI_DIR.with(|d| d.borrow().clone())
+            .unwrap_or_else(|| crate::dirs_path().join("wiki"));
         let _ = fs::create_dir_all(&dir);
-        return dir;
+        dir
     }
+    #[cfg(not(test))]
+    real_wiki_dir()
+}
+
+#[cfg(not(test))]
+fn real_wiki_dir() -> PathBuf {
     let base = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("lexichat")

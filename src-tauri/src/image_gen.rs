@@ -42,6 +42,9 @@ pub struct ImageGenConfig {
 }
 
 fn image_gen_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(crate::dirs_path().join("image-gen"));
+    #[cfg(not(test))]
     dirs::data_dir().map(|d| d.join("lexichat").join("image-gen"))
 }
 

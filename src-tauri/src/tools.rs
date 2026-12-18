@@ -1191,6 +1191,49 @@ fn get_current_datetime() -> String {
 
 // ── Web search ────────────────────────────────────────────────────────────────
 
+/// Where the web tools send requests. Fixed public services in the app; in tests a local server
+/// (see `test_rig::WebAt`), or a closed local port by default — so no test ever reaches the internet.
+#[derive(Clone)]
+pub(crate) struct WebEndpoints {
+    /// DuckDuckGo Instant Answer API; `?q=…` is appended.
+    pub ddg_api: String,
+    /// DuckDuckGo HTML results page; `?q=…` is appended.
+    pub ddg_html: String,
+    /// Jina reader; the page URL is appended.
+    pub jina: String,
+}
+
+impl WebEndpoints {
+    /// All three services under one base address, at fixed paths.
+    #[cfg(test)]
+    pub(crate) fn at(base: &str) -> Self {
+        let base = base.trim_end_matches('/');
+        Self { ddg_api: format!("{base}/ddg-api/"), ddg_html: format!("{base}/ddg-html/"), jina: format!("{base}/jina/") }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WEB: std::cell::RefCell<Option<WebEndpoints>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_web_endpoints(w: Option<WebEndpoints>) {
+    TEST_WEB.with(|t| *t.borrow_mut() = w);
+}
+
+fn web_endpoints() -> WebEndpoints {
+    // Port 9 is the discard port: nothing listens, so an un-redirected test fails fast, offline.
+    #[cfg(test)]
+    return TEST_WEB.with(|t| t.borrow().clone()).unwrap_or_else(|| WebEndpoints::at("http://127.0.0.1:9"));
+    #[cfg(not(test))]
+    WebEndpoints {
+        ddg_api: "https://api.duckduckgo.com/".into(),
+        ddg_html: "https://html.duckduckgo.com/html/".into(),
+        jina: "https://r.jina.ai/".into(),
+    }
+}
+
 async fn web_search(args: &Value, max_results: usize) -> String {
     let query = args["query"].as_str().unwrap_or("");
     if query.is_empty() { return "No query provided".into(); }
@@ -1204,9 +1247,10 @@ async fn web_search(args: &Value, max_results: usize) -> String {
     };
 
     // 1. Try DDG Instant Answer API first for factual queries (fast, no scraping)
+    let web = web_endpoints();
     let instant_url = format!(
-        "https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1",
-        urlencoding::encode(query)
+        "{}?q={}&format=json&no_html=1&skip_disambig=1",
+        web.ddg_api, urlencoding::encode(query)
     );
     if let Ok(resp) = client.get(&instant_url).send().await {
         if let Ok(json) = resp.json::<Value>().await {
@@ -1239,8 +1283,8 @@ async fn web_search(args: &Value, max_results: usize) -> String {
 
     // 2. Fall back to DDG HTML search for real web results
     let html_url = format!(
-        "https://html.duckduckgo.com/html/?q={}",
-        urlencoding::encode(query)
+        "{}?q={}",
+        web.ddg_html, urlencoding::encode(query)
     );
     match client.get(&html_url).send().await {
         Ok(resp) => {
@@ -1464,7 +1508,7 @@ fn extract_and_truncate_html(html: &str, url: &str) -> String {
 
 /// Fallback: fetch via Jina Reader, which renders JavaScript and returns clean markdown.
 async fn fetch_via_jina(client: &reqwest::Client, url: &str) -> String {
-    let jina_url = format!("https://r.jina.ai/{url}");
+    let jina_url = format!("{}{url}", web_endpoints().jina);
     let resp = match client
         .get(&jina_url)
         .header("Accept", "text/plain")
@@ -1836,6 +1880,54 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    // ── web addresses are injectable (harness item 1) ─────────────────────────
+
+    /// Search, page fetch and the Jina fallback all go to a local server, never the internet.
+    #[tokio::test]
+    async fn web_tools_use_a_local_test_server_instead_of_the_internet() {
+        use wiremock::matchers::{method, path, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let article = format!("<html><body><article><h1>Merge sort</h1><p>{}</p></article></body></html>",
+            "Merge sort splits the list in half, sorts each half and merges them back together. ".repeat(6));
+        Mock::given(method("GET")).and(path("/article"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(article, "text/html"))
+            .mount(&server).await;
+        // Too little text, so fetch_webpage falls back to the (fake) Jina reader.
+        Mock::given(method("GET")).and(path("/thin"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("<html><body>JS app</body></html>", "text/html"))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path_regex("^/jina/"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("Rendered by the fake Jina reader."))
+            .mount(&server).await;
+        Mock::given(method("GET")).and(path("/ddg-api/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "AbstractText": "A fake instant answer about merge sort.", "AbstractURL": "", "Answer": "",
+                "RelatedTopics": [] })))
+            .mount(&server).await;
+
+        let _web = crate::test_rig::WebAt::local(&server.uri());
+
+        let page = fetch_webpage(&serde_json::json!({ "url": format!("{}/article", server.uri()) })).await;
+        assert!(page.contains("merges them back together"), "page: {page}");
+
+        let thin = fetch_webpage(&serde_json::json!({ "url": format!("{}/thin", server.uri()) })).await;
+        assert!(thin.contains("Rendered by the fake Jina reader."), "jina fallback: {thin}");
+
+        let found = web_search(&serde_json::json!({ "query": "merge sort" }), 5).await;
+        assert!(found.contains("A fake instant answer about merge sort."), "search: {found}");
+    }
+
+    /// Without an override, a test that reaches for the web gets a fast local refusal — never
+    /// DuckDuckGo or Jina.
+    #[test]
+    fn web_addresses_in_tests_never_default_to_the_internet() {
+        let w = web_endpoints();
+        for addr in [&w.ddg_api, &w.ddg_html, &w.jina] {
+            assert!(!addr.contains("duckduckgo") && !addr.contains("jina.ai"), "{addr}");
+        }
+    }
 
     // ── readability extraction (fetch_webpage) ───────────────────────────────
 

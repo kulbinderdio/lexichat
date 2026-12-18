@@ -12,6 +12,8 @@ mod wiki_index;
 mod skills;
 mod image_gen;
 mod usage;
+#[cfg(test)]
+mod test_rig;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -172,7 +174,17 @@ fn allowed_dirs_path() -> std::path::PathBuf {
     dirs_path().join("allowed_dirs.json")
 }
 
+/// LexiChat's data folder: chats, jobs, runs, skills, wiki index. In tests it is always a
+/// temporary folder (see `test_rig::data_dir`), so no test can read or overwrite real data.
 pub fn dirs_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    return test_rig::data_dir();
+    #[cfg(not(test))]
+    real_dirs_path()
+}
+
+#[cfg(not(test))]
+fn real_dirs_path() -> std::path::PathBuf {
     let base = dirs::data_local_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let new_dir = base.join("lexichat");
     let _ = std::fs::create_dir_all(&new_dir);
@@ -2487,7 +2499,7 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-pub fn update_tray_tooltip(app: &AppHandle) {
+pub fn update_tray_tooltip<R: tauri::Runtime>(app: &AppHandle<R>) {
     let job_count = app.try_state::<AppState>()
         .map(|s| s.jobs.lock().map(|j| j.iter().filter(|x| x.enabled).count()).unwrap_or(0))
         .unwrap_or(0);
@@ -2854,6 +2866,45 @@ mod tests {
     use super::supersede_run;
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    /// Harness item 1: a test that saves a job, a run, a chat or a wiki page must never write
+    /// into the user's real data folder — before the rig, every one of these paths was real.
+    #[test]
+    fn tests_never_touch_the_real_data_folder() {
+        let real_local = dirs::data_local_dir().unwrap().join("lexichat");
+        let real_roaming = dirs::data_dir().unwrap().join("lexichat");
+        let paths = [
+            super::dirs_path(),
+            super::allowed_dirs_path(),
+            crate::jobs::jobs_path(),
+            crate::jobs::runs_path(),
+            crate::skills::skills_dir(),
+            crate::wiki::wiki_dir(),
+            crate::usage::usage_file().unwrap(),
+            crate::image_gen::models_dir().unwrap(),
+        ];
+        for p in paths {
+            assert!(!p.starts_with(&real_local) && !p.starts_with(&real_roaming),
+                "{} is inside the real data folder", p.display());
+        }
+    }
+
+    #[test]
+    fn a_test_can_have_its_own_temporary_data_folder() {
+        let data = crate::test_rig::TempDataDir::new();
+        assert_eq!(super::dirs_path(), data.path());
+        crate::jobs::save_jobs(&[]).unwrap();
+        assert!(data.path().join("scheduled_jobs.json").exists(), "jobs saved into the temp folder");
+        assert!(crate::wiki::wiki_dir().starts_with(data.path()), "the wiki follows the data folder");
+
+        // Another test's folder is separate.
+        let other = std::thread::spawn(|| {
+            let d = crate::test_rig::TempDataDir::new();
+            super::dirs_path() == d.path()
+        }).join().unwrap();
+        assert!(other);
+        assert_eq!(super::dirs_path(), data.path(), "unaffected by another thread's folder");
+    }
 
     /// The invariant behind the stopped-run-leak fix: starting a run cancels the previous run's
     /// token and hands the new run a fresh, independent one — and a stopped run is NEVER revived,
