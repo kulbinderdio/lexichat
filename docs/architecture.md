@@ -1,0 +1,130 @@
+# Architecture
+
+Detail moved out of `CLAUDE.md`. Line numbers drift; find code by function name.
+
+## Layout
+
+```
+src/                        React/TypeScript frontend
+  App.tsx                   Main chat UI, message state, model/profile selection, Tauri event listeners
+  AdminPanel.tsx            All settings: profiles, tools, OpenAPI specs, MCP servers, auth, sandbox
+  DebugPanel.tsx            Real-time agentic trace viewer (steps, tool calls, durations)
+  App.css                   All styling
+
+src-tauri/src/
+  lib.rs                    Tauri command handlers, AppState, OAuth2 auth-code flow, data folder (dirs_path)
+  ollama.rs                 Ollama / OpenAI-compatible chat, streaming, agent loop, tool dispatch routing
+  tools.rs                  Built-in tools, their JSON schemas, sandbox enforcement, web search/fetch
+  openapi.rs                OpenAPI 3.0 spec parsing → tool generation, HTTP execution with auth
+  mcp.rs                    MCP client (protocol 2025-06-18) — stdio and HTTP transports, JSON-RPC
+  jobs.rs                   Scheduled jobs: schedule logic, execute_job, the scheduler tick
+  test_rig.rs               Test-only: temp data folder, local web addresses, scripted model, mock app
+```
+
+## Chat → agent loop
+
+1. `App.tsx send()` collects message + attachments + enabled tools → `invoke("send_message", { args: {...} })`
+2. `lib.rs send_message` base64-encodes images, gathers all active tool schemas → calls `ollama::agent_loop()`
+3. `ollama::agent_loop` runs up to the profile's step limit (12 by default, `default_max_steps`; 0 = no limit, loop guards still stop runaways): streams the response via `agent-token` events, detects tool calls, dispatches them, appends results, loops
+4. `dispatch_tool()` routes by name: built-ins first, then OpenAPI tools, then MCP tools
+5. Frontend listeners in `App.tsx` handle `agent-token`, `agent-tool-call`, `agent-tool-result`, `agent-done`
+
+## Tool name sanitization & prefixing
+
+All tool names must be `[a-z0-9_]`, no leading/trailing underscores, max 64 chars (Ollama limit).
+- **Built-in tools**: no prefix (`read_file`, `list_files`, `web_search`, etc.)
+- **OpenAPI tools**: `{service_prefix}_{operation_id}` — prefix is the lowercased service name with " API"/" server" stripped and spaces → underscores. e.g. "Google Drive API" → `google_drive_`
+- **MCP tools**: `{server_name_prefix}_{raw_tool_name}` — same sanitization applied to the server name
+
+`openapi::tool_prefix()` and `openapi::sanitize_tool_name()` are shared by `openapi.rs` and `mcp.rs`.
+
+## OpenAPI spec registration
+
+1. User pastes spec JSON + base URL + auth in AdminPanel → `invoke("register_openapi_spec")`. The frontend also adds it to the global `toolRegistry.openapiSpecs` (see Profile scoping); the spec is not owned by a profile.
+2. `openapi::parse_spec()` iterates `paths`, generates one tool per HTTP operation with a prefixed/sanitized name and a JSON schema from parameters + request body. **`base_url` is applied to every operation** (`execute` does `format!("{base}{path}")`); per-operation `servers` in the spec are ignored — so one spec = one host.
+3. `AppState.openapi_specs` holds `RegisteredSpec { id, title, base_url, auth, tools }` — but only the **active profile's enabled subset**, (re)pushed by `syncServers()` → `set_openapi_specs()` on each profile switch.
+4. At execution, `openapi::execute()` substitutes path params, appends query params, applies auth, returns JSON.
+5. Before sending, args are coerced then checked against the tool schema (`mcp::validate_args_against_schema`, also used for MCP calls); a violation returns an `Error: invalid arguments …` result and no request is made. Fails open on uncompilable schemas and nulls.
+6. A spec's optional `response_exclude` list (Admin → OpenAPI → "Drop response fields") is applied to every JSON response by `openapi::drop_response_fields` before it reaches the model or an offload file: bare key = any depth, dotted path = that path only (arrays stepped through).
+
+## MCP server connection
+
+1. User enters name + command (shell path) or HTTP URL + env vars + auth → `invoke("add_mcp_server")`
+2. `MCPConnection::connect()`: spawns the process (stdio) or connects over HTTP; sends `initialize` (protocol `2025-06-18`) → `notifications/initialized` → `tools/list`
+3. Tools are stored with both `raw_name` (sent to the server) and `name` (prefixed, used by the model)
+4. `call_tool()` looks up `raw_name` from the prefixed `name` before sending JSON-RPC `tools/call`
+
+## Profile scoping (registry model)
+
+Tools are **not** copied per profile. They live once in a global registry —
+`settings.toolRegistry` in `App.tsx` with `{ openapiSpecs, mcpServers, sparqlEndpoints }` —
+and each profile only holds **enabled-ID references**: `enabledOpenapiSpecIds`,
+`enabledMcpServerIds`, `enabledSparqlEndpointIds`, plus `enabledTools` (a built-in-tool
+on/off map). Registering a spec/server (the OpenAPI/MCP/SPARQL tabs edit the global registry)
+auto-enables it for the *active* profile; the per-profile enable checkboxes live in the
+**profile editor** (Profiles tab), not the tool tabs. Legacy per-profile `openapiSpecs`/
+`mcpServers` arrays are migrated to `enabled*Ids` on load (`loadSettings` in `App.tsx`).
+
+On profile switch, `syncServers()`:
+1. Filters the registry down to the active profile's enabled (and not-`enabled:false`) IDs, then pushes that subset to the Rust backend via `set_mcp_servers()` (drops old connections, connects new), `set_openapi_specs()`, and `set_sparql_endpoints()`. So `AppState` holds only the active profile's enabled tools.
+2. MCP is *additionally* filtered at call time: `send_message` receives `enabled_mcp_server_ids` and narrows again inside `dispatch`.
+3. The model is set to the profile's model only if that model exists in the fetched Ollama models list.
+4. Conversation history is reset.
+
+## Auth system (`mcp.rs`)
+
+`AuthConfig` is an internally-tagged serde enum (`#[serde(tag = "type")]`) with variants: `none`, `bearer`, `apikey`, `basic`, `oauth2`. All variant names are lowercase (explicit `#[serde(rename)]` on each variant).
+
+- `apply()` — sync, handles all types except OAuth2
+- `apply_async()` — async, fetches the OAuth2 token then applies
+- OAuth2 supports: a stored access_token (from the browser auth-code flow) with client-credentials fallback
+- OAuth2 browser flow: the `oauth2_authorize` Tauri command binds a loopback TCP listener on a random port, opens the browser, waits for the callback, exchanges the code for tokens
+
+## Scheduled jobs (`jobs.rs`)
+
+- `spawn_scheduler` ticks every 30 s and starts each due job once (`in_flight` guard); `run_scheduled_job` runs one: `execute_job`, record the `JobRun`, stamp `last_run_at`, emit `job-run-done`.
+- Each job runs in its own conversation, never `AppState::conversation`. With a `profile_context` it builds isolated OpenAPI specs and MCP connections, dropped after the run.
+- A job may opt in to `run_python` with `allow_code_exec`; otherwise code execution is refused, because a background job cannot answer the interactive approval.
+
+## State persistence
+
+- All settings live in `localStorage` via `saveSettings()` / `loadSettings()` in `App.tsx`. Tool definitions (OpenAPI specs, MCP servers, SPARQL endpoints) live once in the global `toolRegistry`; profiles reference them by ID, not by copy.
+- The data folder is `lib.rs dirs_path()`: `<data_local_dir>/lexichat` (on macOS `~/Library/Application Support/lexichat`). It holds `allowed_dirs.json`, `scheduled_jobs.json`, `job_runs.json`, `conversations/`, `skills/`, `wiki-index.json`. The wiki is `<data_local_dir>/lexichat/wiki`; usage and image-gen files are under `dirs::data_dir()` (the same folder except on Windows). Under `cargo test` all of these are temporary folders (`test_rig`).
+- OAuth2 tokens are stored in the `AuthConfig` within the profile in localStorage.
+
+## Built-in tools (`tools.rs`)
+
+`all_builtin_schemas()` is the authoritative list (`CLAUDE.md` mirrors it, checked by `src/test/claudeMdFacts.test.ts`). `run_python` is provided by the frontend (Pyodide), and the wiki tools have their own switch.
+
+All file tools enforce the sandbox: `check_path()` canonicalizes the path and verifies it starts with an allowed directory. Images are blocked from `read_file` — users must attach them via the UI.
+
+Tool results are capped at the profile's tool-result limit (see "Oversized tool-result offload" below).
+
+## Frontend ↔ backend events
+
+The backend emits via `app.emit()`; the frontend listens via Tauri `listen()` in `useEffect`:
+
+| Event | Payload | Purpose |
+|-------|---------|---------|
+| `agent-token` | `{ delta }` | Streamed text chunk |
+| `agent-tool-call` | `{ name, args_pretty }` | Tool invocation started |
+| `agent-tool-result` | `{ name, result }` | Tool result (truncated) |
+| `debug-step-start` | `{ step, tools }` | DebugPanel: step began |
+| `debug-step-done` | `{ step, text, duration_ms }` | DebugPanel: step complete |
+| `debug-run-done` | `{ total_ms, error? }` | DebugPanel: run complete |
+| `agent-retry` | `{ step, attempt, error }` | Step is being re-sampled after an unparseable tool call; the frontend drops the failed attempt's partial text |
+| `agent-done` | `{ error? }` | Agent loop finished |
+| `job-run-done` | `JobRun` | A scheduled job finished |
+
+## Non-obvious behaviours
+
+- **Empty response nudging**: if the model returns empty text with no tool calls, the agent sends a follow-up nudge once to prompt a response.
+- **Malformed tool-call retry**: models that emit XML-dialect tool calls (`<function=x><parameter=y>`, e.g. Qwen) sometimes drop a closing tag, and Ollama rejects the whole response with a Go parser error (`XML syntax error … element <parameter> closed by </function>`). This is a sampling slip, not a real failure, so `agent_loop` re-samples the step up to `MALFORMED_TOOL_CALL_RETRIES` (4) times before surfacing the error — otherwise one bad sample kills a run that had already done its work. Measured: `qwen3.6` fails this way in ~38% of samples once the tool list is large (39 tools), while qwen3.8 / glm-4.7-flash / gemma4 never did — so it is a per-model Ollama template fault, and switching model is the real fix.
+- **Strict OpenAI-compatible servers**: `to_openai_messages` repairs history on the way out — a surplus tool result is dropped and an unanswered call gets a placeholder result — because such servers reject any tool call not followed immediately by exactly one result.
+- **HTTP error surfacing**: `stream_chat` checks `resp.status().is_success()` and scans stream lines for `{"error":...}` — errors are returned as `Err(String)` so they surface in chat rather than silently dropping.
+- **Model not found**: a profile's stored model is only applied if it exists in the current Ollama models list (prevents stale model names overriding the UI selection).
+- **MCP HTTP transport**: supports both plain JSON and SSE (`text/event-stream`) responses for JSON-RPC.
+- **OpenAPI `operationId` missing**: if an operation has no `operationId`, one is synthesised from HTTP method + path.
+- **Oversized tool-result offload** (`ollama::offload_tool_result`): a tool result larger than the per-profile limit is truncated for the model's context, but when code execution is available the **full** result is also written to a file under a temp dir (`lexichat-tool-results/`), and the truncation marker tells the model the path and to use `run_python` to process it. `run_python` gets read access via `dispatch_paths` (sandbox_paths + that dir). This lets the model count/aggregate large API responses (e.g. hundreds of police-crime records) exactly instead of guessing from a truncated slice. Runs without code access — including jobs that have not opted in with `allow_code_exec` — get plain truncation (`cap_tool_result`).
+- **Per-run read cache** (`agent_loop`, `cache_effect`/`read_cache_key`): successful (`HTTP 2xx`) OpenAPI GET and SPARQL query results are cached for the rest of the run, keyed by tool + key-sorted args; a repeat call is served from it with a "reused, not re-fetched" note appended (after cap/offload, so offload files stay raw JSON). Any OpenAPI write clears it. Not shared across turns, and not used by code-mode `call_tool` (`call_one_tool`). The loop breaker still stops a third identical call regardless.
+- **Per-step tool selection** (`ollama::select_tools_for_step`): tools are grouped (built-ins, and one group per OpenAPI spec / SPARQL endpoint / MCP server) and, when the discoverable total exceeds `SELECTION_THRESHOLD` (25), narrowed **per step** to those relevant to the current step. Two-level: an LLM pre-flight picks relevant groups, then (only if still over the cap) picks specific operations. Selection runs inside `agent_loop` each step using a context built from the task + recent activity, so a multi-API chain gets the right tools as it progresses; tools called last step are kept for continuity. The profile's `maxTools` (sent as `max_tools`, default `DEFAULT_TOOL_CAP` = 40) is the hard cap. `always_tools` (the wiki workflow) bypass selection. This is what makes "enable many OpenAPI specs" viable — hundreds of tools never all reach the model at once.

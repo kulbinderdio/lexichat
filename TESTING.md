@@ -1,12 +1,14 @@
 # TESTING.md
 
 LexiChat has four automated test layers, all headless and runnable with **no external
-services** (Ollama/MCP/SPARQL are mocked or stubbed). CI runs them on every push/PR
-(`.github/workflows/test.yml`); `build.yml` stays release-only.
+services** (Ollama/MCP/SPARQL/web are mocked or stubbed). `npm run check` runs them all, plus
+typecheck and lint; CI runs it on every push/PR (`.github/workflows/test.yml`), and the release
+workflow (`build.yml`) calls the same workflow and will not build unless it passes.
 
 ## Running the tests
 
 ```bash
+npm run check         # Everything: typecheck, ESLint, Clippy, Vitest, cargo test, Playwright
 npm run test          # Frontend unit + component tests (Vitest + jsdom + RTL)
 npm run test:rust     # Rust unit + HTTP-integration tests (cargo test)
 npm run test:all      # Both of the above
@@ -51,11 +53,33 @@ bridge that jsdom can't — e.g. emitting an `agent-tool-result` with `ui.html`,
 Cross-platform (runs on macOS/Linux/Windows); the real Rust backend is not exercised
 here (that's layer 2).
 
+### The shared rig — `src-tauri/src/test_rig.rs`
+Rust tests that touch saved files, jobs, the web or the agent loop use it:
+- `TempDataDir::new()` — a temporary data folder for this test (dropped at the end). Without
+  one, `dirs_path()`, the wiki, usage and image-gen folders still point at a per-process
+  temporary folder under `cargo test`, never the real one.
+- `WebAt::local(&server.uri())` — web search and the Jina fallback go to a local
+  `wiremock` server (`/ddg-api/`, `/ddg-html/`, `/jina/<url>`). Without it they hit a closed
+  local port, so no test reaches the internet.
+- `scripted_ollama(vec![ollama_text("…")])` — a fake Ollama `/api/chat` that answers in order,
+  then repeats its last reply.
+- `mock_app_with_state()` — `tauri::test::mock_app()` with a fresh `AppState`.
+
+`agent_loop` and job execution are generic over `tauri::Runtime`, so the mock app drives them:
+see `agent_loop_retries_a_malformed_tool_call_and_completes` (`ollama.rs`) and
+`a_fake_model_server_drives_a_scheduled_job` (`jobs.rs`).
+
+Redirects are thread-local, so parallel tests don't share folders. `#[tokio::test]` runs on the
+test's own thread; code spawned onto another runtime falls back to the per-process folder.
+
 ## Mock seams (how each layer injects test doubles)
 
 | Dependency | Seam |
 |---|---|
-| Ollama | `host` is a parameter (`ollama.rs`) → point at a mock base URL |
+| Ollama | `Backend::ollama(url)` → `test_rig::scripted_ollama` |
+| Data folder | `test_rig::TempDataDir` (always temporary under `cargo test`) |
+| Web search / Jina | `test_rig::WebAt::local` |
+| Tauri app | `test_rig::mock_app_with_state()` / `tauri::test::mock_app()` |
 | OpenAPI / SPARQL | `base_url` / `endpoint_url` struct fields → mock server; `execute` takes `app: Option<&AppHandle>` → pass `None` |
 | MCP (HTTP) | `config.command` = mock URL |
 | MCP (stdio) | `config.command` = `node tests/fixtures/mcp-stub.js` |
@@ -65,14 +89,12 @@ here (that's layer 2).
 ## Adding tests
 - **Rust pure logic** → add to the file's `#[cfg(test)] mod tests`.
 - **Rust HTTP path** → `#[tokio::test]` with a `wiremock::MockServer` (see `sparql.rs`/`openapi.rs`).
+- **Agent loop / jobs** → `test_rig::scripted_ollama` + `mock_app_with_state`, inside a `TempDataDir`.
 - **React component** → `src/**/*.test.tsx`; drive `vi.mocked(invoke)` return values.
 - **User flow** → `e2e/*.spec.ts`; use `window.__mockEmit` to simulate backend events.
 
 ## Known gaps / future work
-- **`agent_loop` behavioural tests** — the core orchestration in `ollama.rs` is coupled
-  to `&AppHandle` (it `emit`s directly). Testing it needs Tauri's `MockRuntime` to
-  capture events, or an event-sink abstraction. Deferred.
-- **`web_search` / `fetch_webpage`** hardcode their endpoints (`tools.rs`) — thread an
-  injectable base URL to make them mockable.
+- **Capturing emitted events** in `agent_loop` tests — runs are asserted through the
+  conversation and the model server's received requests, not the events the UI sees.
 - **Real-app E2E** via `tauri-driver` (Linux/Windows CI only — not macOS) for true
   full-stack coverage.

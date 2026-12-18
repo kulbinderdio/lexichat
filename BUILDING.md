@@ -329,6 +329,11 @@ Tauri reads icons from `src-tauri/icons/`. To update:
 
 ## CI/CD with GitHub Actions
 
+> This repo's real workflows are `.github/workflows/test.yml` (runs `npm run check`) and
+> `.github/workflows/build.yml` (on a `v*` tag: calls `test.yml`, then builds, notarizes and
+> drafts a release only if it passed). Node and Rust versions come from `.nvmrc` and
+> `rust-toolchain.toml`. The example below is a generic starting point, not what this repo runs.
+
 To build for all three platforms automatically on every release, create `.github/workflows/release.yml`:
 
 ```yaml
