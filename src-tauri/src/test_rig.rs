@@ -224,7 +224,7 @@ mod tests {
         let r = crate::ollama::agent_loop(
             &crate::ollama::Backend::ollama(model.uri()), "m", "sys", &[], &[], 0, None, None,
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(),
-            false, false, false, 5, 0, false, vec![],).await;
+            crate::run::RunMode::Chat, false, 5, 0, false, vec![],).await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(conversation.lock().unwrap().last().unwrap().content.as_deref(),
             Some("Hello from the fake model."));

@@ -746,7 +746,7 @@ pub async fn execute_job<R: tauri::Runtime>(
             crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
             Vec::new(), // no attached-file sandbox paths in jobs
             crate::tools::WebOptions { search_results: 10, reader_fallback: ctx.web_reader_fallback },
-            0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // tool_result_limit=default; 25 steps; web_tool_cap=default
+            0, app, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), false, 25, 0, // tool_result_limit=default; 25 steps; web_tool_cap=default
             false, // discover_tools: jobs keep the deterministic LLM pre-flight
             Vec::new(), // skills: interactive only
         ).await;
@@ -777,7 +777,7 @@ pub async fn execute_job<R: tauri::Runtime>(
             options.clone(), None, &run,
             specs, Vec::new(), &state.mcp_connections, allowed_dirs,
             Vec::new(), // no attached-file sandbox paths in jobs
-            10, 0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
+            10, 0, app, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
             false, // discover_tools: jobs keep the deterministic LLM pre-flight
             Vec::new(), // skills: interactive only
         ).await
@@ -1234,7 +1234,7 @@ mod tests {
             tool_calls: None, tool_call_id: None, name: None, images: None });
         crate::ollama::agent_loop(&crate::ollama::Backend::ollama(model_url), "m", "sys", &[], &groups, 0,
             None, None, &run, specs, vec![], &state.mcp_connections, vec![], vec![], 10, 0,
-            app.handle(), false, false, false, 10, 0, false, vec![]).await.unwrap();
+            app.handle(), crate::run::RunMode::Chat, false, 10, 0, false, vec![]).await.unwrap();
     }
 
     fn builtin_group(names: &[&str]) -> crate::ollama::ToolGroup {

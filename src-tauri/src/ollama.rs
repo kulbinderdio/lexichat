@@ -110,7 +110,7 @@ pub struct ArtifactPayload {
 
 /// MCP Apps (SEP-1865) UI payload attached to a tool result so the frontend can
 /// render it in a sandboxed iframe. Only produced for app-enabled MCP servers in
-/// interactive (non-silent) chats.
+/// chats (runs that show progress).
 #[derive(Clone, Serialize)]
 pub struct ToolUiPayload {
     pub server_id: String,
@@ -576,7 +576,8 @@ fn parse_ollama_line<R: tauri::Runtime>(
     full_text: &mut String,
     tool_calls: &mut Vec<WireToolCall>,
     app: &AppHandle<R>,
-    silent: bool,
+    // Stream tokens and thinking to the chat window (false for jobs).
+    show_progress: bool,
     // The run's token counter (harness item 17); None when no one is counting.
     tokens: Option<&std::sync::Mutex<(u64, u64)>>,
 ) -> anyhow::Result<()> {
@@ -584,12 +585,12 @@ fn parse_ollama_line<R: tauri::Runtime>(
     if let Some(err) = v["error"].as_str() { return Err(anyhow::anyhow!("{err}")); }
     let msg = &v["message"];
     if let Some(t) = msg["thinking"].as_str() {
-        if !t.is_empty() && !silent { let _ = app.emit("agent-thinking", ThinkingEvent { delta: t.into() }); }
+        if !t.is_empty() && show_progress { let _ = app.emit("agent-thinking", ThinkingEvent { delta: t.into() }); }
     }
     if let Some(c) = msg["content"].as_str() {
         if !c.is_empty() {
             full_text.push_str(c);
-            if !silent { let _ = app.emit("agent-token", TokenEvent { delta: c.into() }); }
+            if show_progress { let _ = app.emit("agent-token", TokenEvent { delta: c.into() }); }
         }
     }
     if let Some(tcs) = msg["tool_calls"].as_array() {
@@ -619,7 +620,8 @@ fn parse_openai_line<R: tauri::Runtime>(
     full_text: &mut String,
     calls: &mut Vec<OaiPartialCall>,
     app: &AppHandle<R>,
-    silent: bool,
+    // Stream tokens and thinking to the chat window (false for jobs).
+    show_progress: bool,
     tokens: Option<&std::sync::Mutex<(u64, u64)>>,
 ) -> anyhow::Result<()> {
     let data = match line.strip_prefix("data:") { Some(d) => d.trim(), None => return Ok(()) };
@@ -631,12 +633,12 @@ fn parse_openai_line<R: tauri::Runtime>(
     let delta = &v["choices"][0]["delta"];
     // Some OpenAI-compatible servers (e.g. reasoning models via vLLM) stream reasoning here.
     if let Some(r) = delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()) {
-        if !r.is_empty() && !silent { let _ = app.emit("agent-thinking", ThinkingEvent { delta: r.into() }); }
+        if !r.is_empty() && show_progress { let _ = app.emit("agent-thinking", ThinkingEvent { delta: r.into() }); }
     }
     if let Some(c) = delta["content"].as_str() {
         if !c.is_empty() {
             full_text.push_str(c);
-            if !silent { let _ = app.emit("agent-token", TokenEvent { delta: c.into() }); }
+            if show_progress { let _ = app.emit("agent-token", TokenEvent { delta: c.into() }); }
         }
     }
     if let Some(tcs) = delta["tool_calls"].as_array() {
@@ -724,7 +726,7 @@ pub(crate) fn runaway_repetition(text: &str) -> Option<String> {
 }
 
 /// Stream one LLM turn. Returns (full_text, tool_calls).
-/// When `silent` is true all `app.emit` calls are skipped (used by background jobs).
+/// With `show_progress` false all `app.emit` calls are skipped (background jobs).
 /// How a run actually ended (harness item 9). `agent_loop` used to return `Ok(())` after hitting
 /// a limit or a Stop, which a job then recorded as a success.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -852,7 +854,8 @@ async fn stream_chat<R: tauri::Runtime>(
     options: Option<&ChatOptions>,
     keep_alive: Option<&str>,
     app: &AppHandle<R>,
-    silent: bool,
+    // Stream tokens and thinking to the chat window (false for jobs).
+    show_progress: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     // The run's token counter (harness item 17).
     tokens: Option<&std::sync::Mutex<(u64, u64)>>,
@@ -915,7 +918,7 @@ async fn stream_chat<R: tauri::Runtime>(
         // The turn's wall-clock budget, enforced mid-stream. Without this a model that never
         // stops generating is never checked, because the step never ends.
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            if !silent {
+            if show_progress {
                 let _ = app.emit("agent-token", TokenEvent {
                     delta: "\n\n[Stopped: this turn ran out of time while the model was still generating.]".into(),
                 });
@@ -929,7 +932,7 @@ async fn stream_chat<R: tauri::Runtime>(
             next_repeat_check = full_text.len() + repeat_check_every;
             if let Some(unit) = runaway_repetition(&full_text) {
                 let shown: String = unit.chars().take(40).collect();
-                if !silent {
+                if show_progress {
                     let _ = app.emit("agent-token", TokenEvent {
                         delta: format!("\n\n[Stopped: the model began repeating \"{shown}\" and was cut off.]"),
                     });
@@ -964,9 +967,9 @@ async fn stream_chat<R: tauri::Runtime>(
             let line = line.trim();
             if line.is_empty() { continue; }
             if openai {
-                parse_openai_line(line, &mut full_text, &mut oai_calls, app, silent, tokens)?;
+                parse_openai_line(line, &mut full_text, &mut oai_calls, app, show_progress, tokens)?;
             } else {
-                parse_ollama_line(line, &mut full_text, &mut tool_calls, app, silent, tokens)?;
+                parse_ollama_line(line, &mut full_text, &mut tool_calls, app, show_progress, tokens)?;
             }
         }
     }
@@ -1115,10 +1118,10 @@ pub const BUILTIN_GROUP: &str = "Built-in tools";
 /// The `find_tools` discovery meta-tool schema. In discovery mode the model calls this to load
 /// specialized (external) tools on demand instead of them all being pushed into every request.
 /// Whether to run the one grounded verification pass before finishing. Only for interactive runs
-/// (`!silent`) that opted in, haven't verified yet, and actually used a tool — a plain chat answer
+/// (not unattended jobs) that opted in, haven't verified yet, and actually used a tool — a plain chat answer
 /// has no state to re-read. Isolated so the trigger rule is unit-testable.
-pub fn should_verify(silent: bool, verify_before_done: bool, already_verified: bool, any_tool_ran: bool) -> bool {
-    !silent && verify_before_done && !already_verified && any_tool_ran
+pub fn should_verify(unattended: bool, verify_before_done: bool, already_verified: bool, any_tool_ran: bool) -> bool {
+    !unattended && verify_before_done && !already_verified && any_tool_ran
 }
 
 pub fn find_tools_schema() -> ToolSchema {
@@ -1519,7 +1522,7 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     }
     let deadline = turn_deadline.max(std::time::Instant::now()
         + std::time::Duration::from_secs(FINAL_ANSWER_GRACE_SECS));
-    let text = match stream_chat(backend, model, &wire, &no_tools, options, keep_alive, app, false,
+    let text = match stream_chat(backend, model, &wire, &no_tools, options, keep_alive, app, /*show_progress*/ true,
                                  Some(cancel), tokens, Some(deadline)).await {
         Ok((text, _, _)) => text,
         Err(_) => String::new(),
@@ -1751,10 +1754,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Max chars of a tool result fed back to the model (0 → DEFAULT_TOOL_RESULT_LIMIT).
     tool_result_limit: usize,
     app: &AppHandle<R>,
-    silent: bool,
-    // What a scheduled job was allowed in advance (code, changes). A bare bool is the code grant
-    // alone. Ignored for interactive runs, which ask the user instead (see `seek_approval`).
-    job_grants: impl Into<crate::policy::JobGrants>,
+    // A chat or a job, and what that changes (harness item 17; was `!shows_progress` + `job_grants`).
+    // A job carries what it was allowed in advance (code, changes); a chat asks the user.
+    mode: crate::run::RunMode,
     // Per-profile "verify before done": when the model reaches a final answer after actually using
     // tools, run ONE more bounded turn (with tools) that re-reads state and confirms or corrects
     // the claim — a guard against the "false completion" failure mode. Off by default.
@@ -1774,6 +1776,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     let web: crate::tools::WebOptions = web.into();
     let conversation: &Mutex<Vec<WireMessage>> = &run.conversation;
     let cancel = run.cancel.clone();
+    let shows_progress = mode.shows_progress();
     use std::sync::atomic::Ordering;
     let run_start = std::time::Instant::now();
     // Unique id for this agent-loop invocation — stamped on every debug event so the trace groups
@@ -1783,9 +1786,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Read the turn's cumulative (prompt, completion) token counts (accumulated by the stream parser
     // into AppState). Used for per-step deltas and the per-run total shown in the DebugPanel.
     let read_tokens = || -> (u64, u64) { run.tokens() };
-    // Emit debug-run-done with the run id + running token totals (no-op for silent job runs).
+    // Emit debug-run-done with the run id + running token totals (no-op for !shows_progress job runs).
     let emit_run_done = |error: Option<String>| {
-        if silent { return; }
+        if !shows_progress { return; }
         let (tokens_in, tokens_out) = read_tokens();
         let _ = app.emit("debug-run-done", DebugRunDoneEvent {
             run_id,
@@ -1818,7 +1821,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Whether `run_python` is actually reachable this run. Three things key off it: whether an
     // oversized result is offloaded to a file at all, whether the offload directory is staged into
     // the sandbox, and what the truncation notice tells the model to do. All three used to be
-    // keyed off `silent` ("is this a job?"), which was only ever a proxy for "can this run execute
+    // keyed off `!shows_progress` ("is this a job?"), which was only ever a proxy for "can this run execute
     // code" — true because jobs had no run_python. Now that a job can be granted it, ask the real
     // question: a job with code gets the same treatment as chat, and an interactive run with code
     // tools switched off stops being pointed at a file it cannot open.
@@ -1827,9 +1830,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Oversized tool results are offloaded here for run_python to read. run_python is given read
     // access to this dir via dispatch_paths — including in a job, when that job may run code.
     // Interactive chats keep working files under the conversation so they survive for as long as
-    // the chat does; background jobs (silent) have no conversation and use the swept temp dir.
+    // the chat does; background jobs (!shows_progress) have no conversation and use the swept temp dir.
     let (results_dir, artifacts_dir, ephemeral) = {
-        let conv = if silent { None } else {
+        let conv = if !mode.has_chat_folder() { None } else {
             app.try_state::<crate::AppState>().and_then(|st| {
                 let d = crate::conversation_files_dir(&st, "data")?;
                 let a = crate::conversation_files_dir(&st, "artifacts")?;
@@ -1843,7 +1846,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     };
     // Skill resources loaded via use_skill are copied here and staged into /work/skills for run_python.
     let skill_staging = skill_staging_dir();
-    let dispatch_paths: Vec<String> = if silent {
+    let dispatch_paths: Vec<String> = if !mode.has_chat_folder() {
         // A job with run_python still needs the offload directory staged into /work/data, or the
         // file the truncation notice names is not there when it looks. Deliberately without the
         // interactive housekeeping below: the temp dir is shared, and jobs can run concurrently,
@@ -1955,8 +1958,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // tools (and skips per-step selection) so a non-tool model degrades to plain chat.
     let mut disable_tools = false;
     let discoverable_total: usize = tool_groups.iter().map(|g| g.tools.len()).sum();
-    // Who answers approval prompts for this run's calls: the user, or (silent = a job) nobody.
-    let asker = if silent { crate::policy::Asker::Job(job_grants.into()) } else { crate::policy::Asker::User };
+    // Who answers approval prompts for this run's calls: the user, or (!shows_progress = a job) nobody.
+    let asker = mode.asker();
     // Every tool this RUN may use (harness item 4): what it was given, plus the two meta-tools,
     // which can only reach tools and skills of this run anyway. Checked against what the run may
     // use, not what this step showed — per-step selection and discovery hide tools that are still
@@ -2018,7 +2021,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         if step >= max_steps && !verified { break; }
         // Stop requested — end the run cleanly before doing any more work.
         if cancel.load(Ordering::SeqCst) {
-            if !silent {
+            if shows_progress {
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
@@ -2039,7 +2042,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let limit = if total_tool_calls >= tool_cap { "tool calls" }
                 else if run_start.elapsed().as_secs() >= time_cap { "time" }
                 else { "tool calls after the artifact" };
-            if !silent {
+            if shows_progress {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
                         options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
@@ -2082,7 +2085,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 }
             } else {
                 // Legacy LLM pre-flight (jobs): 1–2 non-streaming calls narrow the tool set.
-                if !silent { let _ = app.emit("agent-status", serde_json::json!({ "phase": "Selecting tools…" })); }
+                if shows_progress { let _ = app.emit("agent-status", serde_json::json!({ "phase": "Selecting tools…" })); }
                 let context = { let conv = conversation.lock().unwrap(); build_discovery_context(&conv) };
                 let mut selected = select_tools_for_step(backend, model, &context, tool_groups, cap).await;
                 for name in &last_used {
@@ -2104,7 +2107,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         }
 
         let schema_names: Vec<String> = tools.iter().map(|t| t.function.name.clone()).collect();
-        if !silent {
+        if shows_progress {
             // ~4 chars per token is close enough for a cost indicator, and costs nothing to compute.
             let tools_tokens = tools.iter()
                 .filter_map(|t| serde_json::to_string(t).ok().map(|j| j.len()))
@@ -2138,7 +2141,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         if let Some(o) = options.as_ref() {
             if let Some(ctx) = o.num_ctx {
                 let elided = fit_wire_to_context(&mut wire, &tools, ctx, o.num_predict);
-                if elided > 0 && !silent {
+                if elided > 0 && shows_progress {
                     let _ = app.emit("debug-context-trim",
                         serde_json::json!({ "step": step, "elided": elided }));
                 }
@@ -2146,9 +2149,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
         }
 
         // The model must eval the whole prompt (history + tool schemas) before the first token
-        // streams — silent time that grows with the conversation. Flag it as "Thinking…".
-        if !silent {
-            // "Thinking…" gave no clue why a turn sat silent for minutes. Name the actual work, and
+        // streams — !shows_progress time that grows with the conversation. Flag it as "Thinking…".
+        if shows_progress {
+            // "Thinking…" gave no clue why a turn sat !shows_progress for minutes. Name the actual work, and
             // call out the context overflow — past num_ctx the prefix cache dies and the WHOLE
             // prompt is re-read every step, which is the difference between a 300s and a 1400s turn.
             let est = wire_tokens(&wire, &tools);
@@ -2205,14 +2208,14 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // persistent failure (or any other error) ends the run.
         let mut attempt = 0usize;
         let (full_text, tool_calls, stream_cut) = loop {
-            match stream_chat(backend, model, &wire, &tools, options.as_ref(), keep_alive.as_deref(), app, silent, Some(cancel.as_ref()), Some(&run.tokens),
+            match stream_chat(backend, model, &wire, &tools, options.as_ref(), keep_alive.as_deref(), app, shows_progress, Some(cancel.as_ref()), Some(&run.tokens),
                               Some(run_start + std::time::Duration::from_secs(TURN_WALL_BUDGET_SECS))).await {
                 Ok(v) => break v,
                 Err(e) if attempt < MALFORMED_TOOL_CALL_RETRIES
                     && is_malformed_tool_call_error(&e.to_string()) =>
                 {
                     attempt += 1;
-                    if !silent {
+                    if shows_progress {
                         let _ = app.emit("agent-retry", RetryEvent {
                             step,
                             attempt,
@@ -2225,7 +2228,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 Err(e) if !tools.is_empty() && is_tools_unsupported_error(&e.to_string()) => {
                     disable_tools = true;
                     tools.clear();
-                    if !silent {
+                    if shows_progress {
                         let _ = app.emit("agent-retry", RetryEvent {
                             step,
                             attempt,
@@ -2234,7 +2237,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                     }
                 }
                 Err(e) => {
-                    if !silent {
+                    if shows_progress {
                         let _ = app.emit("agent-done", DoneEvent { error: Some(e.to_string()) });
                         emit_run_done(Some(e.to_string()));
                     }
@@ -2253,7 +2256,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             };
         }
         let step_ms = step_start.elapsed().as_millis() as u64;
-        if !silent {
+        if shows_progress {
             let (tp, tc) = read_tokens();
             let _ = app.emit("debug-step-done", DebugStepDoneEvent {
                 run_id,
@@ -2299,13 +2302,13 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 continue;
             }
 
-            // In silent (job) mode there is no human to say "continue". Small models do stop after
+            // In !shows_progress (job) mode there is no human to say "continue". Small models do stop after
             // announcing a step ("Now I'll fetch…:") or after a structured step's "Step N complete"
             // note, so those get a bounded nudge. Any other written reply IS the job's report and
             // ends the run. (Harness item 10: the old rule nudged after every reply with "Call the
             // next tool now. Do not output text", so a finished job repeated actions and a short
             // second reply replaced its report.) The nudge lets the model finish either way.
-            if silent && !full_text.is_empty() {
+            if mode.unattended() && !full_text.is_empty() {
                 consecutive_text_without_tools += 1;
                 let unfinished = looks_like_continuation(&full_text) || ends_with_step_note(&full_text);
                 if !unfinished || consecutive_text_without_tools > MAX_JOB_NUDGES || continuations >= 20 {
@@ -2325,7 +2328,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             // fetch…: ") without calling a tool. Plain text normally ends the run, so an otherwise
             // productive run gets cut off mid-narration. Nudge it (a bounded number of times) to
             // either take the step or give its real final answer, instead of ending here.
-            if !silent && narrate_nudges < MAX_NARRATE_NUDGES && looks_like_continuation(&full_text) {
+            if !mode.unattended() && narrate_nudges < MAX_NARRATE_NUDGES && looks_like_continuation(&full_text) {
                 narrate_nudges += 1;
                 let mut conv = conversation.lock().unwrap();
                 conv.push(WireMessage {
@@ -2343,7 +2346,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             // re-read). The `verified` guard makes it run exactly once; tools stay available so the
             // model can re-read the state it claims to have changed. This must sit ABOVE the
             // ensure_final_answer salvage below, which runs without tools.
-            if should_verify(silent, verify_before_done, verified, any_tool_ran) {
+            if should_verify(mode.unattended(), verify_before_done, verified, any_tool_ran) {
                 verified = true;
                 // Verification must re-read the sources, not the answers it is checking (item 11).
                 read_cache.clear();
@@ -2356,7 +2359,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 continue;
             }
 
-            if !silent {
+            if shows_progress {
                 // Never end an interactive run blank. If the model did real work but didn't
                 // summarise, salvage a written answer (honesty-guarded). If it did NOTHING (no text,
                 // no tool), don't force a prose "answer" — that just makes it fabricate a deliverable
@@ -2406,7 +2409,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 continue;
             }
             // Ignored the nudge and repeated again — force a written answer and end the run.
-            if !silent {
+            if shows_progress {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
                         options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
@@ -2437,7 +2440,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             if !run_tools.contains(name.as_str()) {
                 let result = format!("Error: the tool '{name}' is not available in this chat. \
                     Use only the tools you were given.");
-                if !silent {
+                if shows_progress {
                     let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
                     let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
                         name: name.clone(), image_note: None, result: result.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
@@ -2464,7 +2467,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                         found.len(),
                         found.iter().map(|(n, d)| format!("- {n}: {d}")).collect::<Vec<_>>().join("\n"))
                 };
-                if !silent {
+                if shows_progress {
                     let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
                     let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
                         name: name.clone(), image_note: None, result: result.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
@@ -2488,7 +2491,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                         // because jobs are passed no skills at all. They land in the staging dir
                         // already in dispatch_paths.
                         let mut note = String::new();
-                        if !silent && !s.resources.is_empty() {
+                        if shows_progress && !s.resources.is_empty() {
                             let dir = skill_staging_dir();
                             let mut staged = Vec::new();
                             for src in crate::skills::skill_resource_paths(s) {
@@ -2507,7 +2510,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                     None => format!("No skill named \"{want}\". Available skills: {}.",
                         skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")),
                 };
-                if !silent {
+                if shows_progress {
                     let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
                     let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
                         name: name.clone(), image_note: None, result: result.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
@@ -2539,7 +2542,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                         artifact in your answer: it does not exist and the user cannot see one. \
                         Write your final answer about the single artifact already shown above.]"
                         .to_string();
-                    if !silent {
+                    if shows_progress {
                         let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
                         let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
                             name: name.clone(), image_note: None, result: note.clone(), full_result: String::new(),
@@ -2592,7 +2595,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                     let note = format!("[You have called '{name}' {n} times this turn without \
                         resolving the request. STOP calling it — answer using the results you \
                         already have, or take a clearly different approach.]");
-                    if !silent {
+                    if shows_progress {
                         let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
                             name: name.clone(), image_note: None, result: note.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
                     }
@@ -2603,7 +2606,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 }
             }
 
-            if !silent {
+            if shows_progress {
                 let _ = app.emit("agent-tool-call", ToolCallEvent {
                     name: name.clone(),
                     args: pretty_args,
@@ -2634,7 +2637,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 // Dropping the call is safe — MCP replies are read by a background task, and an
                 // HTTP request is simply abandoned.
                 (None, None) => tokio::select! {
-                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, silent, python_reset, asker, run, app) => r,
+                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, shows_progress, python_reset, asker, run, app) => r,
                     _ = stop_pressed(&cancel) => String::new(),
                 },
             };
@@ -2674,7 +2677,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             // can't bloat the webview / saved chat. Document reads and the URL-list/file views don't
             // need it, so skip them.
             const DISPLAY_LIMIT: usize = 512 * 1024;
-            let (full_result, full_truncated) = if !silent && !read_for_content {
+            let (full_result, full_truncated) = if shows_progress && !read_for_content {
                 if result.len() > DISPLAY_LIMIT {
                     (result.chars().take(DISPLAY_LIMIT).collect::<String>(), true)
                 } else {
@@ -2697,7 +2700,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             // stashed by dispatch_tool.
             // Taken every step, so nothing carries over to the next result; a job shows none of it.
             let outputs = run.take_outputs();
-            let (ui, images, artifact, image_note) = if !silent {
+            let (ui, images, artifact, image_note) = if shows_progress {
                 (outputs.tool_ui, outputs.images, outputs.artifact, outputs.image_note)
             } else { (None, Vec::new(), None, None) };
             let had_media = ui.is_some() || !images.is_empty() || artifact.is_some();
@@ -2706,7 +2709,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             if artifact.is_some() { artifact_emitted = true; }
             // Server id of any MCP-app UI this call produced — used to pause below for approval.
             let ui_server = ui.as_ref().map(|u| u.server_id.clone());
-            if !silent {
+            if shows_progress {
                 let _ = app.emit("agent-tool-result", ToolResultEvent {
                     failed: outcome.failed, error_kind: outcome.error_kind,
                     name: name.clone(),
@@ -2796,7 +2799,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
 
     // Stop pressed (or a response cut short) during the last step: report that, not the step limit.
     if cancel.load(Ordering::SeqCst) || cut_short.is_some() {
-        if !silent {
+        if shows_progress {
             let _ = app.emit("agent-done", DoneEvent { error: None });
             emit_run_done(None);
         }
@@ -2805,7 +2808,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     }
     // Hit max steps
     let msg = "Stopped: reached maximum steps without a final answer.".to_string();
-    if !silent {
+    if shows_progress {
         // The model ran out of steps still working — force it to write up what it has
         // so the user gets the report rather than a blank window.
         if !streamed_text {
@@ -2825,7 +2828,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
 
 /// Execute a single registered tool by name and return its full (untruncated) result string.
 /// Used by code-mode (`call_tool` from run_python), which routes here through `call_tool_from_code`.
-/// Same routing as the agent loop's dispatch (built-in → OpenAPI → SPARQL → MCP); `silent` so it
+/// Same routing as the agent loop's dispatch (built-in → OpenAPI → SPARQL → MCP), showing nothing so it
 /// emits no chat events of its own (the caller surfaces a code-tool trace).
 #[allow(clippy::too_many_arguments)]
 pub async fn call_one_tool<R: tauri::Runtime>(
@@ -2843,7 +2846,7 @@ pub async fn call_one_tool<R: tauri::Runtime>(
 ) -> String {
     let web: crate::tools::WebOptions = web.into();
     dispatch_tool(name, args, openapi_specs, sparql_endpoints, mcp_connections,
-        allowed_dirs, sandbox_paths, web, /*silent*/ true, /*python_reset*/ true,
+        allowed_dirs, sandbox_paths, web, /*shows_progress*/ false, /*python_reset*/ true,
         // Called from a chat's script: the user is there to answer.
         crate::policy::Asker::User, run, app).await
 }
@@ -3039,7 +3042,9 @@ async fn dispatch_tool<R: tauri::Runtime>(
     allowed_dirs: &[String],
     sandbox_paths: &[String],
     web: impl Into<crate::tools::WebOptions>,
-    silent: bool,
+    // Show what the call produced (images, artifacts, progress) in the chat; false for jobs and
+    // for calls from code mode.
+    shows_progress: bool,
     // Only meaningful for run_python: wipe /work first (true = first call of the turn).
     python_reset: bool,
     // Who can approve a risky call: the user (chat, or a script a chat runs) or a job's grants.
@@ -3060,18 +3065,20 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
     // 0. Code-execution sandbox — gated behind a per-session permission prompt.
     if name == "run_python" {
-        return dispatch_run_python(args, allowed_dirs, sandbox_paths, silent, python_reset, run, app).await;
+        // A job's script is waited for with a timeout; a chat's ends on Stop.
+        let unattended = matches!(asker, crate::policy::Asker::Job(_));
+        return dispatch_run_python(args, allowed_dirs, sandbox_paths, unattended, python_reset, run, app).await;
     }
 
     // 0b. Model-authored HTML artifact — stashed for the agent loop to render inline (sandboxed
-    // iframe + Save). No file/tool access; display only. Skipped in silent (job) runs.
+    // iframe + Save). No file/tool access; display only. Skipped in !shows_progress (job) runs.
     if name == "create_artifact" {
         let title = args.get("title").and_then(|t| t.as_str()).unwrap_or("Artifact").to_string();
         let html = args.get("html").and_then(|h| h.as_str()).unwrap_or("").to_string();
         if html.trim().is_empty() {
             return "Error: create_artifact needs a non-empty 'html' argument.".to_string();
         }
-        if !silent {
+        if shows_progress {
             run.outputs.lock().unwrap().artifact = Some(ArtifactPayload { title: title.clone(), html });
         }
         return format!("[Artifact \"{title}\" is rendered inline to the user, with a Save button. \
@@ -3088,7 +3095,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         // The frontend builds the styled HTML (it can resolve a data_file to a /work/artifacts file
         // the model wrote in run_python). Pass the report spec through as JSON behind a sentinel.
         let html = format!("LEXI_REPORT_JSON:{}", serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string()));
-        if !silent {
+        if shows_progress {
             run.outputs.lock().unwrap().artifact = Some(ArtifactPayload { title: title.clone(), html });
         }
         return format!("[Report \"{title}\" is rendered inline to the user, with a Save button. It \
@@ -3098,7 +3105,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
     // 0c. Local image generation — shell out to stable-diffusion.cpp (offline, no cloud). The PNG
     // is pushed as a data: URL onto pending_tool_images so the agent loop renders it inline, exactly
-    // like a Mapbox static map. Skipped-display in silent (job) runs, which have no UI.
+    // like a Mapbox static map. Skipped-display in !shows_progress (job) runs, which have no UI.
     if name == "generate_image" {
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
         let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("").trim().to_string();
@@ -3153,10 +3160,10 @@ async fn dispatch_tool<R: tauri::Runtime>(
             .map(|s| s.image_gen_config.lock().unwrap().clone())
             .unwrap_or_default();
         // Stream sampling progress to the UI: a component model can run for minutes, and silence
-        // is indistinguishable from a hang. Jobs (silent) have no UI to report to.
+        // is indistinguishable from a hang. Jobs (!shows_progress) have no UI to report to.
         let progress_app = app.clone();
         let emit_progress = move |p: crate::image_gen::ImageProgress| {
-            if !silent {
+            if shows_progress {
                 let _ = progress_app.emit("image-progress", serde_json::json!({
                     "step": p.step, "total": p.total,
                     "secs_per_step": p.secs_per_step, "eta_secs": p.eta_secs(),
@@ -3166,7 +3173,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         return match crate::image_gen::generate_with_progress(&cfg, &prompt, negative, size, steps, seed, source_real.as_deref(), strength, mask_png.as_deref(), emit_progress).await {
             Ok(png) => {
                 let mut file_note = String::new();
-                if !silent {
+                if shows_progress {
                     {
                         // Show inline.
                         let b64 = B64.encode(&png);
@@ -3230,7 +3237,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         let allow = crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false);
         let result = crate::tools::dispatch_builtin(name, args, &allow, web).await;
 
-        // In silent (job) mode, compose_email returns a large base64 string that
+        // In !shows_progress (job) mode, compose_email returns a large base64 string that
         // overwhelms the context window and causes the model to skip the send step.
         // Store the full result and return a short acknowledgment instead so the
         // model can proceed to the send step without needing to handle the raw value.
@@ -3335,7 +3342,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
                 // Render any base64 image blocks inline — this is not gated by enable_apps or
                 // approval, so a tool that returns an image (e.g. a Mapbox static map) always
                 // shows it, even when the richer MCP-App panel isn't used.
-                if !silent {
+                if shows_progress {
                     let imgs = crate::mcp::extract_image_data_urls(&rich.content);
                     if !imgs.is_empty() {
                         run.outputs.lock().unwrap().images = imgs;
@@ -3359,7 +3366,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
                 // MCP Apps: stash any UI resource for the loop to emit. Interactive
                 // chats only (never in background jobs), and only for opted-in servers.
-                if !silent && enable_apps && (rich.ui_html.is_some() || rich.ui_uri.is_some()) {
+                if shows_progress && enable_apps && (rich.ui_html.is_some() || rich.ui_uri.is_some()) {
                     run.outputs.lock().unwrap().tool_ui = Some(ToolUiPayload {
                         server_id,
                         html: rich.ui_html.clone(),
@@ -3475,7 +3482,8 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     args: &serde_json::Value,
     _allowed_dirs: &[String],
     sandbox_paths: &[String],
-    silent: bool,
+    // Nobody is there (a job): wait for the script with a timeout, not the chat's Stop button.
+    unattended: bool,
     // Wipe /work first? True only on the first run_python of a turn, so files written by
     // an earlier call this turn (e.g. chart PNGs) persist into later calls.
     reset: bool,
@@ -3511,7 +3519,7 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     // Background jobs manage their own lifecycle and must NOT obey the interactive stop flag
     // (which may be stale from a previous chat) — they just wait with a hard timeout.
     let mut rx = rx;
-    let py: Option<PyResult> = if silent {
+    let py: Option<PyResult> = if unattended {
         tokio::time::timeout(std::time::Duration::from_secs(300), &mut rx).await.ok().and_then(|r| r.ok())
     } else {
         // This run's cancel token. If a newer run supersedes this one, it sets THIS token true, so
@@ -3830,7 +3838,7 @@ mod tests {
             &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
             &conversation, vec![], vec![], &mcp,
             vec![base.to_string_lossy().to_string()], vec![],
-            10, 0, app.handle(), false, false, false, 5, 0, false, vec![],).await;
+            10, 0, app.handle(), crate::run::RunMode::Chat, false, 5, 0, false, vec![],).await;
 
         assert!(r.is_ok(), "{r:?}");
         assert!(file.exists(), "a tool that was never offered must not run");
@@ -3862,7 +3870,7 @@ mod tests {
                 &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
                 &conversation, vec![], vec![], &mcp,
                 vec![dir.to_string_lossy().to_string()], vec![],
-                10, 0, app.handle(), false, false, false, 6, 0, false, vec![],).await;
+                10, 0, app.handle(), crate::run::RunMode::Chat, false, 6, 0, false, vec![],).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             r
         };
@@ -3944,7 +3952,7 @@ mod tests {
         let conversation = user_says("Save the notes.");
         let groups = vec![ToolGroup { label: "Disk".into(), description: "Disk".into(), tools: schemas }];
         agent_loop(&Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), false, false, false,
+            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Chat, false,
             5, 0, false, vec![]).await.unwrap();
 
         let shown = events.lock().unwrap().iter().find(|e| e["name"] == "disk_fail").cloned()
@@ -3999,7 +4007,7 @@ mod tests {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
         agent_loop(&backend, "m", "sys", &[],
             &[ToolGroup { label: "Shop".into(), description: "Shop".into(), tools: schemas }], 0, None, None,
-            &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), true, false, false,
+            &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false,
             5, 0, false, vec![]).await.unwrap();
 
         let conv = conversation.lock().unwrap();
@@ -4079,7 +4087,7 @@ mod tests {
         });
         let app = crate::test_rig::mock_app_with_state();
         let (got, _, _) = stream_chat(&Backend::ollama(url), "m", &[], &[], None, None, app.handle(),
-            true, None, None, None).await.unwrap();
+            false, None, None, None).await.unwrap();
         assert_eq!(got, text);
     }
 
@@ -4110,7 +4118,7 @@ mod tests {
         let call = |name: &'static str, args: serde_json::Value| {
             let (mcp, app) = (&mcp, &app);
             async move {
-                dispatch_tool(name, &args, &[], &[], mcp, &[], &[], 10, true, false, grants,
+                dispatch_tool(name, &args, &[], &[], mcp, &[], &[], 10, false, false, grants,
                     &crate::run::RunContext::with_messages(vec![]), app.handle()).await
             }
         };
@@ -4190,7 +4198,7 @@ mod tests {
         agent_loop(
             &Backend::ollama(model_url.to_string()), "m", "sys", &[], &groups, 0, None, None,
             &crate::run::RunContext::new(conversation.conversation.clone(), cancel), specs, vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), false, false, verify, max_steps, 0, false, vec![],).await
+            10, 0, app.handle(), crate::run::RunMode::Chat, verify, max_steps, 0, false, vec![],).await
     }
 
     fn no_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -4331,7 +4339,7 @@ mod tests {
         let run = agent_loop(
             &backend, "m", "sys", &[], &groups, 0, None, None,
             &stop_run, vec![], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), true, false, false, 10, 0, false, vec![],);
+            10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false, 10, 0, false, vec![],);
         let press_stop = async {
             while web.received_requests().await.unwrap_or_default().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4365,7 +4373,7 @@ mod tests {
         let run = agent_loop(
             &backend, "m", "sys", &[], &groups, 0, None, None,
             &stop_run, vec![], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), true, false, false, 1, 0, false, vec![],);
+            10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false, 1, 0, false, vec![],);
         let press_stop = async {
             while web.received_requests().await.unwrap_or_default().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4429,7 +4437,7 @@ mod tests {
             let r = agent_loop(
                 &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, options, None,
                 &conversation, specs, vec![], &mcp, dirs, vec![],
-                10, 40_000, app.handle(), false, false, false, 8, 0, false, vec![],).await;
+                10, 40_000, app.handle(), crate::run::RunMode::Chat, false, 8, 0, false, vec![],).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             r
         };
@@ -4605,7 +4613,7 @@ mod tests {
         let r = agent_loop(
             &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
             &conversation, vec![spec], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), false, false, false, 6, 0,
+            10, 0, app.handle(), crate::run::RunMode::Chat, false, 6, 0,
             true, // discover_tools
             vec![],).await;
 
@@ -4648,7 +4656,7 @@ mod tests {
             &conversation, vec![], vec![], &mcp,
             vec![],            // allowed_dirs: no folder set
             vec![path.clone()], // sandbox_paths: the attached file
-            10, 0, app.handle(), false, false, false, 5, 0, false, vec![],).await;
+            10, 0, app.handle(), crate::run::RunMode::Chat, false, 5, 0, false, vec![],).await;
 
         assert!(r.is_ok(), "{r:?}");
         let conv = conversation.lock().unwrap();
@@ -4721,8 +4729,7 @@ mod tests {
             10,
             0,
             app.handle(),
-            false, // interactive chat, as in the failing session
-            false, // allow_code_exec: not a job
+            crate::run::RunMode::Chat, // allow_code_exec: not a job
             false, // verify_before_done: not exercised here
             20,
             0, // web_tool_cap: default
@@ -4866,7 +4873,7 @@ mod tests {
 
         let result = agent_loop(
             &Backend::ollama(server.uri()), "m", "sys", &[], &groups, 5, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), true, false, false, 5,
+            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false, 5,
             0, // web_tool_cap: default
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
@@ -5130,7 +5137,7 @@ mod tests {
 
         let result = agent_loop(
             &Backend::ollama(server.uri()), "qwen3.6:latest", "You are a helpful assistant.", &[], &[], 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), false, false, false, 20,
+            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Chat, false, 20,
             0, // web_tool_cap: default
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
@@ -5233,7 +5240,7 @@ mod tests {
             &[tool("get_current_datetime")], // always-on tool, no selection LLM call
             &[], 0, None, None,
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0,
-            app.handle(), false, false, false, 20,
+            app.handle(), crate::run::RunMode::Chat, false, 20,
             0, // web_tool_cap: default
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills
@@ -5325,7 +5332,7 @@ mod tests {
             &backend, "gpt-4o-mini", "You are helpful.", &schemas, &[], 0, None, None,
             &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0,
             // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
-            app.handle(), true, crate::policy::JobGrants { code_exec: false, changes: true }, false, 20, 0,
+            app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: false, changes: true }), false, 20, 0,
             false, vec![],
         ).await;
         assert!(result.is_ok(), "run should complete: {result:?}");
@@ -5571,7 +5578,7 @@ mod tests {
             &[tool("list_files")], // always-on tool → first request carries tools
             &[], 0, None, None,
             &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0,
-            app.handle(), false, false, false, 20,
+            app.handle(), crate::run::RunMode::Chat, false, 20,
             0, // web_tool_cap: default
             false, // discover_tools: exercise the legacy pre-flight path
             vec![], // skills

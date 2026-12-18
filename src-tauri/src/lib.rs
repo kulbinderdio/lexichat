@@ -1041,8 +1041,7 @@ async fn chat_turn<R: tauri::Runtime>(
         web,
         args.tool_result_limit.unwrap_or(0), // 0 → default
         &app,
-        false, // silent = false for interactive chat
-        false, // allow_code_exec: interactive uses the per-session approval prompt instead
+        crate::run::RunMode::Chat, // a chat: progress is shown, and the user answers approval prompts
         args.verify_before_done, // verify-before-done: per-profile opt-in
         if args.max_steps == 0 { usize::MAX } else { args.max_steps.max(1) }, // 0 = no limit; else uncapped (loop guards still stop runaways)
         args.web_tool_cap.unwrap_or(0), // 0 → default web-tool cap
