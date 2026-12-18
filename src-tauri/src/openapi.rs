@@ -471,6 +471,18 @@ pub fn drop_response_fields(json: &mut Value, rules: &[String]) {
 async fn persist_refreshed_token<R: tauri::Runtime>(app: &tauri::AppHandle<R>, spec_id: &str, new_token: &str) {
     use tauri::Manager;
     let state = app.state::<crate::AppState>();
+    // A keychain-held token (harness item 7) is updated in the keychain; the reference in
+    // settings stays the same, so there is nothing to send back to the webview.
+    let current = {
+        let list = state.openapi_specs.lock().unwrap();
+        list.iter().find(|x| x.id == spec_id).and_then(|x| match &x.auth {
+            crate::mcp::AuthConfig::OAuth2 { access_token, .. } => Some(access_token.clone()),
+            _ => None,
+        })
+    };
+    if let Some(cur) = current {
+        if crate::secrets::remember_refreshed(&cur, new_token).is_none() { return; }
+    }
     {
         let mut specs = state.openapi_specs.lock().unwrap();
         for spec in specs.iter_mut() {

@@ -1,3 +1,4 @@
+import { isRef } from "./secrets";
 import { useState, useEffect, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -740,15 +741,16 @@ function AuthConfigForm({ auth, onChange }: { auth: AuthConfig; onChange: (a: Au
   const [authorizing, setAuthorizing] = useState(false);
   const [authError, setAuthError] = useState("");
 
+  // A value held in the system keychain shows as "saved"; typing replaces it (harness item 7).
   const inp = (label: string, value: string, field: keyof AuthConfig, placeholder?: string, isPassword?: boolean) => (
     <div className="field" style={{ marginTop: 6 }}>
       <label style={{ fontSize: 11 }}>{label}</label>
       <input
         className="admin-input"
-        type={isPassword ? "password" : "text"}
-        value={value}
+        type={isPassword || isRef(value) ? "password" : "text"}
+        value={isRef(value) ? "" : value}
         onChange={e => onChange({ ...auth, [field]: e.target.value })}
-        placeholder={placeholder}
+        placeholder={isRef(value) ? "Saved in the system keychain — type to replace" : placeholder}
         style={{ fontFamily: "monospace", fontSize: 11 }}
       />
     </div>
@@ -3326,9 +3328,10 @@ function ServerTab({ settings, onChange }: {
                 onChange={e => update(s.id, { baseUrl: e.target.value })}
                 placeholder={s.provider === "anthropic" ? "https://api.anthropic.com/v1" : s.provider === "openai" ? "https://api.openai.com/v1" : "http://localhost:11434"} />
               {s.provider !== "ollama" && (
-                <input className="admin-input" type="password" style={{ fontFamily: "monospace", marginTop: 8 }} value={s.apiKey ?? ""}
+                <input className="admin-input" type="password" style={{ fontFamily: "monospace", marginTop: 8 }} value={isRef(s.apiKey) ? "" : s.apiKey ?? ""}
                   onChange={e => update(s.id, { apiKey: e.target.value || undefined })}
-                  placeholder={s.provider === "anthropic" ? "Anthropic API key (sk-ant-…)" : "API key (blank for keyless local servers)"} />
+                  placeholder={isRef(s.apiKey) ? "Saved in the system keychain — type to replace"
+                    : s.provider === "anthropic" ? "Anthropic API key (sk-ant-…)" : "API key (blank for keyless local servers)"} />
               )}
               <div style={{ display: "flex", alignItems: "center", gap: 12, marginTop: 8 }}>
                 <button className="btn" onClick={() => test(s)} disabled={st === "testing"}>Test</button>

@@ -70,8 +70,8 @@ pub struct ScheduledJob {
 
 fn default_catch_up() -> bool { true }
 
-/// NOTE: serialised into scheduled_jobs.json — may contain API keys/tokens from the
-/// profile's auth configs. Acceptable for a single-user desktop app (same as localStorage).
+/// Serialised into scheduled_jobs.json. Its keys, tokens and MCP environment values are keychain
+/// references, never the values: `save_jobs` moves any plain text out first (harness item 7).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct JobProfileContext {
     pub ollama_host:        String,
@@ -238,9 +238,45 @@ pub fn load_jobs() -> Vec<ScheduledJob> {
 }
 
 pub fn save_jobs(jobs: &[ScheduledJob]) -> anyhow::Result<()> {
-    let json = serde_json::to_string_pretty(jobs)?;
-    std::fs::write(jobs_path(), json)?;
+    // Never write a secret in plain text. Anything still plain goes to the keychain (or, if it
+    // can't be used, this session's memory) and the file gets the reference.
+    let (value, found) = externalize_jobs(jobs)?;
+    if let Some(problem) = crate::secrets::store_all(&found).problem { eprintln!("[secrets] {problem}"); }
+    std::fs::write(jobs_path(), serde_json::to_string_pretty(&value)?)?;
     Ok(())
+}
+
+/// The jobs as JSON with every secret in their profile snapshots replaced by a reference under
+/// `job/<id>/`, plus the values found.
+fn externalize_jobs(jobs: &[ScheduledJob]) -> anyhow::Result<(serde_json::Value, std::collections::BTreeMap<String, String>)> {
+    let mut value = serde_json::to_value(jobs)?;
+    let mut found = std::collections::BTreeMap::new();
+    if let Some(list) = value.as_array_mut() {
+        for job in list {
+            let id = job["id"].as_str().unwrap_or("job").to_string();
+            if let Some(ctx) = job.get_mut("profile_context") {
+                found.extend(crate::secrets::externalize(ctx, &format!("job/{id}/profile_context")));
+            }
+        }
+    }
+    Ok((value, found))
+}
+
+/// One-time move of plain-text secrets out of an existing jobs file (harness item 7). The file is
+/// rewritten only once every value has been saved in the keychain and read back; if the keychain
+/// can't be used the file is left as it is, to try again next start.
+pub fn move_job_secrets_to_keychain() {
+    let jobs = load_jobs();
+    let Ok((value, found)) = externalize_jobs(&jobs) else { return };
+    if found.is_empty() { return; }
+    let outcome = crate::secrets::store_all(&found);
+    if let Some(problem) = outcome.problem {
+        eprintln!("[secrets] job keys not moved: {problem}");
+        return;
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(jobs_path(), json);
+    }
 }
 
 pub fn load_runs() -> Vec<JobRun> {
@@ -667,7 +703,9 @@ pub fn spawn_scheduler<R: tauri::Runtime>(app: tauri::AppHandle<R>) {
 /// and tell the UI. Split out of the scheduler tick so a test can drive a single run.
 pub async fn run_scheduled_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job: ScheduledJob) -> JobRun {
     let state: tauri::State<crate::AppState> = app.state();
-    let (started_at, output, trace, error) = execute_job(&job, &state, app).await;
+    // Inside a job nobody can be asked for a missing key (see secrets::resolve_or_ask).
+    let (started_at, output, trace, error) =
+        crate::secrets::IN_JOB.scope(true, execute_job(&job, &state, app)).await;
     let finished_at = Utc::now();
     let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
     let run = JobRun {

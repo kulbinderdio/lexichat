@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { loadSettings, saveSettings } from "../App";
 
 const DEFAULT_HOST = "http://localhost:11434";
@@ -233,5 +233,59 @@ describe("saveSettings + loadSettings round-trip", () => {
     expect(p.enabledOpenapiSpecIds).toEqual(["live-sp"]);
     expect(p.enabledMcpServerIds).toEqual(["live-m"]);
     expect(p.enabledSparqlEndpointIds).toEqual([]);
+  });
+});
+
+// Harness item 7: keys, tokens and MCP environment values live in the system keychain. Settings
+// and job files hold only `keychain:` references; the values go to Rust via store_secrets.
+describe("secrets stay out of localStorage and job files", () => {
+  const SECRETS = ["SEC-server-key", "SEC-legacy-key", "SEC-bearer", "SEC-env", "SEC-pw",
+                   "SEC-client", "SEC-access", "SEC-refresh", "SEC-override"];
+
+  function withSecrets() {
+    const s = loadSettings();
+    s.servers = [{ id: "srv1", name: "OpenAI", provider: "openai", baseUrl: "https://api.example", apiKey: "SEC-server-key" } as never];
+    (s as { apiKey?: string }).apiKey = "SEC-legacy-key";
+    s.toolRegistry = {
+      ...s.toolRegistry,
+      mcpServers: [{ id: "m1", name: "GitHub", command: "npx gh", args: [], env: { GITHUB_TOKEN: "SEC-env" },
+        auth: { type: "basic", basic_username: "me", basic_password: "SEC-pw" } }],
+      openapiSpecs: [...s.toolRegistry.openapiSpecs,
+        { id: "gh", title: "GH", baseUrl: "https://api.example", specJson: "{}", enabled: true,
+          auth: { type: "oauth2", client_id: "cid", client_secret: "SEC-client", access_token: "SEC-access", refresh_token: "SEC-refresh" } } as never],
+    };
+    s.profiles = [{ id: "p1", name: "Work", toolAuthOverrides: { gh: { type: "bearer", bearer_token: "SEC-override" } } } as never];
+    return s;
+  }
+
+  it("saving settings leaves no key or token in localStorage, and hands them to the keychain", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue({ saved: 9, problem: null });
+
+    saveSettings(withSecrets());
+
+    const raw = localStorage.getItem("lexi_settings") ?? "";
+    for (const secret of SECRETS) expect(raw).not.toContain(secret);
+    expect(raw).toContain("keychain:settings/toolRegistry/mcpServers/m1/env/GITHUB_TOKEN");
+    expect(raw).toContain("\"basic_username\":\"me\""); // non-secrets stay
+    const stored = vi.mocked(invoke).mock.calls.find(c => c[0] === "store_secrets")?.[1] as { args: { secrets: Record<string, string> } };
+    expect(Object.values(stored.args.secrets).sort()).toEqual(SECRETS.filter(x => x !== "SEC-bearer").sort());
+  });
+
+  it("a job sent for saving carries references, not the values", async () => {
+    const { jobForSaving } = await import("../JobsPanel");
+    const { invoke } = await import("@tauri-apps/api/core");
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockResolvedValue({ saved: 2, problem: null });
+    const job = jobForSaving({
+      id: "j1", name: "Digest", profile_context: {
+        openapi_specs: [{ id: "gh", auth: { type: "bearer", bearer_token: "SEC-bearer" } }],
+        mcp_servers: [{ id: "m1", env: { GITHUB_TOKEN: "SEC-env" } }],
+      },
+    } as never);
+    const text = JSON.stringify(job);
+    for (const secret of SECRETS) expect(text).not.toContain(secret);
+    expect(vi.mocked(invoke).mock.calls.some(c => c[0] === "store_secrets")).toBe(true);
   });
 });

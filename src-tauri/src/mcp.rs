@@ -61,6 +61,28 @@ pub enum AuthConfig {
 }
 
 impl AuthConfig {
+    /// This config with keychain references swapped for their values (harness item 7). Done in
+    /// Rust just before a request, so the secrets never travel back to the webview. Asks the
+    /// user for a value the keychain can't supply (never in a job).
+    pub async fn resolved(&self) -> Result<AuthConfig, String> {
+        use crate::secrets::resolve_or_ask as r;
+        Ok(match self {
+            AuthConfig::None => AuthConfig::None,
+            AuthConfig::Bearer { bearer_token } => AuthConfig::Bearer { bearer_token: r(bearer_token).await? },
+            AuthConfig::ApiKey { api_key_header, api_key_value } => AuthConfig::ApiKey {
+                api_key_header: api_key_header.clone(), api_key_value: r(api_key_value).await? },
+            AuthConfig::Basic { basic_username, basic_password } => AuthConfig::Basic {
+                basic_username: basic_username.clone(), basic_password: r(basic_password).await? },
+            AuthConfig::OAuth2 { token_url, client_id, client_secret, scope, authorization_url, access_token, refresh_token } =>
+                AuthConfig::OAuth2 {
+                    token_url: token_url.clone(), client_id: client_id.clone(),
+                    client_secret: r(client_secret).await?, scope: scope.clone(),
+                    authorization_url: authorization_url.clone(),
+                    access_token: r(access_token).await?, refresh_token: r(refresh_token).await?,
+                },
+        })
+    }
+
     /// Apply static auth headers (all types except OAuth2, which requires async token fetch).
     pub fn apply(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match self {
@@ -109,7 +131,11 @@ impl AuthConfig {
     /// by some providers, e.g. Microsoft). Only sends client_secret if non-empty (some
     /// providers use public-client / PKCE flows without a secret).
     pub async fn try_refresh(&self, client: &reqwest::Client) -> Option<String> {
-        let AuthConfig::OAuth2 { token_url, client_id, client_secret, refresh_token, scope, .. } = self else {
+        let resolved = match self.resolved().await {
+            Ok(a) => a,
+            Err(e) => { eprintln!("[auth] {e}"); return None; }
+        };
+        let AuthConfig::OAuth2 { token_url, client_id, client_secret, refresh_token, scope, .. } = &resolved else {
             return None;
         };
         if refresh_token.is_empty() || token_url.is_empty() { return None; }
@@ -131,13 +157,19 @@ impl AuthConfig {
         client: &reqwest::Client,
         req: reqwest::RequestBuilder,
     ) -> reqwest::RequestBuilder {
-        if matches!(self, AuthConfig::OAuth2 { .. }) {
-            if let Some(token) = self.fetch_oauth2_token(client).await {
+        // A secret that can't be had goes unsent: the server's refusal then reaches the model,
+        // and the user has already been told (or asked) by resolve_or_ask.
+        let auth = match self.resolved().await {
+            Ok(a) => a,
+            Err(e) => { eprintln!("[auth] {e}"); return req; }
+        };
+        if matches!(auth, AuthConfig::OAuth2 { .. }) {
+            if let Some(token) = auth.fetch_oauth2_token(client).await {
                 return req.header("Authorization", format!("Bearer {token}"));
             }
             return req;
         }
-        self.apply(req)
+        auth.apply(req)
     }
 }
 
@@ -365,10 +397,16 @@ impl MCPConnection {
             let exe_abs = resolve_in_path(exe, &path);
             let program: &str = exe_abs.as_deref().unwrap_or(exe);
 
+            // Environment values are keychain references (harness item 7): resolve them only
+            // here, for the child process.
+            let mut env = HashMap::new();
+            for (k, v) in &config.env {
+                env.insert(k.clone(), crate::secrets::resolve_or_ask(v).await?);
+            }
             let mut cmd = tokio::process::Command::new(program);
             cmd.args(&inline_args)
                .args(&config.args)
-               .envs(&config.env)
+               .envs(&env)
                .env("PATH", &path)   // give the child (and its subprocesses) a full PATH too
                .kill_on_drop(true)
                .stdin(Stdio::piped())
@@ -454,12 +492,15 @@ impl MCPConnection {
                 }
                 // If a token refresh occurred, update the stored auth in place
                 if let Some(tok) = new_token {
+                    // A keychain-held token is updated in the keychain; the reference stays.
                     if let AuthConfig::OAuth2 { ref mut access_token, .. } = auth {
-                        *access_token = tok.clone();
+                        if let Some(plain) = crate::secrets::remember_refreshed(access_token, &tok) {
+                            *access_token = plain;
+                        }
                     }
                     // Also update the parent config so future send_request calls use the new token
                     if let AuthConfig::OAuth2 { ref mut access_token, .. } = self.config.auth {
-                        *access_token = tok;
+                        if !crate::secrets::is_ref(access_token) { *access_token = tok; }
                     }
                 }
                 Ok(val)

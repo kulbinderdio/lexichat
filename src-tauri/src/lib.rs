@@ -14,6 +14,7 @@ mod image_gen;
 mod usage;
 mod policy;
 mod snapshots;
+mod secrets;
 #[cfg(test)]
 mod test_rig;
 
@@ -57,6 +58,8 @@ pub struct AppState {
     /// "Allow for this session" answers: one exact action each (`policy::ApprovalRequest::key`).
     /// In memory only, so they end when the app quits. Never consulted for jobs.
     pub session_approvals: Mutex<std::collections::HashSet<String>>,
+    /// `secret-needed` prompts waiting for `provide_secret`, keyed by id.
+    pub pending_secret_asks: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Option<String>>>>,
     /// In-flight `run_python` executions, keyed by request id: the agent loop parks a oneshot
     /// here while the Pyodide worker in the webview runs the code; `respond_python_result` routes
     /// the answer back by id. A map (not a single slot) so a background job and an interactive
@@ -168,6 +171,7 @@ impl Default for AppState {
             pending_approvals: Mutex::new(HashMap::new()),
             approval_seq: std::sync::atomic::AtomicU64::new(1),
             session_approvals: Mutex::new(std::collections::HashSet::new()),
+            pending_secret_asks: Mutex::new(HashMap::new()),
             pending_python_result: Mutex::new(HashMap::new()),
             python_request_seq: std::sync::atomic::AtomicU64::new(0),
             pending_tool_ui: Mutex::new(None),
@@ -233,7 +237,13 @@ fn backend_from(provider: Option<String>, base_url: String, api_key: Option<Stri
         Some("anthropic") => ollama::ProviderKind::Anthropic,
         _ => ollama::ProviderKind::Ollama,
     };
-    ollama::Backend { kind, base_url, api_key: api_key.filter(|k| !k.is_empty()) }
+    // A keychain reference is resolved here, in Rust (harness item 7). If the keychain can't
+    // supply it the key is left off and the server's refusal says why; send_message asks first.
+    let api_key = api_key.filter(|k| !k.is_empty()).and_then(|k| match secrets::resolve(&k) {
+        Ok(v) => Some(v),
+        Err(e) => { eprintln!("[secrets] {e}"); None }
+    });
+    ollama::Backend { kind, base_url, api_key }
 }
 
 #[derive(Deserialize)]
@@ -730,8 +740,14 @@ async fn send_message(
 ) -> Result<(), String> {
     // Route to the server this model belongs to (sent by the frontend). Fall back to the active
     // default backend when the caller didn't specify one (e.g. legacy callers).
+    // The model server's key may live in the keychain; ask for it here if it can't be read, so the
+    // run fails with the reason instead of a bare 401.
+    let api_key = match args.api_key.clone().filter(|k| !k.is_empty()) {
+        Some(k) => Some(secrets::resolve_or_ask(&k).await?),
+        None => None,
+    };
     let backend = match args.base_url.clone() {
-        Some(url) if !url.is_empty() => backend_from(args.provider.clone(), url, args.api_key.clone()),
+        Some(url) if !url.is_empty() => backend_from(args.provider.clone(), url, api_key),
         _ => state.backend.lock().unwrap().clone(),
     };
 
@@ -2321,6 +2337,7 @@ async fn oauth2_authorize(
     app: AppHandle,
 ) -> Result<OAuth2Tokens, String> {
     let OAuth2AuthorizeArgs { authorization_url, token_url, client_id, client_secret, scope } = args;
+    let client_secret = secrets::resolve_or_ask(&client_secret).await?;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -2400,10 +2417,69 @@ async fn oauth2_authorize(
         return Err(format!("OAuth2 error: {err} — {desc}"));
     }
 
-    Ok(OAuth2Tokens {
-        access_token:  json["access_token"].as_str().unwrap_or("").to_string(),
-        refresh_token: json["refresh_token"].as_str().unwrap_or("").to_string(),
-    })
+    // The tokens go straight into the keychain; the webview only ever gets references to them
+    // (harness item 7). If the keychain can't take them they last for this session.
+    let base = format!("{}oauth/{}", secrets::REF_PREFIX, uuid_v4());
+    let mut found = std::collections::BTreeMap::new();
+    let mut refs = OAuth2Tokens { access_token: String::new(), refresh_token: String::new() };
+    for (field, slot) in [("access_token", &mut refs.access_token), ("refresh_token", &mut refs.refresh_token)] {
+        let v = json[field].as_str().unwrap_or("");
+        if !v.is_empty() {
+            *slot = format!("{base}/{field}");
+            found.insert(slot.clone(), v.to_string());
+        }
+    }
+    if let Some(problem) = secrets::store_all(&found).problem { eprintln!("[secrets] {problem}"); }
+    Ok(refs)
+}
+
+// ── Secrets (harness item 7) ──────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+struct StoreSecretsArgs {
+    /// `keychain:<path>` reference → value, as produced by src/secrets.ts.
+    secrets: std::collections::BTreeMap<String, String>,
+}
+
+/// Save secrets the webview has just taken out of its settings into the keychain.
+#[tauri::command]
+fn store_secrets(args: StoreSecretsArgs) -> secrets::StoreOutcome {
+    secrets::store_all(&args.secrets)
+}
+
+#[derive(Deserialize)]
+struct ProvideSecretArgs {
+    id: u64,
+    /// None: the user cancelled.
+    value: Option<String>,
+}
+
+/// The user's answer to a `secret-needed` prompt (no keychain, or it is locked).
+#[tauri::command]
+fn provide_secret(args: ProvideSecretArgs, state: State<'_, AppState>) {
+    if let Some(tx) = state.pending_secret_asks.lock().unwrap().remove(&args.id) {
+        let _ = tx.send(args.value);
+    }
+}
+
+/// Ask the user for a key the keychain couldn't supply: emit `secret-needed` and wait (at most
+/// 300 s) for `provide_secret`. Installed once at startup; jobs never reach it.
+fn install_secret_asker<R: tauri::Runtime>(app: AppHandle<R>) {
+    secrets::set_asker(Box::new(move |reference: String, why: String| {
+        let app = app.clone();
+        Box::pin(async move {
+            use tauri::Emitter;
+            let state = app.try_state::<AppState>()?;
+            let id = state.approval_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.pending_secret_asks.lock().unwrap().insert(id, tx);
+            let _ = app.emit("secret-needed", serde_json::json!({
+                "id": id, "label": secrets::label(&reference), "reason": why }));
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
+            state.pending_secret_asks.lock().unwrap().remove(&id);
+            answer.ok().and_then(|r| r.ok()).flatten()
+        })
+    }));
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -2521,7 +2597,9 @@ async fn run_job_now(
         .cloned()
         .ok_or_else(|| "Job not found".to_string())?;
 
-    let (started_at, output, trace, error) = jobs::execute_job(&job, &state, &app).await;
+    // A job run: nobody can be asked for a missing key (see secrets::resolve_or_ask).
+    let (started_at, output, trace, error) =
+        secrets::IN_JOB.scope(true, jobs::execute_job(&job, &state, &app)).await;
     let finished_at = chrono::Utc::now();
     let duration_ms = (finished_at - started_at).num_milliseconds().max(0) as u64;
 
@@ -2826,6 +2904,9 @@ pub fn run() {
         )
         .setup(|app| {
             build_menu(app)?;
+            install_secret_asker(app.handle().clone());
+            // Move any plain-text secrets out of saved jobs, once (harness item 7).
+            jobs::move_job_secrets_to_keychain();
             // Drop working files whose conversation is gone (deleted outside the app, or a first
             // turn that was never saved).
             prune_orphan_conversation_files();
@@ -2886,6 +2967,8 @@ pub fn run() {
             set_allowed_dirs,
             set_full_disk_access,
             respond_permission,
+            store_secrets,
+            provide_secret,
             undo_file_change,
             set_code_exec_unlocked,
             set_image_gen_config,

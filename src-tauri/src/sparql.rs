@@ -387,6 +387,18 @@ fn suggest_prefix(ns: &str, n: usize) -> String {
 async fn persist_refreshed_token<R: tauri::Runtime>(app: &tauri::AppHandle<R>, ep_id: &str, new_token: &str) {
     use tauri::Manager;
     let state = app.state::<crate::AppState>();
+    // A keychain-held token (harness item 7) is updated in the keychain; the reference in
+    // settings stays the same, so there is nothing to send back to the webview.
+    let current = {
+        let list = state.sparql_endpoints.lock().unwrap();
+        list.iter().find(|x| x.id == ep_id).and_then(|x| match &x.auth {
+            crate::mcp::AuthConfig::OAuth2 { access_token, .. } => Some(access_token.clone()),
+            _ => None,
+        })
+    };
+    if let Some(cur) = current {
+        if crate::secrets::remember_refreshed(&cur, new_token).is_none() { return; }
+    }
     {
         let mut eps = state.sparql_endpoints.lock().unwrap();
         for ep in eps.iter_mut() {

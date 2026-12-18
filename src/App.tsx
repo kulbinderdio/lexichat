@@ -20,6 +20,7 @@ import { UsageRail, UsageHistoryModal } from "./UsagePanel";
 import { MaskEditor } from "./MaskEditor";
 import { HistoryPanel, ConversationMeta } from "./HistoryPanel";
 import { WikiGraphPanel } from "./WikiGraphPanel";
+import { externalize, storeSecrets } from "./secrets";
 import { fileAccessFor } from "./fileAccess";
 import "./App.css";
 
@@ -536,7 +537,11 @@ export function loadSettings(): AppSettings {
 }
 
 export function saveSettings(s: AppSettings) {
-  localStorage.setItem("lexi_settings", JSON.stringify(s));
+  // Keys, tokens and MCP environment values never reach localStorage: they go to the system
+  // keychain through Rust and settings keep a `keychain:` reference (harness item 7).
+  const { stored, secrets } = externalize(s, "settings");
+  void storeSecrets(secrets);
+  localStorage.setItem("lexi_settings", JSON.stringify(stored));
 }
 
 // ── Thinking dots ─────────────────────────────────────────────────────────────
@@ -2088,6 +2093,26 @@ export default function App() {
   // from the call's real arguments; nothing here comes from the model's description.
   const [permissionRequests, setPermissionRequests] = useState<ApprovalRequest[]>([]);
   const permissionRequest = permissionRequests[0] ?? null;
+  // Keys the keychain couldn't supply (no keychain, or it is locked): asked for once a session.
+  const [secretAsks, setSecretAsks] = useState<{ id: number; label: string; reason: string }[]>([]);
+  const [secretInput, setSecretInput] = useState("");
+  const answerSecret = (id: number, value: string | null) => {
+    invoke("provide_secret", { args: { id, value } }).catch(() => {});
+    setSecretAsks(prev => prev.filter(a => a.id !== id));
+    setSecretInput("");
+  };
+  // Tell the user, once per message, when keys can't be saved in the keychain.
+  useEffect(() => {
+    const seen = new Set<string>();
+    const onProblem = (e: Event) => {
+      const text = String((e as CustomEvent).detail ?? "");
+      if (!text || seen.has(text)) return;
+      seen.add(text);
+      setMessages(prev => [...prev, { id: uid(), role: "notice", text }]);
+    };
+    window.addEventListener("lexi-secrets-problem", onProblem);
+    return () => window.removeEventListener("lexi-secrets-problem", onProblem);
+  }, []);
   const answerPermission = (id: number, answer: "deny" | "once" | "session") => {
     invoke("respond_permission", { args: { id, answer } }).catch(() => {});
     setPermissionRequests(prev => prev.filter(r => r.id !== id));
@@ -2749,6 +2774,9 @@ export default function App() {
       }
       setPermissionRequests(prev => [...prev.filter(r => r.id !== e.payload.id), e.payload]);
     }).then(u => cleanup.push(u));
+    listen<{ id: number; label: string; reason: string }>("secret-needed", e => {
+      setSecretAsks(prev => [...prev.filter(a => a.id !== e.payload.id), e.payload]);
+    }).then(u => cleanup.push(u));
     // A prompt that timed out, or whose run was stopped, is withdrawn.
     listen<{ id: number }>("agent-permission-closed", e => {
       setPermissionRequests(prev => prev.filter(r => r.id !== e.payload.id));
@@ -3405,6 +3433,13 @@ export default function App() {
   useEffect(() => {
     const doInit = async () => {
       let s = settings;
+      // Harness item 7: keys an older version saved in plain text move to the keychain, once.
+      // localStorage is rewritten (with references only) after Rust has saved every value and
+      // read it back; if the keychain can't be used, the user is told and nothing is rewritten.
+      if (Object.keys(externalize(s, "settings").secrets).length > 0) {
+        const moved = await storeSecrets(externalize(s, "settings").secrets);
+        if (!moved.problem) saveSettings(s);
+      }
       if (s.allowedDirs === undefined) {
         const persisted = await invoke<string[]>("get_allowed_dirs").catch(() => [] as string[]);
         if (persisted.length > 0) {
@@ -3898,6 +3933,27 @@ export default function App() {
               <button className="btn" title="Allow exactly this action again, without asking, until LexiChat quits"
                 onClick={() => answerPermission(permissionRequest.id, "session")}>Allow for this session</button>
               <button className="btn primary" onClick={() => answerPermission(permissionRequest.id, "once")}>Allow once</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {!permissionRequest && secretAsks[0] && (
+        <div className="modal-overlay">
+          <div className="about-modal" role="dialog" aria-label="Enter key" onClick={e => e.stopPropagation()}
+            style={{ maxWidth: 480, textAlign: "left" }}>
+            <h2 className="about-name" style={{ fontSize: 18 }}>Enter the key for {secretAsks[0].label}</h2>
+            <p className="about-desc" style={{ fontSize: 12 }}>{secretAsks[0].reason}</p>
+            <p className="about-desc" style={{ fontSize: 12 }}>
+              It will be kept in memory until LexiChat quits, and never written to disk.
+            </p>
+            <input className="admin-input" type="password" autoFocus value={secretInput}
+              onChange={e => setSecretInput(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter" && secretInput) answerSecret(secretAsks[0].id, secretInput); }} />
+            <div style={{ display: "flex", gap: 8, marginTop: 12, justifyContent: "flex-end" }}>
+              <button className="btn" onClick={() => answerSecret(secretAsks[0].id, null)}>Cancel</button>
+              <button className="btn primary" disabled={!secretInput}
+                onClick={() => answerSecret(secretAsks[0].id, secretInput)}>Use for this session</button>
             </div>
           </div>
         </div>

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Profile, StoredMCPServer } from "./AdminPanel";
 import { fileAccessFor } from "./fileAccess";
+import { externalize, storeSecrets } from "./secrets";
 import { save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -146,6 +147,16 @@ export function resolveProfileContext(
   };
 }
 
+/** The job as it should be saved: secrets in its profile snapshot replaced by keychain
+ *  references (harness item 7), with the values handed to the keychain. Rust's save_jobs applies
+ *  the same rule again, so scheduled_jobs.json never holds a secret. */
+export function jobForSaving(job: ScheduledJob): ScheduledJob {
+  if (!job.profile_context) return job;
+  const { stored, secrets } = externalize(job.profile_context, `job/${job.id}/profile_context`);
+  void storeSecrets(secrets);
+  return { ...job, profile_context: stored };
+}
+
 function blankJob(profile: Profile | null = null): ScheduledJob {
   const enabledBuiltins = profile
     ? Object.entries(profile.enabledTools ?? {}).filter(([, v]) => v !== false).map(([k]) => k)
@@ -256,7 +267,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
 
   const saveJob = async (job: ScheduledJob) => {
     try {
-      await invoke("save_job", { job });
+      await invoke("save_job", { job: jobForSaving(job) });
       setJobs(prev => {
         const idx = prev.findIndex(j => j.id === job.id);
         return idx >= 0 ? prev.map(j => j.id === job.id ? job : j) : [...prev, job];
@@ -296,7 +307,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
 
     // Persist disabled, then dry-run and show the result in Run History.
     const job = res.job;
-    await invoke("save_job", { job });
+    await invoke("save_job", { job: jobForSaving(job) });
     setJobs(prev => [...prev, job]);
     setFilterJobId(job.id);
     setTab("history");
