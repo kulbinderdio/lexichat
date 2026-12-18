@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo, KeyboardEvent, ChangeEvent, Component, ReactNode } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, KeyboardEvent, ChangeEvent, Component, Fragment, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
@@ -24,6 +24,15 @@ import { fileAccessFor } from "./fileAccess";
 import "./App.css";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
+
+/** An approval prompt from the backend (policy.rs ApprovalRequest). */
+interface ApprovalRequest {
+  id: number;
+  title: string;
+  tool: string;
+  details: { label: string; value: string }[];
+  code?: string | null;
+}
 
 interface ToolCall { name: string; args: string; startedAt?: number; durationMs?: number;
   // Sampling progress for generate_image — a component model runs for minutes, so the row shows
@@ -2056,7 +2065,14 @@ export default function App() {
   const [view,     setView]     = useState<"chat" | "jobs">("chat");
   const [jobBadge, setJobBadge] = useState(0);
   // Pending run_python execution awaiting the user's approval.
-  const [permissionRequest, setPermissionRequest] = useState<{ code: string } | null>(null);
+  // Approval prompts from the backend, oldest first (harness item 5). Their text is built in Rust
+  // from the call's real arguments; nothing here comes from the model's description.
+  const [permissionRequests, setPermissionRequests] = useState<ApprovalRequest[]>([]);
+  const permissionRequest = permissionRequests[0] ?? null;
+  const answerPermission = (id: number, answer: "deny" | "once" | "session") => {
+    invoke("respond_permission", { args: { id, answer } }).catch(() => {});
+    setPermissionRequests(prev => prev.filter(r => r.id !== id));
+  };
   // Styled-report export: preview of the themed HTML before saving.
   const [reportPreview, setReportPreview] = useState<{ html: string; markdown: string; title: string } | null>(null);
 
@@ -2706,13 +2722,17 @@ export default function App() {
     }).then(u => cleanup.push(u));
 
     // Code-execution permission request from the run_python sandbox.
-    listen<{ code: string }>("agent-permission-request", e => {
-      // Dev control auto-approves so headless runs aren't blocked on the modal.
+    listen<ApprovalRequest>("agent-permission-request", e => {
+      // Dev control auto-approves (this one call) so headless runs aren't blocked on the modal.
       if (autoApproveControlRef.current) {
-        invoke("respond_code_permission", { approved: true }).catch(() => {});
+        invoke("respond_permission", { args: { id: e.payload.id, answer: "once" } }).catch(() => {});
         return;
       }
-      setPermissionRequest({ code: e.payload.code });
+      setPermissionRequests(prev => [...prev.filter(r => r.id !== e.payload.id), e.payload]);
+    }).then(u => cleanup.push(u));
+    // A prompt that timed out, or whose run was stopped, is withdrawn.
+    listen<{ id: number }>("agent-permission-closed", e => {
+      setPermissionRequests(prev => prev.filter(r => r.id !== e.payload.id));
     }).then(u => cleanup.push(u));
 
     // run_python execution: the backend hands us code + staged files; run them in the Pyodide
@@ -3832,33 +3852,33 @@ export default function App() {
 
       {permissionRequest && (
         <div className="modal-overlay">
-          <div className="about-modal" onClick={e => e.stopPropagation()} style={{ maxWidth: 560, textAlign: "left" }}>
-            <h2 className="about-name" style={{ fontSize: 18 }}>Run Python code?</h2>
-            <p className="about-desc">
-              The assistant wants to execute this code in the sandbox. It can read and
-              write files within your allowed folders and attached files. Approving will
-              allow code execution for the rest of this session — or choose “Always allow”
-              to skip this prompt on future runs.
+          <div className="about-modal" role="dialog" aria-label="Approve action" onClick={e => e.stopPropagation()}
+            style={{ maxWidth: 560, textAlign: "left" }}>
+            <h2 className="about-name" style={{ fontSize: 18 }}>{permissionRequest.title}</h2>
+            <p className="about-desc" style={{ fontSize: 12 }}>
+              Taken from the actual request, not the assistant's description of it.
+              {permissionRequests.length > 1 && ` ${permissionRequests.length - 1} more waiting.`}
             </p>
-            <pre style={{
-              background: "var(--code-bg, #1e1e1e)", color: "var(--code-fg, #e0e0e0)",
-              padding: 12, borderRadius: 6, maxHeight: 280, overflow: "auto",
-              fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-word",
-            }}>{permissionRequest.code}</pre>
+            <dl className="permission-details" style={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "4px 12px", fontSize: 12, margin: "8px 0" }}>
+              {permissionRequest.details.map((d, i) => (
+                <Fragment key={i}>
+                  <dt style={{ opacity: 0.7 }}>{d.label}</dt>
+                  <dd style={{ margin: 0, fontFamily: "var(--mono, monospace)", whiteSpace: "pre-wrap", wordBreak: "break-all", maxHeight: 200, overflow: "auto" }}>{d.value}</dd>
+                </Fragment>
+              ))}
+            </dl>
+            {permissionRequest.code != null && (
+              <pre style={{
+                background: "var(--code-bg, #1e1e1e)", color: "var(--code-fg, #e0e0e0)",
+                padding: 12, borderRadius: 6, maxHeight: 280, overflow: "auto",
+                fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-word",
+              }}>{permissionRequest.code}</pre>
+            )}
             <div style={{ display: "flex", gap: 8, marginTop: 12, justifyContent: "flex-end" }}>
-              <button className="btn" onClick={() => {
-                invoke("respond_code_permission", { approved: false }).catch(() => {});
-                setPermissionRequest(null);
-              }}>Deny</button>
-              <button className="btn" onClick={() => {
-                invoke("respond_code_permission", { approved: true }).catch(() => {});
-                setSettings(prev => { const upd = { ...prev, alwaysAllowCodeExec: true }; saveSettings(upd); return upd; });
-                setPermissionRequest(null);
-              }}>Always allow</button>
-              <button className="btn primary" onClick={() => {
-                invoke("respond_code_permission", { approved: true }).catch(() => {});
-                setPermissionRequest(null);
-              }}>Allow &amp; run</button>
+              <button className="btn" onClick={() => answerPermission(permissionRequest.id, "deny")}>Deny</button>
+              <button className="btn" title="Allow exactly this action again, without asking, until LexiChat quits"
+                onClick={() => answerPermission(permissionRequest.id, "session")}>Allow for this session</button>
+              <button className="btn primary" onClick={() => answerPermission(permissionRequest.id, "once")}>Allow once</button>
             </div>
           </div>
         </div>

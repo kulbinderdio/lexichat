@@ -32,3 +32,40 @@ test("an MCP-App tool result renders a consented, sandboxed iframe", async ({ pa
   const frame = page.frameLocator('iframe[title="mcp-app-qr"]');
   await expect(frame.locator("h1")).toHaveText("QR-CODE-HERE");
 });
+
+// Harness item 5: the approval prompt shows what the backend resolved from the real arguments —
+// the path, the recipient, the server — and sends the answer back for that prompt's id.
+test("an approval prompt shows the real path and recipient, and Deny answers it", async ({ page }) => {
+  await page.goto("/");
+  await page.getByPlaceholder("Message…").waitFor(); // listeners registered
+
+  await page.evaluate(() =>
+    (window as any).__mockEmit("agent-permission-request", {
+      id: 7, title: "Send this request?", tool: "gmail_send",
+      details: [
+        { label: "Request", value: "POST https://gmail.example/messages/send" },
+        { label: "Recipient", value: "boss@example.com" },
+      ],
+    })
+  );
+  const dialog = page.getByRole("dialog", { name: "Approve action" });
+  await expect(dialog.getByText("Send this request?")).toBeVisible();
+  await expect(dialog.getByText("POST https://gmail.example/messages/send")).toBeVisible();
+  await expect(dialog.getByText("boss@example.com")).toBeVisible();
+
+  await dialog.getByRole("button", { name: "Deny" }).click();
+  await expect(dialog).toHaveCount(0);
+  const calls = await page.evaluate(() => (window as any).__mockCalls as { cmd: string; args: any }[]);
+  expect(calls.filter(c => c.cmd === "respond_permission").map(c => c.args))
+    .toEqual([{ args: { id: 7, answer: "deny" } }]);
+
+  // A prompt withdrawn by the backend (timed out, or the run was stopped) goes away unanswered.
+  await page.evaluate(() => {
+    const emit = (window as any).__mockEmit;
+    emit("agent-permission-request", { id: 8, title: "Delete this file?", tool: "delete_file",
+      details: [{ label: "File", value: "/Users/me/Documents/report.docx" }] });
+  });
+  await expect(dialog.getByText("/Users/me/Documents/report.docx")).toBeVisible();
+  await page.evaluate(() => (window as any).__mockEmit("agent-permission-closed", { id: 8 }));
+  await expect(dialog).toHaveCount(0);
+});

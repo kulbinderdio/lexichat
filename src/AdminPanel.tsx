@@ -37,6 +37,7 @@ export interface StoredMCPServer {
   auth?: AuthConfig;
   enabledTools?: Record<string, boolean>;  // prefixed tool name → enabled; absent = enabled
   enable_apps?: boolean;                    // allow this server's tools to render MCP-App UIs
+  trusted?: boolean;                        // its tools run without asking unless marked destructive
 }
 
 export interface StoredOpenAPISpec {
@@ -232,8 +233,8 @@ export interface AppSettings {
   // The one-time "file tools now need a folder" notice has been shown.
   sandboxNoticeShown?: boolean;
   wikiEnabled?: boolean;
-  // When true, run_python skips the per-session approval prompt (persisted here; seeded into the
-  // Rust session flag at startup via set_code_exec_unlocked).
+  // When true, run_python scripts run without the per-script approval prompt (persisted here;
+  // seeded into the Rust flag at startup via set_code_exec_unlocked). Other risky calls still ask.
   alwaysAllowCodeExec?: boolean;
   // Capture the verbatim context in the debug panel, not just its size breakdown. Off by default:
   // a long research turn holds tens of MB of history in the renderer, and it puts every tool result
@@ -1581,8 +1582,8 @@ function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s:
             />
             <span className="tool-icon">🔓</span>
             <div className="admin-row-text">
-              <span className="admin-row-title">Always allow code execution</span>
-              <span className="admin-row-sub">Skip the approval prompt before the first run_python each session. Only enable if you trust the models you run — code executes in the sandbox with access to your allowed folders.</span>
+              <span className="admin-row-title">Run every Python script without asking</span>
+              <span className="admin-row-sub">Off by default: each script the assistant writes is shown to you before it runs. When on, every script runs unseen, with access to your allowed folders and attached files. Deletes, overwrites, sends and API writes a script asks for still need your approval.</span>
             </div>
           </label>
         )}
@@ -2697,12 +2698,16 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
         if (k?.trim()) env[k.trim()] = v.join("=").trim();
       }
       const effectiveAuth = isHttp ? auth : DEFAULT_AUTH;
+      // Trust was given to one program: it survives an edit only if the command is unchanged.
+      const prevSrv = editingId ? stored.find(s => s.id === editingId) : undefined;
+      const trusted = !!prevSrv?.trusted && prevSrv.command === command.trim()
+        && JSON.stringify(prevSrv.args ?? []) === JSON.stringify(cmdArgs);
       const info = await invoke<MCPServerInfo>("add_mcp_server", {
-        args: { ...(editingId ? { id: editingId } : {}), name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps }
+        args: { ...(editingId ? { id: editingId } : {}), name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, trusted }
       });
       // Editing preserves the per-tool enable map; adding starts fresh.
       const prevTools = editingId ? stored.find(s => s.id === editingId)?.enabledTools : undefined;
-      const entry: StoredMCPServer = { id: info.id, name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, enabledTools: prevTools };
+      const entry: StoredMCPServer = { id: info.id, name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, trusted, enabledTools: prevTools };
       if (editingId) {
         setServers(prev => prev.map(s => s.id === info.id ? info : s));
         onChange(stored.map(s => s.id === editingId ? entry : s));
@@ -2737,6 +2742,7 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
           id: storedSrv.id, name: storedSrv.name, command: storedSrv.command,
           args: storedSrv.args, env: storedSrv.env ?? {}, auth: storedSrv.auth,
           enable_apps: storedSrv.enable_apps ?? false,
+          trusted: storedSrv.trusted ?? false,
         }});
       } else {
         updated = await invoke<MCPServerInfo>("reconnect_mcp_server", { id });
@@ -2817,6 +2823,16 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
                   <input type="checkbox" checked={storedSrv.enable_apps ?? false}
                     onChange={e => onChange(stored.map(s => s.id === storedSrv.id ? { ...s, enable_apps: e.target.checked } : s))} />
                   Interactive apps (UI){tools.some(t => t.has_ui) ? " · this server offers app tools" : ""}
+                </label>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 11, padding: "4px 0", cursor: "pointer" }}
+                  title="Untrusted: every call to this server asks first. Trusted: its tools run without asking, except ones the server marks as destructive.">
+                  <input type="checkbox" checked={storedSrv.trusted ?? false}
+                    onChange={e => onChange(stored.map(s => s.id === storedSrv.id ? { ...s, trusted: e.target.checked } : s))} />
+                  <span>Trust this server
+                    <span style={{ display: "block", opacity: 0.7 }}>
+                      Its tools run without asking, except ones it marks as destructive. Off: every call asks first.
+                    </span>
+                  </span>
                 </label>
                 {tools.length > 0 && (
                   <div style={{ paddingBottom: 4, display: "flex", gap: 8 }}>

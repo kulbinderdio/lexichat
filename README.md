@@ -202,6 +202,8 @@ These ship with the app and cover local-file access and web search. They sit alo
 
 All file tools are sandboxed — they only operate within directories you explicitly allow in Settings → Sandbox, plus files you attach to a chat. **With no folder set they can't access any file.** A profile without its own folder list uses the global folders; an imported profile starts with none. **Full disk access** (any file your account can reach) is a separate switch in the same tab — off by default, and never turned on by importing a profile.
 
+**Approvals.** Reading runs freely, but anything that changes or sends asks first: deleting, overwriting or moving a file, deleting a wiki page, API writes, every Python script, and tools on MCP servers you haven't marked as trusted. The prompt shows the real file path, request address, email recipient or server — taken from the request itself, not from the assistant's description. "Allow for this session" covers that one exact action until LexiChat quits. Scheduled jobs can't ask, so they need **Allow changes without asking** (and **Allow this job to run code** for Python) switched on per job.
+
 ---
 
 ## Architecture Overview

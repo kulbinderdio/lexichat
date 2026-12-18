@@ -24,6 +24,8 @@ export interface JobMCPServer {
   args: string[];
   env: Record<string, string>;
   auth?: import("./AdminPanel").AuthConfig;
+  /** The user trusted this server when the job was saved: its tools run unprompted unless destructive. */
+  trusted?: boolean;
 }
 
 export interface JobStep {
@@ -66,6 +68,9 @@ export interface ScheduledJob {
    *  approval a background job can never answer, so without this a job given run_python fails
    *  on every call. Off by default: it means model-written Python runs unattended. */
   allow_code_exec?: boolean;
+  /** Let this job delete, overwrite or move files and make API / MCP writes. A job can't answer
+   *  the approval prompt a chat would show, so without this those calls are refused. Off by default. */
+  allow_changes?: boolean;
 }
 
 export interface TraceToolCall {

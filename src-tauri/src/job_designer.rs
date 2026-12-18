@@ -233,6 +233,7 @@ fn assemble(spec: DraftSpec, args: &DraftJobArgs) -> Result<DraftedJob, String> 
         catch_up: true,
         // An AI-designed job never grants itself code execution; that stays the user's call.
         allow_code_exec: false,
+        allow_changes: false,
     };
 
     Ok(DraftedJob { job, warnings })

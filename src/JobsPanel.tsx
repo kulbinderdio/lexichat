@@ -139,7 +139,8 @@ export function resolveProfileContext(
       .map(s => ({ id: s.id, title: s.title, base_url: s.base_url, spec_json: s.spec_json, auth: s.auth, response_exclude: s.response_exclude })),
     mcp_servers: registryMcp
       .filter(s => selectedMcpIds.includes(s.id))
-      .map(s => ({ id: s.id, name: s.name, command: s.command, args: s.args ?? [], env: s.env ?? {}, auth: s.auth })),
+      .map(s => ({ id: s.id, name: s.name, command: s.command, args: s.args ?? [], env: s.env ?? {}, auth: s.auth,
+        trusted: s.trusted === true })),
     disabled_mcp_tools: disabledMcpTools,
     snapshot_at: new Date().toISOString(),
   };
@@ -167,6 +168,7 @@ function blankJob(profile: Profile | null = null): ScheduledJob {
     steps: [],
     catch_up: true,
     allow_code_exec: false,
+    allow_changes: false,
   };
 }
 
@@ -1173,6 +1175,21 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
                         </span>
                       </label>
                     )}
+                    <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12,
+                                    cursor: "pointer", marginTop: 8, paddingTop: 8,
+                                    borderTop: "1px solid var(--border)" }}>
+                      <input type="checkbox" checked={job.allow_changes === true}
+                        onChange={e => set({ allow_changes: e.target.checked })}
+                        style={{ accentColor: "var(--purple)", marginTop: 2 }} />
+                      <span>
+                        Allow changes without asking
+                        <span style={{ display: "block", fontSize: 10, color: "var(--text-tertiary)" }}>
+                          In a chat, deleting, overwriting or moving files, API writes and tools on
+                          untrusted MCP servers ask you first. A scheduled job can't ask, so without
+                          this it is refused them. Applies to this job only.
+                        </span>
+                      </span>
+                    </label>
                   </ToolSection>
                   {effectiveOpenAPI.length > 0 && (
                     <ToolSection title="OpenAPI / REST services" defaultOpen>

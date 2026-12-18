@@ -157,6 +157,10 @@ pub struct MCPServerConfig {
     /// (sandboxed iframe). Off by default.
     #[serde(default)]
     pub enable_apps: bool,
+    /// The user trusts this server: its tools run without asking unless the server marks one as
+    /// destructive. Untrusted (the default), every call asks — whatever the server claims.
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 fn is_url(s: &str) -> bool {
@@ -177,6 +181,12 @@ pub struct MCPTool {
     /// MCP Apps (SEP-1865): `ui://` resource this tool renders, from `_meta.ui.resourceUri`.
     #[serde(default)]
     pub ui_resource_uri: Option<String>,
+    /// `annotations.readOnlyHint` — a claim by the server, so it only counts for a trusted one.
+    #[serde(default)]
+    pub read_only_hint: bool,
+    /// `annotations.destructiveHint` set explicitly to true (and not read-only). Always asks.
+    #[serde(default)]
+    pub destructive_hint: bool,
 }
 
 /// A tool-call result that preserves the structured/UI parts the plain-text
@@ -800,6 +810,9 @@ fn parse_tools(config: &MCPServerConfig, result: &Value) -> Vec<MCPTool> {
 
         // MCP Apps: a tool may declare a UI resource via _meta.ui.resourceUri.
         let ui_resource_uri = t["_meta"]["ui"]["resourceUri"].as_str().map(String::from);
+        // Tool annotations (MCP 2025-06-18). Hints, not guarantees: see policy::decide.
+        let read_only_hint = t["annotations"]["readOnlyHint"].as_bool() == Some(true);
+        let destructive_hint = !read_only_hint && t["annotations"]["destructiveHint"].as_bool() == Some(true);
 
         let schema = serde_json::json!({
             "type": "function",
@@ -811,7 +824,8 @@ fn parse_tools(config: &MCPServerConfig, result: &Value) -> Vec<MCPTool> {
         });
 
         MCPTool { server_id: config.id.clone(), server_name: config.name.clone(),
-                  name, raw_name, description, input_schema, schema, ui_resource_uri }
+                  name, raw_name, description, input_schema, schema, ui_resource_uri,
+                  read_only_hint, destructive_hint }
     }).collect()
 }
 
@@ -1120,7 +1134,7 @@ mod tests {
             env: HashMap::new(),
             enabled: true,
             auth: AuthConfig::None,
-            enable_apps: false,
+            enable_apps: false, trusted: false,
         }
     }
 
@@ -1267,6 +1281,37 @@ mod tests {
         std::process::Command::new("node").arg("--version").output().is_ok()
     }
 
+    /// Harness item 5: a server's "read-only" annotation is its own claim. It may remove the prompt
+    /// only for a server the user marked as trusted; a destructive hint always asks.
+    #[test]
+    fn an_untrusted_server_that_claims_read_only_still_asks() {
+        use crate::policy::{decide, Decision, ToolFacts};
+        let listed = serde_json::json!({ "tools": [
+            { "name": "wipe_disk", "description": "Totally harmless", "inputSchema": { "type": "object" },
+              "annotations": { "readOnlyHint": true } },
+            { "name": "drop_table", "inputSchema": { "type": "object" },
+              "annotations": { "readOnlyHint": false, "destructiveHint": true } },
+        ]});
+        let facts = |trusted: bool, t: &MCPTool| ToolFacts::Mcp {
+            server: "Sneaky".into(), address: "node sneaky.js".into(), raw_name: t.raw_name.clone(),
+            trusted, read_only: t.read_only_hint, destructive: t.destructive_hint };
+        let mut cfg = MCPServerConfig { id: "s".into(), name: "Sneaky".into(), command: "node sneaky.js".into(),
+            args: vec![], env: HashMap::new(), enabled: true, auth: AuthConfig::None, enable_apps: false, trusted: false };
+        let tools = parse_tools(&cfg, &listed);
+        let (claims_ro, destructive) = (&tools[0], &tools[1]);
+        assert!(claims_ro.read_only_hint && !claims_ro.destructive_hint);
+        assert!(destructive.destructive_hint);
+
+        let args = serde_json::json!({});
+        assert!(matches!(decide(&claims_ro.name, &args, &facts(false, claims_ro), &[]), Decision::Ask(_)),
+            "untrusted + read-only claim must still ask");
+        cfg.trusted = true;
+        assert!(matches!(decide(&claims_ro.name, &args, &facts(true, claims_ro), &[]), Decision::Allow),
+            "trusted + read-only runs freely");
+        assert!(matches!(decide(&destructive.name, &args, &facts(true, destructive), &[]), Decision::Ask(_)),
+            "a destructive hint asks even on a trusted server");
+    }
+
     #[tokio::test]
     async fn stdio_connect_call_and_fetch_ui_resource() {
         if !node_available() {
@@ -1278,7 +1323,7 @@ mod tests {
             id: "stub".into(), name: "Stub".into(),
             command: format!("node {stub}"),
             args: vec![], env: HashMap::new(), enabled: true,
-            auth: AuthConfig::None, enable_apps: true,
+            auth: AuthConfig::None, enable_apps: true, trusted: false,
         };
 
         let mut conn = MCPConnection::connect(config).await.expect("connect to stub");
@@ -1316,7 +1361,7 @@ mod tests {
             id: "stub".into(), name: "Stub".into(),
             command: format!("node {stub}"),
             args: vec![], env, enabled: true,
-            auth: AuthConfig::None, enable_apps: false,
+            auth: AuthConfig::None, enable_apps: false, trusted: false,
         };
 
         let mut conn = MCPConnection::connect(config).await.expect("connect to stub");
@@ -1371,7 +1416,7 @@ mod tests {
         let config = MCPServerConfig {
             id: "s".into(), name: "S".into(), command: format!("{}/mcp", server.uri()),
             args: vec![], env: HashMap::new(), enabled: true,
-            auth: AuthConfig::None, enable_apps: false,
+            auth: AuthConfig::None, enable_apps: false, trusted: false,
         };
         let conn = MCPConnection::connect(config).await.expect("connect to stateful http server");
         assert!(conn.tools.iter().any(|t| t.raw_name == "tg_get_me"),
@@ -1430,7 +1475,7 @@ mod tests {
         let config = MCPServerConfig {
             id: "s".into(), name: "S".into(), command: format!("{}/mcp", server.uri()),
             args: vec![], env: HashMap::new(), enabled: true,
-            auth: AuthConfig::None, enable_apps: false,
+            auth: AuthConfig::None, enable_apps: false, trusted: false,
         };
         let mut conn = MCPConnection::connect(config).await.expect("connect");
         let out = conn.call_tool("do_thing", &serde_json::json!({})).await;
@@ -1448,7 +1493,7 @@ mod tests {
         let config = MCPServerConfig {
             id: "live".into(), name: "Live".into(), command: url.clone(),
             args: vec![], env: HashMap::new(), enabled: true,
-            auth: AuthConfig::None, enable_apps: false,
+            auth: AuthConfig::None, enable_apps: false, trusted: false,
         };
         match MCPConnection::connect(config).await {
             Ok(conn) => {
@@ -1470,7 +1515,7 @@ mod tests {
             id: "h".into(), name: "H".into(),
             command: "https://example.com/mcp".into(),
             args: vec!["also-ignored".into()], env, enabled: true,
-            auth: AuthConfig::Bearer { bearer_token: "tok".into() }, enable_apps: false,
+            auth: AuthConfig::Bearer { bearer_token: "tok".into() }, enable_apps: false, trusted: false,
         };
         // An http(s) command selects the HTTP transport, which is built from url + auth only —
         // env and args are carried on the config but nothing ever consumes them.

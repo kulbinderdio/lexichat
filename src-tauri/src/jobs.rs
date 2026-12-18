@@ -62,6 +62,10 @@ pub struct ScheduledJob {
     /// inherited by every job on the machine.
     #[serde(default)]
     pub allow_code_exec: bool,
+    /// Let this job delete, overwrite or move files and make API / MCP writes. A job can never
+    /// answer an approval prompt, so without this such calls are refused (harness item 5).
+    #[serde(default)]
+    pub allow_changes: bool,
 }
 
 fn default_catch_up() -> bool { true }
@@ -102,6 +106,9 @@ pub struct JobMCPServer {
     pub env: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub auth: crate::mcp::AuthConfig,
+    /// The user trusted this server when the job was saved (see `MCPServerConfig::trusted`).
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -526,6 +533,8 @@ pub async fn execute_job<R: tauri::Runtime>(
                 enabled: true,
                 auth:    srv.auth.clone(),
                 enable_apps: false,
+                // Snapshotted with the job when it was saved.
+                trusted: srv.trusted,
             };
             if let Ok(conn) = crate::mcp::MCPConnection::connect(cfg).await {
                 let extra: Vec<ToolSchema> = conn.tools.iter()
@@ -547,7 +556,7 @@ pub async fn execute_job<R: tauri::Runtime>(
             registered_specs, Vec::new(), &temp_mcp,
             crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
             Vec::new(), // no attached-file sandbox paths in jobs
-            10, 0, app, true, job.allow_code_exec, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
+            10, 0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), // jobs aren't user-cancellable
             false, // discover_tools: jobs keep the deterministic LLM pre-flight
             Vec::new(), // skills: interactive only
@@ -579,7 +588,7 @@ pub async fn execute_job<R: tauri::Runtime>(
             None, None, &conversation,
             specs, Vec::new(), &state.mcp_connections, allowed_dirs,
             Vec::new(), // no attached-file sandbox paths in jobs
-            10, 0, app, true, job.allow_code_exec, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
+            10, 0, app, true, crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }, false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), // jobs aren't user-cancellable
             false, // discover_tools: jobs keep the deterministic LLM pre-flight
             Vec::new(), // skills: interactive only
@@ -718,6 +727,7 @@ mod tests {
             steps: vec![],
             catch_up: true,
             allow_code_exec: false,
+            allow_changes: false,
         }
     }
 
@@ -772,6 +782,38 @@ mod tests {
 
         assert!(matches!(run.status, super::RunStatus::Success), "job failed: {:?}", run.error);
         assert!(page.exists(), "a job must not be able to delete wiki pages");
+    }
+
+    /// Harness item 5: a job can never answer a prompt. Without advance permission a risky call is
+    /// refused with the reason — straight away, never parked waiting for nobody.
+    #[tokio::test]
+    async fn a_job_without_advance_permission_is_refused_and_never_waits() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let file = base.join("ledger.csv");
+        std::fs::write(&file, "keep").unwrap();
+
+        let model = crate::test_rig::scripted_ollama(vec![
+            crate::test_rig::ollama_tool_call("delete_file", serde_json::json!({ "path": file.to_string_lossy() })),
+            crate::test_rig::ollama_text("Tried to clean up."),
+        ]).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = crate::ollama::Backend::ollama(model.uri());
+        *state.allowed_dirs.lock().unwrap() = vec![base.to_string_lossy().to_string()];
+        let mut job = test_job("Cleanup");
+        job.enabled_builtin_tools = vec!["delete_file".into()];
+        state.jobs.lock().unwrap().push(job.clone());
+
+        let run = tokio::time::timeout(std::time::Duration::from_secs(20),
+            super::run_scheduled_job(app.handle(), job)).await.expect("a job must never wait for an answer");
+
+        assert!(file.exists(), "refused without advance permission");
+        assert!(state.pending_approvals.lock().unwrap().is_empty());
+        assert!(run.trace.iter().any(|t| format!("{t:?}").contains("allow changes without asking")),
+            "the refusal says how to grant it: {:?}", run.trace);
     }
 
     /// Switching a job's schedule type in the UI used to MERGE the new type over the old fields,

@@ -3,6 +3,7 @@
 //   • window.__TAURI_INTERNALS__.invoke — canned command responses
 //   • the event system (plugin:event|listen + transformCallback)
 //   • window.__mockEmit(event, payload) — lets a test push backend events
+//   • window.__mockCalls — every command the app invoked, as { cmd, args }
 //
 // Must be self-contained (Playwright serializes it into the page).
 export function tauriMockInit() {
@@ -19,6 +20,7 @@ export function tauriMockInit() {
     callbacks: {} as Record<number, (e: unknown) => void>,
     listeners: {} as Record<string, number[]>,
     nextId: 1,
+    calls: [] as { cmd: string; args: unknown }[],
     transformCallback(cb: (e: unknown) => void) {
       const id = internals.nextId++;
       internals.callbacks[id] = cb;
@@ -31,6 +33,7 @@ export function tauriMockInit() {
         return 0;
       }
       if (cmd.startsWith("plugin:event|")) return undefined;
+      internals.calls.push({ cmd, args });
       if (cmd === "mcp_ui_call_tool") return { text: "ok", content: [], structured: null };
       if (cmd in CANNED) return CANNED[cmd];
       return null;
@@ -39,6 +42,7 @@ export function tauriMockInit() {
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (window as any).__TAURI_INTERNALS__ = internals;
+  (window as any).__mockCalls = internals.calls;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (window as any).__mockEmit = (event: string, payload: unknown) => {
     for (const id of internals.listeners[event] || []) {

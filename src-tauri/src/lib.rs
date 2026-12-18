@@ -12,6 +12,7 @@ mod wiki_index;
 mod skills;
 mod image_gen;
 mod usage;
+mod policy;
 #[cfg(test)]
 mod test_rig;
 
@@ -45,12 +46,16 @@ pub struct AppState {
     /// subsequent sendmessage call can retrieve it without the model needing
     /// to pass the full base64 string through its context window.
     pub pending_email_raw:    Mutex<Option<String>>,
-    /// Whether the user has approved code execution (run_python) for this session.
-    /// Resets to false on app restart (session-toggle permission model).
+    /// The "Run every Python script without asking" setting (seeded by the frontend at startup).
+    /// Approving one script no longer sets this: each script asks (harness item 5).
     pub code_exec_unlocked:   Mutex<bool>,
-    /// In-flight code-execution permission request: the agent loop parks a
-    /// oneshot sender here while it waits for the frontend to approve/deny.
-    pub pending_code_permission: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
+    /// Approval prompts waiting for an answer, keyed by id so two cannot overwrite each other
+    /// (a chat and a script it runs can both be waiting). See `ollama::seek_approval`.
+    pub pending_approvals: Mutex<HashMap<u64, PendingApproval>>,
+    pub approval_seq: std::sync::atomic::AtomicU64,
+    /// "Allow for this session" answers: one exact action each (`policy::ApprovalRequest::key`).
+    /// In memory only, so they end when the app quits. Never consulted for jobs.
+    pub session_approvals: Mutex<std::collections::HashSet<String>>,
     /// In-flight `run_python` executions, keyed by request id: the agent loop parks a oneshot
     /// here while the Pyodide worker in the webview runs the code; `respond_python_result` routes
     /// the answer back by id. A map (not a single slot) so a background job and an interactive
@@ -159,7 +164,9 @@ impl Default for AppState {
             tray:            Mutex::new(None),
             pending_email_raw: Mutex::new(None),
             code_exec_unlocked: Mutex::new(false),
-            pending_code_permission: Mutex::new(None),
+            pending_approvals: Mutex::new(HashMap::new()),
+            approval_seq: std::sync::atomic::AtomicU64::new(1),
+            session_approvals: Mutex::new(std::collections::HashSet::new()),
             pending_python_result: Mutex::new(HashMap::new()),
             python_request_seq: std::sync::atomic::AtomicU64::new(0),
             pending_tool_ui: Mutex::new(None),
@@ -993,21 +1000,42 @@ async fn send_message(
 
 // ── Sandbox commands ──────────────────────────────────────────────────────────
 
-/// Frontend's response to an `agent-permission-request` for run_python.
-/// Resolves the oneshot the agent loop is awaiting. `approved = true` unlocks
-/// code execution for the rest of the session.
-#[tauri::command]
-fn respond_code_permission(approved: bool, state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(tx) = state.pending_code_permission.lock().unwrap().take() {
-        let _ = tx.send(approved);
+/// A prompt waiting for the user: the request shown, and where the answer goes.
+pub struct PendingApproval {
+    pub request: policy::ApprovalRequest,
+    pub tx: tokio::sync::oneshot::Sender<ApprovalAnswer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalAnswer {
+    Deny,
+    /// Allow this one call.
+    Once,
+    /// Allow this exact action again until the app quits.
+    Session,
+}
+
+/// Route an answer to the prompt with this id. Unknown ids (already timed out, or stopped) are ignored.
+pub(crate) fn answer_approval(state: &AppState, id: u64, answer: ApprovalAnswer) {
+    if let Some(p) = state.pending_approvals.lock().unwrap().remove(&id) {
+        let _ = p.tx.send(answer);
     }
+}
+
+#[derive(Deserialize)]
+struct RespondPermissionArgs {
+    id: u64,
+    answer: ApprovalAnswer,
+}
+
+/// Frontend's answer to an `agent-permission-request`.
+#[tauri::command]
+fn respond_permission(args: RespondPermissionArgs, state: State<'_, AppState>) -> Result<(), String> {
+    answer_approval(&state, args.id, args.answer);
     Ok(())
 }
 
-/// Pre-unlock (or re-lock) code execution without a prompt. The frontend calls this at startup
-/// when the persisted "Always allow code execution" setting is on, so approved users skip the
-/// per-session approval dialog. Persistence lives in the frontend settings (localStorage); this
-/// just seeds the in-memory session flag the run_python gate reads.
 /// Push the image-generation settings (sd.cpp binary + model paths + defaults) into AppState. The
 /// frontend calls this at startup and whenever the user edits them, mirroring set_mcp_servers etc.
 #[tauri::command]
@@ -1182,6 +1210,8 @@ async fn fetch_ollama_ps(base: &str) -> serde_json::Value {
     }
 }
 
+/// Mirror the "Run every Python script without asking" setting (persisted in the frontend's
+/// localStorage) into the flag `seek_approval` reads. It skips only the per-script prompt.
 #[tauri::command]
 fn set_code_exec_unlocked(unlocked: bool, state: State<'_, AppState>) -> Result<(), String> {
     *state.code_exec_unlocked.lock().unwrap() = unlocked;
@@ -1984,6 +2014,8 @@ pub struct AddMCPServerArgs {
     pub auth: AuthConfig,
     #[serde(default)]
     pub enable_apps: bool,
+    #[serde(default)]
+    pub trusted: bool,
     /// If provided, reuse this ID instead of generating a new one (used when
     /// re-registering an existing stored server that was evicted from Rust state).
     #[serde(default)]
@@ -2029,6 +2061,7 @@ async fn add_mcp_server(
         enabled: true,
         auth: args.auth,
         enable_apps: args.enable_apps,
+        trusted: args.trusted,
     };
 
     state.mcp_servers.lock().unwrap().push(config.clone());
@@ -2116,6 +2149,8 @@ pub struct SyncMCPInput {
     pub auth: AuthConfig,
     #[serde(default)]
     pub enable_apps: bool,
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 #[tauri::command]
@@ -2134,6 +2169,7 @@ async fn set_mcp_servers(
             command: srv.command.clone(), args: srv.args.clone(),
             env: srv.env.clone(), enabled: true, auth: srv.auth,
             enable_apps: srv.enable_apps,
+            trusted: srv.trusted,
         };
         state.mcp_servers.lock().unwrap().push(config.clone());
         match MCPConnection::connect(config).await {
@@ -2837,7 +2873,7 @@ pub fn run() {
             remove_allowed_dir,
             set_allowed_dirs,
             set_full_disk_access,
-            respond_code_permission,
+            respond_permission,
             set_code_exec_unlocked,
             set_image_gen_config,
             download_image_model,
@@ -2912,6 +2948,43 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+    /// Harness item 5: approving a script approves that script, not what it does. A delete it
+    /// asks for through call_tool() goes through the same approval as one the model asks for.
+    #[tokio::test]
+    async fn a_delete_called_from_inside_an_approved_script_still_asks() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let file = base.join("keep.txt");
+        std::fs::write(&file, "precious").unwrap();
+
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<super::AppState>();
+        *state.allowed_dirs.lock().unwrap() = vec![base.to_string_lossy().to_string()];
+        *state.code_tools_allowed.lock().unwrap() = true;
+        *state.run_tool_names.lock().unwrap() = ["delete_file".to_string()].into_iter().collect();
+        *state.run_callable_builtins.lock().unwrap() = ["delete_file".to_string()].into_iter().collect();
+        // Even with "run every Python script without asking" on.
+        *state.code_exec_unlocked.lock().unwrap() = true;
+
+        let done = AtomicBool::new(false);
+        let call = async {
+            let r = super::code_mode_call(&state, app.handle(), super::CallToolFromCodeArgs {
+                name: "delete_file".into(), args: serde_json::json!({ "path": file.to_string_lossy() }) }).await;
+            done.store(true, SeqCst);
+            r
+        };
+        let (result, seen) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(call, crate::test_rig::stand_in_user(&state, super::ApprovalAnswer::Deny, "", &done))
+        }).await.expect("must not hang");
+
+        assert_eq!(seen.len(), 1, "the script's delete asked: {seen:?}");
+        assert_eq!(seen[0].tool, "delete_file");
+        assert!(file.exists(), "declined, so the file stays");
+        assert!(format!("{result:?}").contains("did not approve"), "{result:?}");
+    }
+
     /// Harness item 4: code mode offered every tool of every connected MCP server, so a Python
     /// script could call one the profile had switched off.
     #[tokio::test]
@@ -2926,7 +2999,9 @@ mod tests {
         let conn = super::MCPConnection::connect(super::MCPServerConfig {
             id: "stub".into(), name: "Stub".into(), command: format!("node {stub}"),
             args: vec![], env: std::collections::HashMap::new(), enabled: true,
-            auth: super::AuthConfig::None, enable_apps: false,
+            // Trusted, so the enabled tool runs without a prompt: this test is about which tools
+            // code may reach, not about approval.
+            auth: super::AuthConfig::None, enable_apps: false, trusted: true,
         }).await.expect("connect to stub");
         assert!(conn.tools.iter().any(|t| t.name == "stub_report_env"), "stub offers report_env");
 

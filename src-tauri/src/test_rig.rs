@@ -125,6 +125,35 @@ pub(crate) fn mock_app_with_state() -> tauri::App<tauri::test::MockRuntime> {
     app
 }
 
+/// Stands in for the user at the approval prompt (harness item 5): until `done` is set, answers
+/// every prompt with `answer` and every run_python request with `py_output` (there is no Pyodide
+/// worker in tests). Returns the prompts it saw, in order. Run it alongside the code under test
+/// with `tokio::join!`.
+pub async fn stand_in_user(
+    state: &crate::AppState,
+    answer: crate::ApprovalAnswer,
+    py_output: &str,
+    done: &std::sync::atomic::AtomicBool,
+) -> Vec<crate::policy::ApprovalRequest> {
+    let mut seen = Vec::new();
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        let waiting: Vec<(u64, crate::policy::ApprovalRequest)> = state.pending_approvals.lock().unwrap()
+            .iter().map(|(id, p)| (*id, p.request.clone())).collect();
+        for (id, request) in waiting {
+            seen.push(request);
+            crate::answer_approval(state, id, answer);
+        }
+        let runs: Vec<u64> = state.pending_python_result.lock().unwrap().keys().copied().collect();
+        for id in runs {
+            if let Some(tx) = state.pending_python_result.lock().unwrap().remove(&id) {
+                let _ = tx.send(crate::ollama::PyResult { output: py_output.into(), images: vec![] });
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    seen
+}
+
 #[cfg(test)]
 mod tests {
     /// The rig's own helper drives the real agent loop: one scripted reply, one finished turn.
@@ -151,3 +180,4 @@ mod tests {
 
     use std::sync::Arc;
 }
+

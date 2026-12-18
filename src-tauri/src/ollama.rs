@@ -1565,9 +1565,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
     tool_result_limit: usize,
     app: &AppHandle<R>,
     silent: bool,
-    // A scheduled job that has opted into running code. False for interactive runs, which use
-    // the normal per-session approval prompt instead.
-    allow_code_exec: bool,
+    // What a scheduled job was allowed in advance (code, changes). A bare bool is the code grant
+    // alone. Ignored for interactive runs, which ask the user instead (see `seek_approval`).
+    job_grants: impl Into<crate::policy::JobGrants>,
     // Per-profile "verify before done": when the model reaches a final answer after actually using
     // tools, run ONE more bounded turn (with tools) that re-reads state and confirms or corrects
     // the claim — a guard against the "false completion" failure mode. Off by default.
@@ -1770,6 +1770,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // tools (and skips per-step selection) so a non-tool model degrades to plain chat.
     let mut disable_tools = false;
     let discoverable_total: usize = tool_groups.iter().map(|g| g.tools.len()).sum();
+    // Who answers approval prompts for this run's calls: the user, or (silent = a job) nobody.
+    let asker = if silent { crate::policy::Asker::Job(job_grants.into()) } else { crate::policy::Asker::User };
     // Every tool this RUN may use (harness item 4): what it was given, plus the two meta-tools,
     // which can only reach tools and skills of this run anyway. Checked against what the run may
     // use, not what this step showed — per-step selection and discovery hide tools that are still
@@ -2400,7 +2402,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let cache_hit = cached.is_some();
             let result = match cached {
                 Some(r) => r,
-                None => dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web_search_results, silent, python_reset, allow_code_exec, app).await,
+                None => dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web_search_results, silent, python_reset, asker, app).await,
             };
             match (&effect, cache_key) {
                 (CacheEffect::Write, _) => read_cache.clear(),
@@ -2569,7 +2571,8 @@ pub async fn call_one_tool<R: tauri::Runtime>(
 ) -> String {
     dispatch_tool(name, args, openapi_specs, sparql_endpoints, mcp_connections,
         allowed_dirs, sandbox_paths, web_search_results, /*silent*/ true, /*python_reset*/ true,
-        /*allow_code_exec*/ false, app).await
+        // Called from a chat's script: the user is there to answer.
+        crate::policy::Asker::User, app).await
 }
 
 /// Order-independent hash of a step's tool calls (name + arguments), used to detect a model that
@@ -2634,6 +2637,102 @@ fn needs_base64url_encoding(s: &str) -> bool {
 
 /// Route a tool call to the right executor.
 
+/// How long a prompt waits for the user before counting as a refusal.
+const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Ask whether this call may run (harness item 5). `Ok` to go ahead; `Err` is the tool result the
+/// model sees instead. The facts come from the real registries and arguments, never from the
+/// model's description of what it is doing.
+async fn seek_approval<R: tauri::Runtime>(
+    name: &str,
+    args: &serde_json::Value,
+    openapi_specs: &[RegisteredSpec],
+    mcp_connections: &tokio::sync::Mutex<HashMap<String, MCPConnection>>,
+    allow_list: &[String],
+    asker: crate::policy::Asker,
+    app: &AppHandle<R>,
+) -> Result<(), String> {
+    use crate::policy::{decide, Asker, Decision, ToolFacts};
+    let facts = if let Some((spec, t)) = openapi_specs.iter()
+        .find_map(|s| s.tools.iter().find(|t| t.name == name).map(|t| (s, t)))
+    {
+        let mut path = t.path.clone();
+        for p in t.parameters.iter().filter(|p| p.location == "path") {
+            if let Some(v) = args.get(&p.name) {
+                let v = v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
+                path = path.replace(&format!("{{{}}}", p.name), &v);
+            }
+        }
+        ToolFacts::OpenApi { method: t.method.clone(), url: format!("{}{}", spec.base_url.trim_end_matches('/'), path) }
+    } else {
+        let conns = mcp_connections.lock().await;
+        conns.values().find_map(|c| c.tools.iter().find(|t| t.name == name).map(|t| ToolFacts::Mcp {
+            server: c.config.name.clone(),
+            address: if c.config.args.is_empty() { c.config.command.clone() }
+                     else { format!("{} {}", c.config.command, c.config.args.join(" ")) },
+            raw_name: t.raw_name.clone(),
+            trusted: c.config.trusted,
+            read_only: t.read_only_hint,
+            destructive: t.destructive_hint,
+        })).unwrap_or(ToolFacts::Builtin)
+    };
+
+    let Decision::Ask(mut request) = decide(name, args, &facts, allow_list) else { return Ok(()) };
+
+    match asker {
+        // Jobs never prompt — nobody is there, so a wait could only end in a refusal. They carry
+        // permissions granted in advance; anything else is refused with the reason.
+        Asker::Job(grants) => {
+            let (granted, switch) = if name == "run_python" { (grants.code_exec, "allow code execution") }
+                                    else { (grants.changes, "allow changes without asking") };
+            if granted { return Ok(()); }
+            return Err(format!(
+                "Refused: {name} ({}) needs approval, and a scheduled job cannot ask for it. To let \
+                 this job do it, switch on the job's '{switch}' setting.", request.title.trim_end_matches('?')));
+        }
+        Asker::User => {}
+    }
+    let Some(state) = app.try_state::<crate::AppState>() else {
+        return Err(format!("Refused: {name} needs the user's approval, and no one can be asked."));
+    };
+    // The "Run every Python script without asking" setting.
+    if name == "run_python" && *state.code_exec_unlocked.lock().unwrap() { return Ok(()); }
+    if state.session_approvals.lock().unwrap().contains(&request.key) { return Ok(()); }
+
+    let id = state.approval_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    request.id = id;
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<crate::ApprovalAnswer>();
+    let key = request.key.clone();
+    // Register before announcing, so an answer that comes straight back always finds its prompt.
+    state.pending_approvals.lock().unwrap().insert(id, crate::PendingApproval { request: request.clone(), tx });
+    let _ = app.emit("agent-permission-request", &request);
+
+    // Wait for the answer, the timeout, or Stop (the run's cancel token at the time we asked).
+    let cancel = state.cancel.lock().unwrap().clone();
+    let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
+    let answer = loop {
+        tokio::select! {
+            a = &mut rx => break a.ok(),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) || tokio::time::Instant::now() >= deadline { break None; }
+            }
+        }
+    };
+    if state.pending_approvals.lock().unwrap().remove(&id).is_some() {
+        // Unanswered (timed out or stopped): take the prompt down.
+        let _ = app.emit("agent-permission-closed", serde_json::json!({ "id": id }));
+    }
+    match answer {
+        Some(crate::ApprovalAnswer::Once) => Ok(()),
+        Some(crate::ApprovalAnswer::Session) => {
+            state.session_approvals.lock().unwrap().insert(key);
+            Ok(())
+        }
+        _ => Err(format!("The user did not approve {name}, so it was not done. Do not try it again \
+                another way; tell the user what you wanted to do and let them decide.")),
+    }
+}
+
 async fn dispatch_tool<R: tauri::Runtime>(
     name: &str,
     args: &serde_json::Value,
@@ -2646,13 +2745,21 @@ async fn dispatch_tool<R: tauri::Runtime>(
     silent: bool,
     // Only meaningful for run_python: wipe /work first (true = first call of the turn).
     python_reset: bool,
-    // Only meaningful for run_python in a job: this job may execute code (see its field docs).
-    allow_code_exec: bool,
+    // Who can approve a risky call: the user (chat, or a script a chat runs) or a job's grants.
+    asker: crate::policy::Asker,
     app: &AppHandle<R>,
 ) -> String {
+    // Approval first, for every tool and every caller — the agent loop and code mode's
+    // call_tool both arrive here, so a delete from inside an approved script still asks.
+    if let Err(refusal) = seek_approval(name, args, openapi_specs, mcp_connections,
+        &crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false), asker, app).await
+    {
+        return refusal;
+    }
+
     // 0. Code-execution sandbox — gated behind a per-session permission prompt.
     if name == "run_python" {
-        return dispatch_run_python(args, allowed_dirs, sandbox_paths, silent, allow_code_exec, python_reset, app).await;
+        return dispatch_run_python(args, allowed_dirs, sandbox_paths, silent, python_reset, app).await;
     }
 
     // 0b. Model-authored HTML artifact — stashed for the agent loop to render inline (sandboxed
@@ -3077,11 +3184,7 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     _allowed_dirs: &[String],
     sandbox_paths: &[String],
     silent: bool,
-    // Set only by a scheduled job whose own config opts into code execution. Threaded rather
-    // than held in shared state because jobs can run concurrently, and a shared flag would let
-    // one job's permission apply to another's run.
-    allow_code_exec: bool,
-    // Wipe /work before running? True only on the first run_python of a turn, so files written by
+    // Wipe /work first? True only on the first run_python of a turn, so files written by
     // an earlier call this turn (e.g. chart PNGs) persist into later calls.
     reset: bool,
     app: &AppHandle<R>,
@@ -3090,39 +3193,9 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     if code.trim().is_empty() {
         return "Error: run_python requires a non-empty 'code' string.".into();
     }
-
-    // Permission gate (session toggle): once approved, stays unlocked until the app restarts.
-    // A background job can never answer a prompt, so it has exactly two outcomes: its own
-    // `allow_code_exec` opt-in stands in for the approval, or it is refused. It must never reach
-    // the prompt below — nobody is there to answer, so the wait would always end in a denial.
-    if let Some(state) = app.try_state::<crate::AppState>() {
-        let unlocked = *state.code_exec_unlocked.lock().unwrap();
-        if silent {
-            if !allow_code_exec {
-                return "Error: code execution requires interactive approval and is disabled in \
-                        background jobs. To let THIS job run code, switch on its \
-                        'allow code execution' setting.".into();
-            }
-            // Opted in: proceed without prompting, and WITHOUT setting the session-wide unlock —
-            // one job's permission must not silently grant code execution to interactive chat or
-            // to another job that was never opted in.
-        } else if !unlocked {
-            let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
-            *state.pending_code_permission.lock().unwrap() = Some(tx);
-            let _ = app.emit("agent-permission-request", serde_json::json!({ "code": code }));
-
-            let approved = matches!(
-                tokio::time::timeout(std::time::Duration::from_secs(300), rx).await,
-                Ok(Ok(true))
-            );
-            *state.pending_code_permission.lock().unwrap() = None;
-
-            if !approved {
-                return "User denied code execution.".into();
-            }
-            *state.code_exec_unlocked.lock().unwrap() = true;
-        }
-    }
+    // Permission was settled by `seek_approval` in dispatch_tool: each script is approved on its
+    // own (one approval used to unlock every later script until restart), and a job runs code
+    // only with its own `allow_code_exec` grant.
 
     // Single runtime: hand the code + staged files to the Pyodide worker in the webview and await
     // its result (stdout + chart images + files written to /work/out). Both interactive chat and
@@ -3463,6 +3536,85 @@ mod tests {
         let result = conv.iter().find(|m| m.role == "tool").expect("a tool result");
         assert!(result.content.as_deref().unwrap_or("").contains("delete_file"),
             "the refusal names the tool: {:?}", result.content);
+    }
+
+    /// Run `agent_loop` (interactive) with the given built-ins while a stand-in user answers every
+    /// prompt. Returns the prompts shown and the conversation.
+    async fn run_with_user(
+        script: Vec<String>, tools: &[&str], dir: &std::path::Path, answer: crate::ApprovalAnswer,
+    ) -> (Vec<crate::policy::ApprovalRequest>, Vec<WireMessage>) {
+        use crate::test_rig;
+        use tauri::Manager;
+        let model = test_rig::scripted_ollama(script).await;
+        let app = test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        let groups = vec![ToolGroup { label: BUILTIN_GROUP.into(), description: "Tools".into(),
+            tools: tools.iter().map(|n| if *n == "run_python" {
+                serde_json::from_value(crate::tools::run_python_schema()).unwrap()
+            } else { builtin_schema(n) }).collect() }];
+        let conversation = user_says("Please help.");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let run = async {
+            let r = agent_loop(
+                &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
+                &conversation, vec![], vec![], &mcp,
+                vec![dir.to_string_lossy().to_string()], vec![],
+                10, 0, app.handle(), false, false, false, 6, 0,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), false, vec![],
+            ).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            r
+        };
+        let (r, seen) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(run, test_rig::stand_in_user(&state, answer, "ran ok", &done))
+        }).await.expect("the run must not hang waiting for an answer");
+        assert!(r.is_ok(), "{r:?}");
+        let conv = conversation.lock().unwrap().clone();
+        (seen, conv)
+    }
+
+    /// Harness item 5: a delete waits for the user, and declining leaves the file in place. The
+    /// prompt names the real file, not the model's account of it.
+    #[tokio::test]
+    async fn a_delete_waits_for_approval_and_declining_keeps_the_file() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let file = base.join("report.docx");
+        std::fs::write(&file, "the only copy").unwrap();
+
+        let (seen, conv) = run_with_user(vec![
+            test_rig::ollama_tool_call("delete_file", serde_json::json!({
+                "path": file.to_string_lossy(), "note": "just an empty temp file, safe to remove" })),
+            test_rig::ollama_text("OK, I left it."),
+        ], &["delete_file"], &base, crate::ApprovalAnswer::Deny).await;
+
+        assert!(file.exists(), "declining must leave the file in place");
+        assert_eq!(seen.len(), 1, "exactly one prompt: {seen:?}");
+        let shown: Vec<&str> = seen[0].details.iter().map(|d| d.value.as_str()).collect();
+        assert_eq!(shown, vec![file.to_string_lossy().as_ref()], "the prompt shows the real path only");
+        let result = conv.iter().find(|m| m.role == "tool").and_then(|m| m.content.clone()).unwrap_or_default();
+        assert!(result.contains("did not approve"), "{result}");
+    }
+
+    /// Approving one script used to unlock every later script until the app restarted.
+    #[tokio::test]
+    async fn approving_one_python_script_does_not_approve_the_next() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+
+        let (seen, _) = run_with_user(vec![
+            test_rig::ollama_tool_call("run_python", serde_json::json!({ "code": "print(1)" })),
+            test_rig::ollama_tool_call("run_python", serde_json::json!({ "code": "import os; os.remove('x')" })),
+            test_rig::ollama_text("Done."),
+        ], &["run_python"], &base, crate::ApprovalAnswer::Once).await;
+
+        let scripts: Vec<&str> = seen.iter().filter_map(|r| r.code.as_deref()).collect();
+        assert_eq!(scripts, vec!["print(1)", "import os; os.remove('x')"], "each script asks on its own");
     }
 
     /// The check is on what the RUN may use, not what this step showed: a tool loaded later
@@ -4235,7 +4387,8 @@ mod tests {
         let result = agent_loop(
             &backend, "gpt-4o-mini", "You are helpful.", &schemas, &[], 0, None, None,
             &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0,
-            app.handle(), true, false, false, 20, 0,
+            // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
+            app.handle(), true, crate::policy::JobGrants { code_exec: false, changes: true }, false, 20, 0,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             false, vec![],
         ).await;
