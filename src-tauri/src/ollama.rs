@@ -1728,6 +1728,222 @@ fn looks_like_continuation(text: &str) -> bool {
     false
 }
 
+// ── Per-call guards (harness item 17) ────────────────────────────────────────────────────────
+// Checked in order before each tool call runs. A guard that refuses a call returns the note the
+// model reads in place of a result; the call is not run. Each records a real failure.
+
+/// A tool call a guard stopped: what the model is told, and what the chat shows of it.
+struct Refusal {
+    note: String,
+    shown: Shown,
+}
+
+/// What the chat shows of a refused call (unchanged from before the guards became a list).
+#[derive(Clone, Copy, PartialEq)]
+enum Shown { CallAndResult, ResultOnly, Nothing }
+
+/// What the guards remember across this run's calls.
+struct CallGuards {
+    // Every tool this RUN may use (harness item 4): what it was given, plus the two meta-tools,
+    // which can only reach tools and skills of this run anyway. Checked against what the run may
+    // use, not what this step showed — per-step selection and discovery hide tools that are still
+    // allowed. Switching a tool off used to only hide it: dispatch ran any built-in by name.
+    run_tools: std::collections::HashSet<String>,
+    // Titles of artifacts already rendered this turn. `create_artifact`'s own result says "It is
+    // DONE — do NOT call create_artifact again", but that is only an instruction and models ignore
+    // it: observed twice in one turn, same title, near-identical narration, so the user got two
+    // copies of the same document stacked in the chat. run_python has an enforced idempotency
+    // guard for exactly this; artifacts had none.
+    emitted_artifact_titles: Vec<String>,
+    // Hashes of run_python code already executed this turn. A stubborn local model sometimes
+    // re-issues the identical script (re-rendering the same chart and doubling the wall time)
+    // even after being told the charts are already shown; we short-circuit the repeat.
+    ran_python_code: std::collections::HashSet<u64>,
+    // Times each tool NAME has been dispatched this run. Catches flailing on ONE tool with
+    // different args each time (e.g. 18× SPARQL query variations) — the signature guard misses
+    // that because the args differ. Past the cap, further calls are refused, not executed.
+    tool_name_counts: HashMap<String, usize>,
+    web_tool_cap: usize,
+}
+
+const TOOL_NAME_CALL_CAP: usize = 8;
+
+type CallGuard = fn(&mut CallGuards, &str, &serde_json::Value) -> Option<Refusal>;
+
+/// Checked before the meta-tools (find_tools, use_skill) are handled.
+const GUARDS_BEFORE_META_TOOLS: &[CallGuard] = &[CallGuards::not_given_to_this_run];
+/// Checked after the meta-tools, so those never count toward a cap.
+const GUARDS_AFTER_META_TOOLS: &[CallGuard] = &[
+    CallGuards::duplicate_artifact,
+    CallGuards::repeated_python_code,
+    CallGuards::tool_called_too_often,
+];
+
+impl CallGuards {
+    fn new(run_tools: std::collections::HashSet<String>, web_tool_cap: usize) -> Self {
+        Self {
+            run_tools, web_tool_cap,
+            emitted_artifact_titles: Vec::new(),
+            ran_python_code: std::collections::HashSet::new(),
+            tool_name_counts: HashMap::new(),
+        }
+    }
+
+    /// The first guard (in `guards`) that refuses this call, if any.
+    fn check(&mut self, guards: &[CallGuard], name: &str, args: &serde_json::Value) -> Option<Refusal> {
+        guards.iter().find_map(|guard| guard(self, name, args))
+    }
+
+    // A tool this run was not given (guessed, or injected by a document or web page) is
+    // refused, however it was asked for. See `run_tools`.
+    fn not_given_to_this_run(&mut self, name: &str, _args: &serde_json::Value) -> Option<Refusal> {
+        if self.run_tools.contains(name) { return None; }
+        Some(Refusal {
+            note: format!("Error: the tool '{name}' is not available in this chat. \
+                Use only the tools you were given."),
+            shown: Shown::CallAndResult,
+        })
+    }
+
+    // Duplicate-artifact guard. A second artifact under a title already rendered this turn
+    // is a re-run or a "refinement", not a new deliverable — refuse it and push the model
+    // to its final answer. Matching on TITLE rather than content is deliberate: the repeat
+    // is rarely byte-identical (the model tweaks a heading or a field as it "improves" it),
+    // so a content hash would miss it, while a genuinely different deliverable in the same
+    // turn gets a different title and still goes through.
+    fn duplicate_artifact(&mut self, name: &str, args: &serde_json::Value) -> Option<Refusal> {
+        if name != "create_artifact" && name != "create_report" { return None; }
+        let title = args.get("title").and_then(|t| t.as_str()).unwrap_or("").trim().to_lowercase();
+        if !title.is_empty() && self.emitted_artifact_titles.iter().any(|t| *t == title) {
+            // The wording has to stop the model DESCRIBING a second artifact as well as
+            // creating one. With a softer note it accepted the refusal, then wrote "Here's
+            // what was created: 1. First … 2. Second (with signature field) …" — narrating
+            // a deliverable the user could not see, which is worse than the duplicate.
+            let note = "[REFUSED: an artifact with this title was already rendered earlier \
+                in this turn and is still displayed. Nothing was created by this call — \
+                there is exactly ONE artifact in this conversation, not two. Do NOT call \
+                create_artifact again, and do NOT describe, list or refer to a second \
+                artifact in your answer: it does not exist and the user cannot see one. \
+                Write your final answer about the single artifact already shown above.]"
+                .to_string();
+            return Some(Refusal { note, shown: Shown::CallAndResult });
+        }
+        if !title.is_empty() { self.emitted_artifact_titles.push(title); }
+        None
+    }
+
+    // Idempotency guard: if the model re-issues run_python with code it already ran this
+    // turn, don't execute it again (it would re-render the same chart and waste time).
+    // Feed back an "already ran" note so the model stops and writes its final answer.
+    fn repeated_python_code(&mut self, name: &str, args: &serde_json::Value) -> Option<Refusal> {
+        if name != "run_python" { return None; }
+        let key = args.get("code").and_then(|c| c.as_str())?.trim();
+        if key.is_empty() { return None; }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(key, &mut h);
+        if self.ran_python_code.insert(std::hash::Hasher::finish(&h)) { return None; }
+        let note = "[This exact code was already run earlier in this turn; its \
+            output and any chart(s) are already displayed to the user above. It \
+            was NOT run again. Do NOT call run_python with this code again — write \
+            your final answer now, describing the chart in words.]".to_string();
+        Some(Refusal { note, shown: Shown::Nothing })
+    }
+
+    // Per-tool-name cap: a tool hammered too many times this run (with any args) is
+    // flailing (e.g. 18 SPARQL query variations). Refuse further calls and push the model
+    // to answer. run_python is exempt (iterative coding is legitimate; it has its own guard).
+    fn tool_called_too_often(&mut self, name: &str, _args: &serde_json::Value) -> Option<Refusal> {
+        if name == "run_python" { return None; }
+        let n = { let c = self.tool_name_counts.entry(name.to_string()).or_insert(0); *c += 1; *c };
+        let cap = match name {
+            "web_search" | "fetch_webpage" => self.web_tool_cap,
+            _ => TOOL_NAME_CALL_CAP,
+        };
+        if n <= cap { return None; }
+        let note = format!("[You have called '{name}' {n} times this turn without \
+            resolving the request. STOP calling it — answer using the results you \
+            already have, or take a clearly different approach.]");
+        Some(Refusal { note, shown: Shown::ResultOnly })
+    }
+}
+
+// ── Turn-level guards (harness item 17) ──────────────────────────────────────────────────────
+
+// Turn-level runaway guards. The per-tool caps above miss a model that *rotates* among tools
+// (web_search→fetch→query→run_python…), keeping each under its cap while the turn total and
+// wall-clock climb unbounded (observed: 30 calls / 13 min, and a 65-min map spiral). These
+// bound the WHOLE turn regardless of which tools are used.
+const GLOBAL_TOOL_CALL_CAP: usize = 30; // total tool dispatches across ALL tools this turn (raised from 15 for OSINT deep-dives, which fan out across many sources)
+// ~30 min. The global tool cap (15) is the primary runaway guard; this wall is a backstop. It's
+// generous because a legit image deck can spend minutes generating several photoreal images
+// (each ~90s) before building the slides — a tighter wall would cut that off mid-workflow.
+// Raised from 600s: a large-result analysis (e.g. judging ~45 TED tenders from their
+// descriptions on a local 27B model) legitimately needs 10-20 min of generation AFTER its last
+// tool call. At 600s such runs were killed mid-sentence, having already decided what to publish
+// but never emitting the calls to do it — the wall cannot distinguish a spiral from slow work,
+// so it must sit above the slowest legitimate job, leaving the tool cap to catch real runaways.
+const TURN_WALL_BUDGET_SECS: u64 = 1800;
+// Once a deliverable artifact (a map/chart/HTML) has been produced, only a little cleanup is
+// allowed before we force the final answer — otherwise the model "refines" it for many minutes
+// (observed: create_artifact, then 3 more run_python calls, still looping at 65 min).
+const POST_ARTIFACT_TOOL_BUDGET: usize = 2;
+
+/// What this turn has spent, for the runaway guards checked at the top of each step.
+#[derive(Default)]
+struct TurnBudget {
+    total_tool_calls: usize,
+    artifact_emitted: bool,
+    post_artifact_tool_calls: usize,
+}
+
+impl TurnBudget {
+    // Count every dispatched call toward the turn-level budgets (checked at the next step's
+    // top). Calls made after a deliverable artifact also count against the tighter post-
+    // artifact budget so the model doesn't endlessly "refine" a map/chart it already produced.
+    fn count_call(&mut self) {
+        self.total_tool_calls += 1;
+        if self.artifact_emitted { self.post_artifact_tool_calls += 1; }
+    }
+
+    /// Which limit this turn has reached, if any. The verification pass (once started) gets a
+    /// small reserved allowance on top of the normal caps, so a run that already spent its budget
+    /// can still afford to re-read and confirm.
+    fn spent(&self, verifying: bool, elapsed_secs: u64) -> Option<&'static str> {
+        let tool_cap = if verifying { GLOBAL_TOOL_CALL_CAP + 3 } else { GLOBAL_TOOL_CALL_CAP };
+        let time_cap = if verifying { TURN_WALL_BUDGET_SECS + 90 } else { TURN_WALL_BUDGET_SECS };
+        if self.total_tool_calls >= tool_cap { Some("tool calls") }
+        else if elapsed_secs >= time_cap { Some("time") }
+        else if self.artifact_emitted && self.post_artifact_tool_calls > POST_ARTIFACT_TOOL_BUDGET {
+            Some("tool calls after the artifact")
+        } else { None }
+    }
+}
+
+/// Loop breaker: has this exact tool-call set been issued before — consecutively OR just
+/// repeatedly this run? Either way the model is stuck.
+#[derive(Default)]
+struct RepeatedCalls {
+    // Signature of the previous step's tool-call set + how many times in a row it's
+    // repeated. A model stuck re-issuing the same calls (common with reasoning off) is nudged then
+    // force-answered instead of spinning to max_steps.
+    last_tool_sig: u64,
+    tool_sig_repeats: usize,
+    // Total times each tool-call signature has occurred this run — catches a model that re-issues
+    // the same call repeatedly but NON-consecutively (interspersed with others), which the
+    // consecutive counter misses (e.g. geocode, details, geocode, details, geocode…).
+    sig_counts: HashMap<u64, usize>,
+}
+
+impl RepeatedCalls {
+    /// Record a step's tool-call set. `severity` unifies both counts: 2 = first intervention
+    /// (nudge), >2 = force an answer and end.
+    fn record(&mut self, sig: u64) -> usize {
+        if sig == self.last_tool_sig { self.tool_sig_repeats += 1; } else { self.last_tool_sig = sig; self.tool_sig_repeats = 0; }
+        let total = { let c = self.sig_counts.entry(sig).or_insert(0); *c += 1; *c };
+        self.tool_sig_repeats.max(total.saturating_sub(1))
+    }
+}
+
 /// What an agent run is asked to do and with what (harness item 17: was 25 separate arguments).
 /// `AgentSetup::basic` gives the defaults; set the fields that differ.
 pub struct AgentSetup<'a> {
@@ -1908,10 +2124,6 @@ pub async fn agent_loop<R: tauri::Runtime>(
         lru.retain(|n| n != name);
         lru.push(name.to_string());
     }
-    // Hashes of run_python code already executed this turn. A stubborn local model sometimes
-    // re-issues the identical script (re-rendering the same chart and doubling the wall time)
-    // even after being told the charts are already shown; we short-circuit the repeat.
-    let mut ran_python_code: std::collections::HashSet<u64> = std::collections::HashSet::new();
     // Per-run cache of successful remote reads (OpenAPI GET, SPARQL query), keyed by tool + args.
     // Local models often re-issue an identical lookup a few steps later; serve it from here instead
     // of re-hitting the API (latency, rate limits). Cleared by any OpenAPI write, so a read after
@@ -1920,51 +2132,12 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Whether run_python has executed yet this turn — drives the one-time /work workspace reset so
     // files persist across calls within a turn (but not across turns).
     let mut python_started = false;
-    // Loop breaker: signature of the previous step's tool-call set + how many times in a row it's
-    // repeated. A model stuck re-issuing the same calls (common with reasoning off) is nudged then
-    // force-answered instead of spinning to max_steps.
-    let mut last_tool_sig: u64 = 0;
-    let mut tool_sig_repeats: usize = 0;
-    // Total times each tool-call signature has occurred this run — catches a model that re-issues
-    // the same call repeatedly but NON-consecutively (interspersed with others), which the
-    // consecutive counter misses (e.g. geocode, details, geocode, details, geocode…).
-    let mut sig_counts: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-    // Times each tool NAME has been dispatched this run. Catches flailing on ONE tool with
-    // different args each time (e.g. 18× SPARQL query variations) — the signature guard misses
-    // that because the args differ. Past the cap, further calls are refused, not executed.
-    let mut tool_name_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    const TOOL_NAME_CALL_CAP: usize = 8;
+    let mut repeats = RepeatedCalls::default();
     // Web tools flail more readily (endless search/scrape variations), so they get their own
     // per-name cap. Default 10; a profile can raise it (web_tool_cap) for heavy fetching.
     const DEFAULT_WEB_TOOL_CALL_CAP: usize = 10;
     let web_tool_cap = if web_tool_cap > 0 { web_tool_cap } else { DEFAULT_WEB_TOOL_CALL_CAP };
-    // Turn-level runaway guards. The per-tool caps above miss a model that *rotates* among tools
-    // (web_search→fetch→query→run_python…), keeping each under its cap while the turn total and
-    // wall-clock climb unbounded (observed: 30 calls / 13 min, and a 65-min map spiral). These
-    // bound the WHOLE turn regardless of which tools are used.
-    const GLOBAL_TOOL_CALL_CAP: usize = 30; // total tool dispatches across ALL tools this turn (raised from 15 for OSINT deep-dives, which fan out across many sources)
-    // ~30 min. The global tool cap (15) is the primary runaway guard; this wall is a backstop. It's
-    // generous because a legit image deck can spend minutes generating several photoreal images
-    // (each ~90s) before building the slides — a tighter wall would cut that off mid-workflow.
-    // Raised from 600s: a large-result analysis (e.g. judging ~45 TED tenders from their
-    // descriptions on a local 27B model) legitimately needs 10-20 min of generation AFTER its last
-    // tool call. At 600s such runs were killed mid-sentence, having already decided what to publish
-    // but never emitting the calls to do it — the wall cannot distinguish a spiral from slow work,
-    // so it must sit above the slowest legitimate job, leaving the tool cap to catch real runaways.
-    const TURN_WALL_BUDGET_SECS: u64 = 1800;
-    // Once a deliverable artifact (a map/chart/HTML) has been produced, only a little cleanup is
-    // allowed before we force the final answer — otherwise the model "refines" it for many minutes
-    // (observed: create_artifact, then 3 more run_python calls, still looping at 65 min).
-    const POST_ARTIFACT_TOOL_BUDGET: usize = 2;
-    let mut total_tool_calls: usize = 0;
-    let mut artifact_emitted = false;
-    // Titles of artifacts already rendered this turn. `create_artifact`'s own result says "It is
-    // DONE — do NOT call create_artifact again", but that is only an instruction and models ignore
-    // it: observed twice in one turn, same title, near-identical narration, so the user got two
-    // copies of the same document stacked in the chat. run_python has an enforced idempotency
-    // guard for exactly this; artifacts had none.
-    let mut emitted_artifact_titles: Vec<String> = Vec::new();
-    let mut post_artifact_tool_calls: usize = 0;
+    let mut budget = TurnBudget::default();
     // Discovery mode: names of external tools the model has loaded this run via `find_tools`.
     // Discovery mode: tools the model has loaded via `find_tools`, oldest first. A Vec rather than
     // a set because the order IS the eviction policy: the set only ever grew, so six find_tools
@@ -1986,15 +2159,13 @@ pub async fn agent_loop<R: tauri::Runtime>(
     let discoverable_total: usize = tool_groups.iter().map(|g| g.tools.len()).sum();
     // Who answers approval prompts for this run's calls: the user, or (!shows_progress = a job) nobody.
     let asker = mode.asker();
-    // Every tool this RUN may use (harness item 4): what it was given, plus the two meta-tools,
-    // which can only reach tools and skills of this run anyway. Checked against what the run may
-    // use, not what this step showed — per-step selection and discovery hide tools that are still
-    // allowed. Switching a tool off used to only hide it: dispatch ran any built-in by name.
-    let run_tools: std::collections::HashSet<&str> = always_tools.iter()
+    // Per-call guards, checked before each tool call runs (see `CallGuards`). The run may use
+    // what it was given, plus the two meta-tools.
+    let mut guards = CallGuards::new(always_tools.iter()
         .chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
-        .map(|t| t.function.name.as_str())
-        .chain(["find_tools", "use_skill"])
-        .collect();
+        .map(|t| t.function.name.clone())
+        .chain(["find_tools".to_string(), "use_skill".to_string()])
+        .collect(), web_tool_cap);
     // Discovery mode is only meaningful once there are more tools than we'd send wholesale.
     let discover_active = discover_tools && discoverable_total > SELECTION_THRESHOLD;
     // In discovery mode the model must be told specialized tools are loaded on demand.
@@ -2059,15 +2230,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // local model can't burn 10-60 minutes. Mirrors the severity-based force-answer path below.
         // The verification pass (once started) gets a small reserved allowance on top of the normal
         // caps, so a run that already spent its budget can still afford to re-read and confirm.
-        let tool_cap = if verified { GLOBAL_TOOL_CALL_CAP + 3 } else { GLOBAL_TOOL_CALL_CAP };
-        let time_cap = if verified { TURN_WALL_BUDGET_SECS + 90 } else { TURN_WALL_BUDGET_SECS };
-        let over_budget = total_tool_calls >= tool_cap
-            || run_start.elapsed().as_secs() >= time_cap
-            || (artifact_emitted && post_artifact_tool_calls > POST_ARTIFACT_TOOL_BUDGET);
-        if over_budget {
-            let limit = if total_tool_calls >= tool_cap { "tool calls" }
-                else if run_start.elapsed().as_secs() >= time_cap { "time" }
-                else { "tool calls after the artifact" };
+        if let Some(limit) = budget.spent(verified, run_start.elapsed().as_secs()) {
             if shows_progress {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
@@ -2415,10 +2578,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // Loop breaker: has this exact tool-call set been issued before — consecutively OR just
         // repeatedly this run? Either way the model is stuck. `severity` unifies both: 2 = first
         // intervention (nudge), >2 = force an answer and end.
-        let sig = tool_call_signature(&tool_calls);
-        if sig == last_tool_sig { tool_sig_repeats += 1; } else { last_tool_sig = sig; tool_sig_repeats = 0; }
-        let total = { let c = sig_counts.entry(sig).or_insert(0); *c += 1; *c };
-        let severity = tool_sig_repeats.max(total.saturating_sub(1));
+        let severity = repeats.record(tool_call_signature(&tool_calls));
         if severity >= 2 {
             // Drop the un-executed repeat we just appended so history isn't left with a dangling
             // assistant(tool_calls) that has no matching results.
@@ -2455,28 +2615,28 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let name = &call.function.name;
             let args = &call.function.arguments;
             let pretty_args = serde_json::to_string_pretty(args).unwrap_or_default();
-            // Count every dispatched call toward the turn-level budgets (checked at the next step's
-            // top). Calls made after a deliverable artifact also count against the tighter post-
-            // artifact budget so the model doesn't endlessly "refine" a map/chart it already produced.
-            total_tool_calls += 1;
-            if artifact_emitted { post_artifact_tool_calls += 1; }
+            // Counted before any guard refuses it (see `TurnBudget::count_call`).
+            budget.count_call();
 
-            // A tool this run was not given (guessed, or injected by a document or web page) is
-            // refused, however it was asked for. See `run_tools`.
-            if !run_tools.contains(name.as_str()) {
-                let result = format!("Error: the tool '{name}' is not available in this chat. \
-                    Use only the tools you were given.");
+            // A refused call is not run: the model reads the guard's note as the call's result.
+            let refuse = |r: Refusal| {
                 if shows_progress {
-                    let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
-                    let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
-                        name: name.clone(), image_note: None, result: result.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
+                    if r.shown == Shown::CallAndResult {
+                        let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
+                    }
+                    if r.shown != Shown::Nothing {
+                        let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
+                            name: name.clone(), image_note: None, result: r.note.clone(), full_result: String::new(),
+                            full_truncated: false, ui: None, images: Vec::new(), artifact: None });
+                    }
                 }
                 conversation.lock().unwrap().push(WireMessage {
-                    role: "tool".into(), content: Some(result),
+                    role: "tool".into(), content: Some(r.note),
                     tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None,
                 });
-                continue;
-            }
+            };
+
+            if let Some(r) = guards.check(GUARDS_BEFORE_META_TOOLS, name, args) { refuse(r); continue; }
 
             // Discovery meta-tool: load specialized tools matching the query so they become
             // callable next step. Handled here (not dispatch_tool) because it mutates the per-run
@@ -2548,89 +2708,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 continue;
             }
 
-            // Duplicate-artifact guard. A second artifact under a title already rendered this turn
-            // is a re-run or a "refinement", not a new deliverable — refuse it and push the model
-            // to its final answer. Matching on TITLE rather than content is deliberate: the repeat
-            // is rarely byte-identical (the model tweaks a heading or a field as it "improves" it),
-            // so a content hash would miss it, while a genuinely different deliverable in the same
-            // turn gets a different title and still goes through.
-            if name == "create_artifact" || name == "create_report" {
-                let title = args.get("title").and_then(|t| t.as_str()).unwrap_or("").trim().to_lowercase();
-                if !title.is_empty() && emitted_artifact_titles.iter().any(|t| *t == title) {
-                    // The wording has to stop the model DESCRIBING a second artifact as well as
-                    // creating one. With a softer note it accepted the refusal, then wrote "Here's
-                    // what was created: 1. First … 2. Second (with signature field) …" — narrating
-                    // a deliverable the user could not see, which is worse than the duplicate.
-                    let note = "[REFUSED: an artifact with this title was already rendered earlier \
-                        in this turn and is still displayed. Nothing was created by this call — \
-                        there is exactly ONE artifact in this conversation, not two. Do NOT call \
-                        create_artifact again, and do NOT describe, list or refer to a second \
-                        artifact in your answer: it does not exist and the user cannot see one. \
-                        Write your final answer about the single artifact already shown above.]"
-                        .to_string();
-                    if shows_progress {
-                        let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
-                        let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
-                            name: name.clone(), image_note: None, result: note.clone(), full_result: String::new(),
-                            full_truncated: false, ui: None, images: Vec::new(), artifact: None });
-                    }
-                    conversation.lock().unwrap().push(WireMessage {
-                        role: "tool".into(), content: Some(note),
-                        tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None,
-                    });
-                    continue;
-                }
-                if !title.is_empty() { emitted_artifact_titles.push(title); }
-            }
-
-            // Idempotency guard: if the model re-issues run_python with code it already ran this
-            // turn, don't execute it again (it would re-render the same chart and waste time).
-            // Feed back an "already ran" note so the model stops and writes its final answer.
-            if name == "run_python" {
-                if let Some(code) = args.get("code").and_then(|c| c.as_str()) {
-                    let key = code.trim();
-                    if !key.is_empty() {
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        std::hash::Hash::hash(key, &mut h);
-                        if !ran_python_code.insert(std::hash::Hasher::finish(&h)) {
-                            let note = "[This exact code was already run earlier in this turn; its \
-                                output and any chart(s) are already displayed to the user above. It \
-                                was NOT run again. Do NOT call run_python with this code again — write \
-                                your final answer now, describing the chart in words.]".to_string();
-                            conversation.lock().unwrap().push(WireMessage {
-                                role: "tool".into(), content: Some(note),
-                                tool_calls: None, tool_call_id: None,
-                                name: Some(name.clone()), images: None,
-                            });
-                            continue;
-                        }
-                    }
-                }
-            }
-
-            // Per-tool-name cap: a tool hammered too many times this run (with any args) is
-            // flailing (e.g. 18 SPARQL query variations). Refuse further calls and push the model
-            // to answer. run_python is exempt (iterative coding is legitimate; it has its own guard).
-            if name != "run_python" {
-                let n = { let c = tool_name_counts.entry(name.clone()).or_insert(0); *c += 1; *c };
-                let cap = match name.as_str() {
-                    "web_search" | "fetch_webpage" => web_tool_cap,
-                    _ => TOOL_NAME_CALL_CAP,
-                };
-                if n > cap {
-                    let note = format!("[You have called '{name}' {n} times this turn without \
-                        resolving the request. STOP calling it — answer using the results you \
-                        already have, or take a clearly different approach.]");
-                    if shows_progress {
-                        let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
-                            name: name.clone(), image_note: None, result: note.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
-                    }
-                    conversation.lock().unwrap().push(WireMessage {
-                        role: "tool".into(), content: Some(note),
-                        tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None });
-                    continue;
-                }
-            }
+            if let Some(r) = guards.check(GUARDS_AFTER_META_TOOLS, name, args) { refuse(r); continue; }
 
             if shows_progress {
                 let _ = app.emit("agent-tool-call", ToolCallEvent {
@@ -2732,7 +2810,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let had_media = ui.is_some() || !images.is_empty() || artifact.is_some();
             // A deliverable artifact was produced — arm the post-artifact budget so the model wraps
             // up soon instead of looping on further "refinements" (see POST_ARTIFACT_TOOL_BUDGET).
-            if artifact.is_some() { artifact_emitted = true; }
+            if artifact.is_some() { budget.artifact_emitted = true; }
             // Server id of any MCP-app UI this call produced — used to pause below for approval.
             let ui_server = ui.as_ref().map(|u| u.server_id.clone());
             if shows_progress {
@@ -5439,11 +5517,87 @@ mod tests {
 
     // ── Duplicate artifacts ───────────────────────────────────────────────────
 
-    /// The matching rule from `agent_loop`'s duplicate-artifact guard, isolated so the policy is
-    /// testable without standing up a run: a title already rendered this turn is a repeat.
+    /// `agent_loop`'s duplicate-artifact guard, run on its own: a title already rendered this
+    /// turn is a repeat.
     fn artifact_is_duplicate(seen: &[String], title: &str) -> bool {
-        let t = title.trim().to_lowercase();
-        !t.is_empty() && seen.iter().any(|s| *s == t)
+        let mut guards = CallGuards::new(Default::default(), 10);
+        guards.emitted_artifact_titles = seen.to_vec();
+        guards.duplicate_artifact("create_artifact", &serde_json::json!({ "title": title })).is_some()
+    }
+
+    #[test]
+    fn the_turn_budget_names_the_limit_reached() {
+        let mut b = TurnBudget::default();
+        assert_eq!(b.spent(false, 0), None);
+        assert_eq!(b.spent(false, TURN_WALL_BUDGET_SECS), Some("time"));
+        assert_eq!(b.spent(true, TURN_WALL_BUDGET_SECS), None, "verifying gets 90s more");
+        b.artifact_emitted = true;
+        for _ in 0..POST_ARTIFACT_TOOL_BUDGET { b.count_call(); }
+        assert_eq!(b.spent(false, 0), None, "a little cleanup after the artifact is allowed");
+        b.count_call();
+        assert_eq!(b.spent(false, 0), Some("tool calls after the artifact"));
+        let mut b = TurnBudget::default();
+        for _ in 0..GLOBAL_TOOL_CALL_CAP { b.count_call(); }
+        assert_eq!(b.spent(false, 0), Some("tool calls"));
+        assert_eq!(b.spent(true, 0), None, "verifying gets 3 more calls");
+    }
+
+    #[test]
+    fn repeated_tool_calls_are_caught_in_a_row_and_apart() {
+        let mut r = RepeatedCalls::default();
+        assert_eq!([r.record(1), r.record(1), r.record(1)], [0, 1, 2], "third in a row: nudge");
+        let mut r = RepeatedCalls::default();
+        let seen: Vec<usize> = [1, 2, 1, 2, 1].iter().map(|s| r.record(*s)).collect();
+        assert_eq!(seen, [0, 0, 1, 1, 2], "the same call again and again, interleaved, is caught too");
+    }
+
+    #[test]
+    fn a_report_with_the_same_title_as_an_artifact_is_refused_and_shown() {
+        let mut guards = CallGuards::new(Default::default(), 10);
+        let first = serde_json::json!({ "title": "Sales" });
+        assert!(guards.check(GUARDS_AFTER_META_TOOLS, "create_artifact", &first).is_none());
+        let again = guards.check(GUARDS_AFTER_META_TOOLS, "create_report", &first).expect("refused");
+        assert!(again.note.starts_with("[REFUSED: an artifact with this title"));
+        assert!(again.shown == Shown::CallAndResult);
+    }
+
+    #[test]
+    fn the_same_python_code_twice_in_a_turn_runs_once() {
+        let mut guards = CallGuards::new(Default::default(), 10);
+        let code = |c: &str| serde_json::json!({ "code": c });
+        assert!(guards.check(GUARDS_AFTER_META_TOOLS, "run_python", &code("plot()")).is_none());
+        let again = guards.check(GUARDS_AFTER_META_TOOLS, "run_python", &code("  plot()\n")).expect("refused");
+        assert!(again.note.contains("was NOT run again"));
+        assert!(again.shown == Shown::Nothing, "a repeated script was never shown in the chat");
+        assert!(guards.check(GUARDS_AFTER_META_TOOLS, "run_python", &code("plot(2)")).is_none(),
+            "different code still runs");
+    }
+
+    #[test]
+    fn a_tool_is_refused_after_its_cap_and_web_tools_use_their_own_cap() {
+        let mut guards = CallGuards::new(Default::default(), 3);
+        let none = serde_json::json!({});
+        for _ in 0..TOOL_NAME_CALL_CAP {
+            assert!(guards.check(GUARDS_AFTER_META_TOOLS, "sparql_query", &none).is_none());
+        }
+        let over = guards.check(GUARDS_AFTER_META_TOOLS, "sparql_query", &none).expect("refused");
+        assert!(over.note.contains(&format!("'sparql_query' {} times this turn", TOOL_NAME_CALL_CAP + 1)));
+        assert!(over.shown == Shown::ResultOnly);
+        for _ in 0..3 { assert!(guards.check(GUARDS_AFTER_META_TOOLS, "web_search", &none).is_none()); }
+        assert!(guards.check(GUARDS_AFTER_META_TOOLS, "web_search", &none).is_some(), "the web cap is 3 here");
+        for i in 0..20 {
+            assert!(guards.check(GUARDS_AFTER_META_TOOLS, "run_python", &serde_json::json!({ "code": format!("x = {i}") })).is_none(),
+                "run_python has no name cap");
+        }
+    }
+
+    #[test]
+    fn the_meta_tools_are_checked_only_by_the_first_guard_list() {
+        let mut guards = CallGuards::new(["find_tools".to_string()].into_iter().collect(), 10);
+        let none = serde_json::json!({});
+        assert!(guards.check(GUARDS_BEFORE_META_TOOLS, "find_tools", &none).is_none());
+        assert!(guards.check(GUARDS_BEFORE_META_TOOLS, "delete_file", &none).is_some(), "not given to this run");
+        assert!(guards.tool_name_counts.is_empty(), "the first list counts nothing toward a cap");
     }
 
     #[test]
