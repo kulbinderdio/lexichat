@@ -114,6 +114,55 @@ pub(crate) async fn scripted_ollama(replies: Vec<String>) -> wiremock::MockServe
     server
 }
 
+/// A fake Ollama that answers with `replies` in order, then starts one more reply and stalls: it
+/// sends the headers and a first token, then nothing, holding the connection open — a model still
+/// generating. For testing that Stop lands mid-stream. Returns the base URL and a request counter.
+pub(crate) async fn scripted_ollama_then_stall(replies: Vec<String>) -> (String, Arc<AtomicUsize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let reply = replies.get(n).cloned();
+            tokio::spawn(async move {
+                // Read the request head and body (Content-Length) before answering.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let Ok(k) = sock.read(&mut chunk).await else { return };
+                    if k == 0 { return; }
+                    buf.extend_from_slice(&chunk[..k]);
+                    if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..end]).to_lowercase();
+                        let len = head.lines().find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if buf.len() >= end + 4 + len { break; }
+                    }
+                }
+                match reply {
+                    Some(body) => {
+                        let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\n\
+                            content-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                    }
+                    None => {
+                        let line = "{\"message\":{\"role\":\"assistant\",\"content\":\"Partial\"},\"done\":false}\n";
+                        let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\n\
+                            transfer-encoding: chunked\r\n\r\n{:x}\r\n{line}\r\n", line.len()).as_bytes()).await;
+                        // Hold the connection open until the client goes away.
+                        let mut sink = [0u8; 64];
+                        while let Ok(k) = sock.read(&mut sink).await { if k == 0 { break; } }
+                    }
+                }
+            });
+        }
+    });
+    (url, count)
+}
+
 // ── App ───────────────────────────────────────────────────────────────────────
 
 /// A mock Tauri app with a fresh `AppState`. Call after `TempDataDir::new()`, since the state

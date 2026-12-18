@@ -1361,6 +1361,17 @@ const EMPTY_RUN_MESSAGE: &str = "The model returned an empty response — it did
     Try: rephrasing it as a single, self-contained request; turning Reasoning on; or using a more \
     capable model.";
 
+/// The forced final answer runs after the turn's limits are spent, so it gets at least this long
+/// of its own; Stop still ends it at once.
+const FINAL_ANSWER_GRACE_SECS: u64 = 120;
+
+/// Returns true when Stop cut the answer short.
+///
+/// Harness item 11: the answer used to be streamed to the screen and thrown away, so on the next
+/// message the model didn't know what it had told the user. It also skipped context trimming and
+/// ignored Stop and the deadline. It now goes through the same trimming, Stop and deadline path as
+/// a normal step, and the answer is saved to the conversation.
+#[allow(clippy::too_many_arguments)]
 async fn ensure_final_answer<R: tauri::Runtime>(
     backend: &Backend,
     model: &str,
@@ -1369,7 +1380,9 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     options: Option<&ChatOptions>,
     keep_alive: Option<&str>,
     app: &AppHandle<R>,
-) {
+    cancel: &std::sync::atomic::AtomicBool,
+    turn_deadline: std::time::Instant,
+) -> bool {
     {
         let mut conv = conversation.lock().unwrap();
         conv.push(WireMessage {
@@ -1383,7 +1396,7 @@ async fn ensure_final_answer<R: tauri::Runtime>(
             tool_calls: None, tool_call_id: None, name: None, images: None,
         });
     }
-    let wire = {
+    let mut wire = {
         let conv = conversation.lock().unwrap();
         let mut w = vec![WireMessage {
             role: "system".into(),
@@ -1395,15 +1408,39 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     };
     // No tools this turn — we want prose, not another tool call.
     let no_tools: Vec<ToolSchema> = Vec::new();
-    let streamed = match stream_chat(backend, model, &wire, &no_tools, options, keep_alive, app, false, None, None).await {
-        Ok((text, _, _)) => !text.trim().is_empty(),
-        Err(_) => false,
-    };
-    if !streamed {
-        let _ = app.emit("agent-token", TokenEvent {
-            delta: "I completed the steps but couldn't produce a written summary this time — the model returned no final text. Please try again, or switch to a more capable model (e.g. qwen3).".into(),
-        });
+    // The same trimming as a normal step: by now the run is at its longest.
+    if let Some(o) = options {
+        if let Some(ctx) = o.num_ctx { fit_wire_to_context(&mut wire, &no_tools, ctx, o.num_predict); }
     }
+    let deadline = turn_deadline.max(std::time::Instant::now()
+        + std::time::Duration::from_secs(FINAL_ANSWER_GRACE_SECS));
+    let text = match stream_chat(backend, model, &wire, &no_tools, options, keep_alive, app, false,
+                                 Some(cancel), Some(deadline)).await {
+        Ok((text, _, _)) => text,
+        Err(_) => String::new(),
+    };
+    let stopped = cancel.load(std::sync::atomic::Ordering::SeqCst);
+    let said = if !text.trim().is_empty() {
+        Some(text)
+    } else if stopped {
+        None
+    } else {
+        let fallback = "I completed the steps but couldn't produce a written summary this time — the model returned no final text. Please try again, or switch to a more capable model (e.g. qwen3).";
+        let _ = app.emit("agent-token", TokenEvent { delta: fallback.into() });
+        Some(fallback.to_string())
+    };
+    // Save what the user was shown, so the next message's history has it. The request above is a
+    // user message, so the history stays user → assistant (valid for strict servers). If Stop came
+    // before anything was said, take the request back out rather than leave it unanswered.
+    let mut conv = conversation.lock().unwrap();
+    match said {
+        Some(t) => conv.push(WireMessage {
+            role: "assistant".into(), content: Some(t),
+            tool_calls: None, tool_call_id: None, name: None, images: None,
+        }),
+        None => { conv.pop(); }
+    }
+    stopped
 }
 
 /// Rough token count for a string, without a tokenizer.
@@ -1860,11 +1897,20 @@ pub async fn agent_loop<R: tauri::Runtime>(
     let mut cut_short: Option<RunOutcome> = None;
     let mut refused: Option<String> = None;
     let finish = |cut_short: &Option<RunOutcome>, refused: &Option<String>| -> RunOutcome {
+        if cancel.load(Ordering::SeqCst) { return RunOutcome::Cancelled; }
         cut_short.clone()
             .or_else(|| refused.clone().map(|reason| RunOutcome::Blocked { reason }))
             .unwrap_or(RunOutcome::Completed)
     };
-    for step in 0..max_steps {
+    // The turn's wall-clock deadline, also given to the forced final answer (harness item 11).
+    let turn_deadline = run_start + std::time::Duration::from_secs(TURN_WALL_BUDGET_SECS);
+    // Steps held back for the verification pass, as its call and time allowances already are
+    // (harness item 11): a good answer on the last step used to start verification and then end
+    // on the step-limit error. Only usable once verification has started.
+    const VERIFY_EXTRA_STEPS: usize = 3;
+    let stopped = || cancel.load(Ordering::SeqCst);
+    for step in 0..max_steps.saturating_add(VERIFY_EXTRA_STEPS) {
+        if step >= max_steps && !verified { break; }
         // Stop requested — end the run cleanly before doing any more work.
         if cancel.load(Ordering::SeqCst) {
             if !silent {
@@ -1891,11 +1937,12 @@ pub async fn agent_loop<R: tauri::Runtime>(
             if !silent {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
-                        options.as_ref(), keep_alive.as_deref(), app).await;
+                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
                 }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
+            if stopped() { return Ok(RunOutcome::Cancelled); }
             return Ok(RunOutcome::OutOfBudget { limit: limit.into() });
         }
         let step_start = std::time::Instant::now();
@@ -2193,6 +2240,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
             // ensure_final_answer salvage below, which runs without tools.
             if should_verify(silent, verify_before_done, verified, any_tool_ran) {
                 verified = true;
+                // Verification must re-read the sources, not the answers it is checking (item 11).
+                read_cache.clear();
                 let _ = app.emit("agent-status", serde_json::json!({ "phase": "Verifying…" }));
                 conversation.lock().unwrap().push(WireMessage {
                     role: "user".into(),
@@ -2210,7 +2259,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 if !streamed_text {
                     if any_tool_ran {
                         ensure_final_answer(backend, model, system_prompt, conversation,
-                            options.as_ref(), keep_alive.as_deref(), app).await;
+                            options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
                     } else {
                         let _ = app.emit("agent-token", TokenEvent { delta: EMPTY_RUN_MESSAGE.into() });
                     }
@@ -2255,11 +2304,12 @@ pub async fn agent_loop<R: tauri::Runtime>(
             if !silent {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt, conversation,
-                        options.as_ref(), keep_alive.as_deref(), app).await;
+                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
                 }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
+            if stopped() { return Ok(RunOutcome::Cancelled); }
             return Ok(RunOutcome::Blocked { reason: "the model kept repeating the same tool call".into() });
         }
 
@@ -2632,7 +2682,12 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // so the user gets the report rather than a blank window.
         if !streamed_text {
             ensure_final_answer(backend, model, system_prompt, conversation,
-                options.as_ref(), keep_alive.as_deref(), app).await;
+                options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), turn_deadline).await;
+        }
+        if stopped() {
+            let _ = app.emit("agent-done", DoneEvent { error: None });
+            emit_run_done(None);
+            return Ok(RunOutcome::Cancelled);
         }
         let _ = app.emit("agent-done", DoneEvent { error: Some(msg.clone()) });
         emit_run_done(Some(msg));
@@ -3735,6 +3790,136 @@ mod tests {
 
         let scripts: Vec<&str> = seen.iter().filter_map(|r| r.code.as_deref()).collect();
         assert_eq!(scripts, vec!["print(1)", "import os; os.remove('x')"], "each script asks on its own");
+    }
+
+    // ── Verification and final answers (harness item 11) ──────────────────────
+
+    /// An interactive run (not a job) on an existing conversation.
+    #[allow(clippy::too_many_arguments)]
+    async fn chat_run(
+        model_url: &str, conversation: &Mutex<Vec<WireMessage>>, groups: Vec<ToolGroup>,
+        specs: Vec<RegisteredSpec>, verify: bool, max_steps: usize,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        app: &tauri::App<tauri::test::MockRuntime>,
+    ) -> anyhow::Result<RunOutcome> {
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        agent_loop(
+            &Backend::ollama(model_url.to_string()), "m", "sys", &[], &groups, 0, None, None,
+            conversation, specs, vec![], &mcp, vec![], vec![],
+            10, 0, app.handle(), false, false, verify, max_steps, 0, cancel, false, vec![],
+        ).await
+    }
+
+    fn no_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    #[tokio::test]
+    async fn a_forced_final_answer_is_in_the_history_sent_with_the_next_message() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({})),
+            test_rig::ollama_text("FORCED-ANSWER: it is nine o'clock."),
+            test_rig::ollama_text("Tomorrow is Saturday."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("What time is it?");
+        let groups = vec![builtin_group(&["get_current_datetime"])];
+        // One step: the tool call uses it up, so the run forces a written answer.
+        chat_run(&model.uri(), &conversation, groups.clone(), vec![], false, 1, no_cancel(), &app).await.unwrap();
+
+        conversation.lock().unwrap().push(WireMessage { role: "user".into(),
+            content: Some("And what day is tomorrow?".into()), tool_calls: None, tool_call_id: None, name: None, images: None });
+        chat_run(&model.uri(), &conversation, groups, vec![], false, 1, no_cancel(), &app).await.unwrap();
+
+        let reqs = model.received_requests().await.unwrap();
+        let next: serde_json::Value = serde_json::from_slice(&reqs.last().unwrap().body).unwrap();
+        let msgs = next["messages"].as_array().unwrap();
+        assert!(msgs.iter().any(|m| m["role"] == "assistant"
+                && m["content"].as_str().unwrap_or("").contains("FORCED-ANSWER")),
+            "the model must see what it told the user: {msgs:#?}");
+        // Still valid history for strict servers: no assistant message sits between a tool call
+        // and its result, and roles after the tool result alternate user/assistant.
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert!(!roles.windows(2).any(|w| w == ["assistant", "assistant"]), "{roles:?}");
+    }
+
+    #[tokio::test]
+    async fn verification_fetches_fresh_data_instead_of_the_cached_response() {
+        use crate::test_rig;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _data = test_rig::TempDataDir::new();
+        let api = MockServer::start().await;
+        Mock::given(method("GET")).and(path("/stock"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"in_stock\": 3}"))
+            .mount(&api).await;
+        let spec_json = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Shop", "version": "1" },
+            "paths": { "/stock": { "get": { "operationId": "get_stock" } } } }).to_string();
+        let tools = crate::openapi::parse_spec("Shop", &api.uri(), &spec_json).unwrap();
+        let get = tools[0].name.clone();
+        let schemas: Vec<ToolSchema> = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
+        let spec = RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: api.uri(),
+            auth: Default::default(), tools, response_exclude: vec![] };
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call(&get, serde_json::json!({})),
+            test_rig::ollama_text("There are 3 in stock."),
+            // The verification pass re-reads the same thing.
+            test_rig::ollama_tool_call(&get, serde_json::json!({})),
+            test_rig::ollama_text("Confirmed: 3 in stock."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("How many are in stock?");
+        let r = chat_run(&model.uri(), &conversation,
+            vec![ToolGroup { label: "Shop".into(), description: "Shop".into(), tools: schemas }],
+            vec![spec], true, 10, no_cancel(), &app).await.unwrap();
+        assert_eq!(r, RunOutcome::Completed);
+        assert_eq!(api.received_requests().await.unwrap().len(), 2,
+            "verification must re-read the source, not the cached first answer");
+    }
+
+    #[tokio::test]
+    async fn a_good_answer_on_the_last_step_ends_without_the_step_limit_error() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({})),
+            test_rig::ollama_text("It is nine o'clock."),   // step 2 of 2: a good answer
+            test_rig::ollama_text("Checked: it is nine o'clock."), // the verification pass
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("What time is it?");
+        let r = chat_run(&model.uri(), &conversation, vec![builtin_group(&["get_current_datetime"])],
+            vec![], true, 2, no_cancel(), &app).await.unwrap();
+        assert_eq!(r, RunOutcome::Completed, "verification gets its own steps, like its call and time allowance");
+        assert_eq!(model.received_requests().await.unwrap().len(), 3, "the verification pass ran");
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_forced_final_answer() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        // One tool call, then the forced final answer starts streaming and stalls.
+        let (url, requests) = test_rig::scripted_ollama_then_stall(vec![
+            test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({})),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("What time is it?");
+        let cancel = no_cancel();
+        let run = chat_run(&url, &conversation, vec![builtin_group(&["get_current_datetime"])],
+            vec![], false, 1, cancel.clone(), &app);
+        let press_stop = async {
+            while requests.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (r, _) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(run, press_stop)
+        }).await.expect("Stop must end the forced answer, not wait for the model");
+        assert_eq!(r.unwrap(), RunOutcome::Cancelled);
     }
 
     // ── Run outcomes (harness item 9) ─────────────────────────────────────────
