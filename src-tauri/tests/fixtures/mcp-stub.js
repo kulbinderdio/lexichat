@@ -33,6 +33,7 @@ function handle(msg) {
       { name: "echo", description: "Echo text", inputSchema: { type: "object", properties: { text: { type: "string" } } } },
       { name: "report_env", description: "Report selected env vars the process was spawned with",
         inputSchema: { type: "object", properties: { keys: { type: "array", items: { type: "string" } } } } },
+      { name: "fail", description: "Always fails (for error tests)", inputSchema: { type: "object" } },
       { name: "hang", description: "Never replies (for timeout tests)", inputSchema: { type: "object" } },
       { name: "show_ui", description: "Show a UI", inputSchema: { type: "object" }, _meta: { ui: { resourceUri: "ui://stub/app" } } },
     ] }});
@@ -48,6 +49,9 @@ function handle(msg) {
       return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(seen) }] } });
     }
     if (name === "hang") return; // never answers: a stuck tool
+    if (name === "fail") {
+      return send({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "disk full" }] } });
+    }
     if (name === "echo") {
       const text = (params.arguments && params.arguments.text) || "echoed";
       return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });

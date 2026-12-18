@@ -131,6 +131,11 @@ pub struct TraceToolCall {
     pub name: String,
     pub args: String,          // pretty-printed JSON
     pub result: Option<String>,
+    /// The call failed (harness item 13). Absent in runs saved by older versions.
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default)]
+    pub error_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,7 +204,12 @@ pub fn build_trace(conv: &[crate::ollama::WireMessage]) -> Vec<TraceStep> {
                 } else {
                     None
                 };
-                tool_calls.push(TraceToolCall { name, args, result });
+                let outcome = result.as_deref().map(|r| crate::ollama::classify_tool_result(&name, r));
+                tool_calls.push(TraceToolCall {
+                    name, args, result,
+                    failed: outcome.as_ref().is_some_and(|o| o.failed),
+                    error_kind: outcome.and_then(|o| o.error_kind).map(String::from),
+                });
             }
         } else {
             i += 1;

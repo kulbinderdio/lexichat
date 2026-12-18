@@ -23,6 +23,7 @@ import { WikiGraphPanel } from "./WikiGraphPanel";
 import { externalize, storeSecrets } from "./secrets";
 import { fileAccessFor } from "./fileAccess";
 import "./App.css";
+import { describeToolFailure } from "./toolOutcome";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -71,6 +72,8 @@ interface ChatMessage {
   addFolderPrompt?: boolean; // file tools have no folder — rendered with an "Add folder" button
   fullResult?: string;       // FULL untruncated tool result (connector viewer) — NOT persisted
   fullTruncated?: boolean;   // true if even fullResult hit the display cap
+  toolFailed?: boolean;      // the tool call failed (harness item 13)
+  toolErrorKind?: string;    // why: tool_error, refused, network, http_error, …
   wireBase?: number;         // backend wire length just before this user message — the truncation
                              // anchor for edit/regenerate (user messages only)
 }
@@ -1989,8 +1992,10 @@ function ConnectorResult({ name, result, fullResult, fullTruncated, args }:
 
 export function ToolResultRow({
   name, result, args, fullResult, fullTruncated, ui, images, imageNote, artifact, onSend, onAttach,
+  failed, errorKind,
 }: {
   name: string; result: string; args?: string; fullResult?: string; fullTruncated?: boolean;
+  failed?: boolean; errorKind?: string;
   ui?: ToolUi; images?: string[]; imageNote?: string;
   artifact?: { title: string; html: string };
   onSend: (text: string) => void;
@@ -2018,6 +2023,24 @@ export function ToolResultRow({
             {imageNote && <div className="tool-image-note">{imageNote}</div>}
           </div>
         ))}
+      </div>
+    );
+  }
+  // A failed call (harness item 13) is shown as a failure — before the data viewers, so an
+  // error body that happens to be JSON isn't displayed as data.
+  if (failed) {
+    const detail = result.replace(/^Error \([a-z_]+\): this call failed — details below\.\n?/, "");
+    const preview = detail.length > 160 ? detail.slice(0, 160) + "…" : detail;
+    return (
+      <div className="msg-tool-result failed" data-testid="tool-failed" title={detail}>
+        <div className="tool-result-inner">
+          <span className="tool-result-cross">✗</span>
+          <span className="tool-result-name">{name}</span>
+          <span className="tool-result-dot">·</span>
+          <span className="tool-result-failed-label">{describeToolFailure(errorKind)}</span>
+          <span className="tool-result-dot">·</span>
+          <span className="tool-result-preview">{preview}</span>
+        </div>
       </div>
     );
   }
@@ -2657,7 +2680,7 @@ export default function App() {
       });
     }).then(u => cleanup.push(u));
 
-    listen<{ name: string; result: string; full_result?: string; full_truncated?: boolean; ui?: ToolUi; images?: string[]; image_note?: string; artifact?: { title: string; html: string } }>("agent-tool-result", e => {
+    listen<{ name: string; result: string; failed?: boolean; error_kind?: string; full_result?: string; full_truncated?: boolean; ui?: ToolUi; images?: string[]; image_note?: string; artifact?: { title: string; html: string } }>("agent-tool-result", e => {
       if (!streamActive()) return;
       turnTallyRef.current.images += e.payload.images?.length ?? 0;
       setThinkingAt(Date.now()); // tool finished — the model now thinks for the next step
@@ -2709,6 +2732,8 @@ export default function App() {
           fullResult: e.payload.full_result || undefined,
           fullTruncated: e.payload.full_truncated,
           toolName: e.payload.name,
+          toolFailed: e.payload.failed || undefined,
+          toolErrorKind: e.payload.error_kind,
           toolArgs: matchingCall?.args,
           ui: e.payload.ui,
           toolImages: e.payload.images,
@@ -3645,6 +3670,8 @@ export default function App() {
                   args={msg.toolArgs}
                   fullResult={msg.fullResult}
                   fullTruncated={msg.fullTruncated}
+                  failed={msg.toolFailed}
+                  errorKind={msg.toolErrorKind}
                   ui={msg.ui}
                   images={msg.toolImages}
                   imageNote={msg.toolImageNote}

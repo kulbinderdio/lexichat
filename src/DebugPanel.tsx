@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
+import { describeToolFailure } from "./toolOutcome";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -23,7 +24,7 @@ interface DebugStep {
   tokensIn?: number;
   tokensOut?: number;
   toolCalls: { name: string; args: string }[];
-  toolResults: { name: string; result: string }[];
+  toolResults: { name: string; result: string; failed?: boolean; errorKind?: string }[];
   tokens: string;
   thinking: string;
 }
@@ -241,12 +242,18 @@ function StepRow({ step, isLast }: { step: DebugStep; isLast: boolean }) {
                 </pre>
               </div>
               {step.toolResults[i] && (
-                <div style={{
+                <div data-testid={step.toolResults[i].failed ? "debug-tool-failed" : undefined} style={{
                   background: "var(--dbg-result-bg)", borderRadius: 4, padding: "5px 8px",
                   marginTop: 2, fontSize: 10, fontFamily: "monospace",
                   whiteSpace: "pre-wrap", wordBreak: "break-all",
                   maxHeight: 100, overflowY: "auto", opacity: 0.7,
+                  ...(step.toolResults[i].failed ? { borderLeft: "3px solid #ef4444", opacity: 0.9 } : {}),
                 }}>
+                  {step.toolResults[i].failed && (
+                    <div style={{ color: "#ef4444", fontWeight: 600, marginBottom: 2 }}>
+                      ✗ {describeToolFailure(step.toolResults[i].errorKind)}
+                    </div>
+                  )}
                   {step.toolResults[i].result}
                 </div>
               )}
@@ -409,8 +416,9 @@ export function DebugPanel({ visible, clearKey }: Props) {
       unsubs.push(await listen<{ name: string; args: string }>("agent-tool-call", ({ payload }) =>
         updateActiveStep(s => { s.toolCalls = [...s.toolCalls, { name: payload.name, args: payload.args }]; })));
 
-      unsubs.push(await listen<{ name: string; result: string }>("agent-tool-result", ({ payload }) =>
-        updateActiveStep(s => { s.toolResults = [...s.toolResults, { name: payload.name, result: payload.result }]; })));
+      unsubs.push(await listen<{ name: string; result: string; failed?: boolean; error_kind?: string }>("agent-tool-result", ({ payload }) =>
+        updateActiveStep(s => { s.toolResults = [...s.toolResults,
+          { name: payload.name, result: payload.result, failed: payload.failed, errorKind: payload.error_kind }]; })));
 
       // Step done — match by run_id + step index; record duration and per-step tokens.
       unsubs.push(await listen<{ run_id: number; step: number; llm_text: string; duration_ms: number; tokens_in: number; tokens_out: number }>("debug-step-done", ({ payload }) =>

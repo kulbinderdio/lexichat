@@ -1563,6 +1563,18 @@ fn readability_extract(html: &str, url: &str) -> Option<String> {
     if text.trim().is_empty() { None } else { Some(text) }
 }
 
+/// Page text is cut at 6,000 bytes — on a character boundary (harness item 13): cutting at the
+/// exact byte panicked whenever it fell inside an accented letter, Chinese character or emoji.
+fn truncate_page(text: String) -> String {
+    const MAX: usize = 6000;
+    if text.len() > MAX {
+        let cut = text.floor_char_boundary(MAX);
+        format!("{}\n\n[truncated — {} chars total]", &text[..cut], text.len())
+    } else {
+        text
+    }
+}
+
 fn extract_and_truncate_html(html: &str, url: &str) -> String {
     // Prefer readability's main-content extraction; fall back to the raw stripper when it finds
     // little (short pages, non-article markup), so nothing regresses.
@@ -1572,12 +1584,7 @@ fn extract_and_truncate_html(html: &str, url: &str) -> String {
     if text.is_empty() {
         return format!("No readable text found at '{url}'");
     }
-    const MAX: usize = 6000;
-    if text.len() > MAX {
-        format!("{}\n\n[truncated — {} chars total]", &text[..MAX], text.len())
-    } else {
-        text
-    }
+    truncate_page(text)
 }
 
 /// Fallback: fetch via Jina Reader, which renders JavaScript and returns clean markdown.
@@ -1612,12 +1619,7 @@ async fn fetch_via_jina(client: &reqwest::Client, url: &str) -> String {
         return format!("No readable content found at '{url}'");
     }
 
-    const MAX: usize = 6000;
-    if text.len() > MAX {
-        format!("{}\n\n[truncated — {} chars total]", &text[..MAX], text.len())
-    } else {
-        text
-    }
+    truncate_page(text)
 }
 
 /// Remove all content inside a tag (including the tag itself), e.g. <script>…</script>.
@@ -1951,6 +1953,21 @@ fn schema(name: &str, desc: &str, params: Vec<(&str,&str,&str)>, required: Vec<&
 
 #[cfg(test)]
 mod tests {
+    /// Harness item 13: the page text was cut at byte 6,000, which panicked when that byte fell
+    /// inside a character. Every offset is tried, so the cut lands mid-character in one of them.
+    #[test]
+    fn a_page_with_an_accented_or_chinese_character_at_the_cut_does_not_crash() {
+        for text in ["é", "中", "😀"] {
+            for lead in 0..4 {
+                let body = format!("{}{}", "a".repeat(lead), text.repeat(4000));
+                let html = format!("<html><body><p>{body}</p></body></html>");
+                let out = std::panic::catch_unwind(|| super::extract_and_truncate_html(&html, "https://example.com/p"))
+                    .unwrap_or_else(|_| panic!("crashed cutting {text:?} after {lead} lead bytes"));
+                assert!(out.contains("[truncated"), "{}", &out[out.len().saturating_sub(80)..]);
+            }
+        }
+    }
+
     use super::*;
     use std::fs;
     use tempfile::TempDir;

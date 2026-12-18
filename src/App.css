@@ -1037,6 +1037,10 @@ html, body, #root { height: 100%; overflow: hidden; }
   user-select: none;
 }
 .tool-result-check { color: var(--purple); opacity: 0.6; flex-shrink: 0; }
+/* A failed tool call (harness item 13). */
+.msg-tool-result.failed { background: rgba(239,68,68,0.08); border-color: rgba(239,68,68,0.3); }
+.tool-result-cross { color: #ef4444; flex-shrink: 0; }
+.tool-result-failed-label { color: #ef4444; font-weight: 600; flex-shrink: 0; }
 .tool-result-name { color: var(--text-secondary); font-weight: 500; flex-shrink: 0; }
 .tool-result-dot { color: var(--text-tertiary); }
 .tool-result-preview { color: var(--text-tertiary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }

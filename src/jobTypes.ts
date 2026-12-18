@@ -95,6 +95,9 @@ export interface TraceToolCall {
   name: string;
   args: string;
   result: string | null;
+  /** The call failed (harness item 13). Absent in runs saved by older versions. */
+  failed?: boolean;
+  error_kind?: string | null;
 }
 
 export interface TraceStep {

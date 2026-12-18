@@ -1,3 +1,4 @@
+import { describeToolFailure } from "./toolOutcome";
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -1576,7 +1577,7 @@ function buildDebugReport(run: JobRun): string {
         for (const l of step.llm_text.split("\n")) lines.push(`    ${l}`);
       }
       for (const tc of step.tool_calls) {
-        lines.push(`  TOOL: ${tc.name}`);
+        lines.push(`  TOOL: ${tc.name}${tc.failed ? ` (${describeToolFailure(tc.error_kind)})` : ""}`);
         if (tc.args && tc.args !== "{}") {
           lines.push("  ARGS:");
           for (const l of tc.args.split("\n")) lines.push(`    ${l}`);
@@ -1758,6 +1759,11 @@ function TraceStepView({ step }: { step: TraceStep }) {
                onClick={e => { e.stopPropagation(); setOpenTool(openTool === i ? null : i); }}>
             <span className="job-trace-tag tool">TOOL</span>
             <span className="job-trace-tool-name">{tc.name}</span>
+            {tc.failed && (
+              <span data-testid="trace-tool-failed" style={{ color: "#ef4444", fontWeight: 600, fontSize: 11, marginLeft: 8 }}>
+                ✗ {describeToolFailure(tc.error_kind)}
+              </span>
+            )}
             <span style={{ marginLeft: "auto", fontSize: 10, opacity: 0.4 }}>{openTool === i ? "▲" : "▼"}</span>
           </div>
           {openTool === i && (
