@@ -257,10 +257,7 @@ pub fn jobs_path() -> std::path::PathBuf { crate::dirs_path().join("scheduled_jo
 pub fn runs_path() -> std::path::PathBuf { crate::dirs_path().join("job_runs.json") }
 
 pub fn load_jobs() -> Vec<ScheduledJob> {
-    std::fs::read_to_string(jobs_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::store::load_json(&jobs_path(), "The scheduled jobs list")
 }
 
 pub fn save_jobs(jobs: &[ScheduledJob]) -> anyhow::Result<()> {
@@ -268,7 +265,8 @@ pub fn save_jobs(jobs: &[ScheduledJob]) -> anyhow::Result<()> {
     // can't be used, this session's memory) and the file gets the reference.
     let (value, found) = externalize_jobs(jobs)?;
     if let Some(problem) = crate::secrets::store_all(&found).problem { eprintln!("[secrets] {problem}"); }
-    std::fs::write(jobs_path(), serde_json::to_string_pretty(&value)?)?;
+    let _held = crate::store::lock(&jobs_path());
+    crate::store::write_atomic(&jobs_path(), serde_json::to_string_pretty(&value)?.as_bytes(), true)?;
     Ok(())
 }
 
@@ -292,6 +290,7 @@ fn externalize_jobs(jobs: &[ScheduledJob]) -> anyhow::Result<(serde_json::Value,
 /// rewritten only once every value has been saved in the keychain and read back; if the keychain
 /// can't be used the file is left as it is, to try again next start.
 pub fn move_job_secrets_to_keychain() {
+    let _held = crate::store::lock(&jobs_path());
     let jobs = load_jobs();
     let Ok((value, found)) = externalize_jobs(&jobs) else { return };
     if found.is_empty() { return; }
@@ -301,19 +300,19 @@ pub fn move_job_secrets_to_keychain() {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(&value) {
-        let _ = std::fs::write(jobs_path(), json);
+        let _ = crate::store::write_atomic(&jobs_path(), json.as_bytes(), true);
     }
 }
 
 pub fn load_runs() -> Vec<JobRun> {
-    std::fs::read_to_string(runs_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::store::load_json(&runs_path(), "The job run history")
 }
 
 /// Prepend the new run, keep at most 100 entries per job_id, persist.
+/// The scheduler and "Run now" both call this; the lock keeps two runs finishing together from
+/// each loading the old list and dropping the other's record.
 pub fn append_run(run: JobRun) -> anyhow::Result<()> {
+    let _held = crate::store::lock(&runs_path());
     let mut runs = load_runs();
     runs.insert(0, run);
     let mut counts: HashMap<String, usize> = HashMap::new();
@@ -323,7 +322,19 @@ pub fn append_run(run: JobRun) -> anyhow::Result<()> {
         *c <= 100
     });
     let json = serde_json::to_string_pretty(&runs)?;
-    std::fs::write(runs_path(), json)?;
+    crate::store::write_atomic(&runs_path(), json.as_bytes(), true)?;
+    Ok(())
+}
+
+/// Remove the run records of one job, or all of them.
+pub fn clear_runs(job_id: Option<&str>) -> anyhow::Result<()> {
+    let _held = crate::store::lock(&runs_path());
+    let mut runs = load_runs();
+    match job_id {
+        Some(id) => runs.retain(|r| r.job_id != id),
+        None => runs.clear(),
+    }
+    crate::store::write_atomic(&runs_path(), serde_json::to_string_pretty(&runs)?.as_bytes(), true)?;
     Ok(())
 }
 
@@ -845,6 +856,50 @@ pub async fn run_scheduled_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job
 
 #[cfg(test)]
 mod tests {
+
+    // ── Crash-safe saved files (harness item 14) ──────────────────────────────
+
+    fn finished_run(job_id: &str) -> super::JobRun {
+        let now = chrono::Utc::now();
+        super::JobRun { id: format!("{job_id}-{}", now.timestamp_nanos_opt().unwrap_or(0)), job_id: job_id.into(), job_name: job_id.into(),
+            started_at: now, finished_at: now, duration_ms: 1, status: super::RunStatus::Success,
+            output: "done".into(), error: None, trace: vec![], profile_name: None, outcome: None,
+            _ran_at_legacy: None }
+    }
+
+    #[test]
+    fn an_interrupted_save_leaves_the_previous_jobs_and_runs_readable() {
+        let _data = crate::test_rig::TempDataDir::new();
+        super::save_jobs(&[test_job("Digest"), test_job("Backup")]).unwrap();
+        crate::store::interrupt_next_save();
+        assert!(super::save_jobs(&[test_job("Only")]).is_err());
+        let names: Vec<String> = super::load_jobs().into_iter().map(|j| j.name).collect();
+        assert_eq!(names, ["Digest", "Backup"]);
+
+        super::append_run(finished_run("a")).unwrap();
+        crate::store::interrupt_next_save();
+        assert!(super::append_run(finished_run("b")).is_err());
+        let runs = super::load_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].job_id, "a");
+    }
+
+    #[test]
+    fn two_jobs_finishing_together_both_keep_their_run_records() {
+        let data = crate::test_rig::TempDataDir::new();
+        let dir = data.path().to_path_buf();
+        let start = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8).map(|i| {
+            let (dir, start) = (dir.clone(), start.clone());
+            std::thread::spawn(move || {
+                crate::test_rig::use_data_dir(&dir);
+                start.wait();
+                for n in 0..5 { super::append_run(finished_run(&format!("job{i}-{n}"))).unwrap(); }
+            })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        assert_eq!(super::load_runs().len(), 40, "every run record is kept");
+    }
 
     fn test_job(name: &str) -> super::ScheduledJob {
         super::ScheduledJob {

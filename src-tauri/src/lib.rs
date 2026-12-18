@@ -16,6 +16,7 @@ mod policy;
 mod snapshots;
 mod secrets;
 mod net;
+mod store;
 #[cfg(test)]
 mod test_rig;
 
@@ -402,6 +403,13 @@ struct ConversationListItem {
     #[serde(flatten)]
     meta: history::ConversationMeta,
     size_bytes: u64,
+}
+
+/// Problems found loading saved files (a damaged history list, jobs list or run log restored
+/// from its backup — harness item 14). Each is returned once.
+#[tauri::command]
+fn take_storage_notices() -> Vec<String> {
+    store::take_notices()
 }
 
 /// List saved conversations scoped to the given profile (per-profile history).
@@ -2592,9 +2600,9 @@ fn save_job(job: jobs::ScheduledJob, state: State<'_, AppState>, app: AppHandle)
     } else {
         stored.push(job.clone());
     }
-    let list = stored.clone();
+    // Saved while the list is held, so two quick edits are written in the order they were made.
+    let r = jobs::save_jobs(&stored).map_err(|e| e.to_string());
     drop(stored);
-    let r = jobs::save_jobs(&list).map_err(|e| e.to_string());
     update_tray_tooltip(&app);
     r
 }
@@ -2603,9 +2611,8 @@ fn save_job(job: jobs::ScheduledJob, state: State<'_, AppState>, app: AppHandle)
 fn delete_job(id: String, state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
     let mut stored = state.jobs.lock().unwrap();
     stored.retain(|j| j.id != id);
-    let list = stored.clone();
+    let r = jobs::save_jobs(&stored).map_err(|e| e.to_string());
     drop(stored);
-    let r = jobs::save_jobs(&list).map_err(|e| e.to_string());
     update_tray_tooltip(&app);
     r
 }
@@ -2636,13 +2643,7 @@ fn get_job_runs(job_id: Option<String>) -> Vec<jobs::JobRun> {
 
 #[tauri::command]
 fn clear_job_runs(job_id: Option<String>) -> Result<(), String> {
-    let mut runs = jobs::load_runs();
-    match &job_id {
-        Some(id) => runs.retain(|r| &r.job_id != id),
-        None     => runs.clear(),
-    }
-    let json = serde_json::to_string_pretty(&runs).map_err(|e| e.to_string())?;
-    std::fs::write(jobs::runs_path(), json).map_err(|e| e.to_string())
+    jobs::clear_runs(job_id.as_deref()).map_err(|e| e.to_string())
 }
 
 // ── Tray ──────────────────────────────────────────────────────────────────────
@@ -2996,6 +2997,7 @@ pub fn run() {
             run_job_now,
             get_job_runs,
             clear_job_runs,
+            take_storage_notices,
             list_conversations,
             save_active_conversation,
             load_conversation,

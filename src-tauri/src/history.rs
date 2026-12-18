@@ -96,15 +96,12 @@ pub fn disk_size(id: &str) -> u64 {
 }
 
 pub fn load_index() -> Vec<ConversationMeta> {
-    std::fs::read_to_string(index_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::store::load_json(&index_path(), "The chat history list")
 }
 
 fn save_index(index: &[ConversationMeta]) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(index)?;
-    std::fs::write(index_path(), json)?;
+    crate::store::write_atomic(&index_path(), json.as_bytes(), true)?;
     Ok(())
 }
 
@@ -116,6 +113,7 @@ pub fn load_one(id: &str) -> Option<Conversation> {
 
 /// Write the conversation file and upsert its meta into the index (newest first).
 pub fn save_one(conv: &Conversation) -> anyhow::Result<()> {
+    let _held = crate::store::lock(&index_path());
     let mut index = load_index();
 
     // Organizer metadata (pinned, folder) is set through its own command, not carried in the
@@ -129,7 +127,7 @@ pub fn save_one(conv: &Conversation) -> anyhow::Result<()> {
     }
 
     let json = serde_json::to_string_pretty(&conv)?;
-    std::fs::write(conversation_path(&conv.meta.id), json)?;
+    crate::store::write_atomic(&conversation_path(&conv.meta.id), json.as_bytes(), false)?;
 
     index.retain(|m| m.id != conv.meta.id);
     index.push(conv.meta.clone());
@@ -141,6 +139,7 @@ pub fn save_one(conv: &Conversation) -> anyhow::Result<()> {
 /// cheap metadata write, not a rewrite of a possibly-large conversation file. `save_one` carries
 /// the value back into the file on the next message.
 pub fn set_pinned(id: &str, pinned: bool) -> anyhow::Result<()> {
+    let _held = crate::store::lock(&index_path());
     let mut index = load_index();
     if let Some(m) = index.iter_mut().find(|m| m.id == id) {
         m.pinned = pinned;
@@ -152,6 +151,7 @@ pub fn set_pinned(id: &str, pinned: bool) -> anyhow::Result<()> {
 /// File a chat under `folder` (trimmed; empty or `None` clears it). Index-only, like `set_pinned`.
 pub fn set_folder(id: &str, folder: Option<String>) -> anyhow::Result<()> {
     let folder = folder.map(|f| f.trim().to_string()).filter(|f| !f.is_empty());
+    let _held = crate::store::lock(&index_path());
     let mut index = load_index();
     if let Some(m) = index.iter_mut().find(|m| m.id == id) {
         m.folder = folder;
@@ -225,6 +225,7 @@ pub fn search(query: &str, profile_id: Option<&str>) -> Vec<SearchHit> {
 
 pub fn delete_one(id: &str) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(conversation_path(id));
+    let _held = crate::store::lock(&index_path());
     let mut index = load_index();
     index.retain(|m| m.id != id);
     save_index(&index)
@@ -267,6 +268,57 @@ pub fn derive_title(wire: &[WireMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn meta(id: &str, updated_at: i64) -> ConversationMeta {
+        ConversationMeta { id: id.into(), title: format!("Chat {id}"), profile_id: None, model: "m".into(),
+            created_at: 1, updated_at, message_count: 1, pinned: false, folder: None }
+    }
+    fn conv(id: &str, updated_at: i64) -> Conversation {
+        Conversation { meta: meta(id, updated_at), wire: vec![], display: serde_json::json!([]), attachments: vec![] }
+    }
+    fn ids() -> Vec<String> { load_index().into_iter().map(|m| m.id).collect() }
+
+    // ── Crash-safe saved files (harness item 14) ──────────────────────────────
+
+    #[test]
+    fn an_interrupted_save_leaves_the_previous_index_readable() {
+        let _data = crate::test_rig::TempDataDir::new();
+        save_one(&conv("a", 1)).unwrap();
+        save_one(&conv("b", 2)).unwrap();
+        crate::store::interrupt_next_save();
+        assert!(save_index(&[meta("c", 3)]).is_err(), "the interrupted save reports an error");
+        assert_eq!(ids(), ["b", "a"], "the list as it was before the interrupted save");
+        // And the next save works and builds on it.
+        save_one(&conv("d", 4)).unwrap();
+        assert_eq!(ids(), ["d", "b", "a"]);
+    }
+
+    #[test]
+    fn a_damaged_index_is_restored_from_its_backup_not_replaced_by_an_empty_one() {
+        let data = crate::test_rig::TempDataDir::new();
+        let _ = crate::store::take_notices();
+        save_one(&conv("a", 1)).unwrap();
+        save_one(&conv("b", 2)).unwrap();
+        std::fs::write(index_path(), "{ not json").unwrap();
+        assert_eq!(ids(), ["a"], "the last good copy (the save before the damaged one)");
+        let notices = crate::store::take_notices();
+        assert!(notices.iter().any(|n| n.contains("chat history list")), "the user is told: {notices:?}");
+        let kept: Vec<_> = std::fs::read_dir(data.path().join("conversations")).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("damaged")).collect();
+        assert_eq!(kept.len(), 1, "the damaged file is kept for inspection");
+        assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), "{ not json");
+        // A save now must not wipe the restored list.
+        save_one(&conv("c", 3)).unwrap();
+        assert_eq!(ids(), ["c", "a"]);
+    }
+
+    #[test]
+    fn a_missing_index_is_a_first_run_not_damage() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let _ = crate::store::take_notices();
+        assert!(ids().is_empty());
+        assert!(crate::store::take_notices().is_empty(), "no warning on a first run");
+    }
 
     /// The history list flattens meta and appends a derived size. Guards the wire shape the
     /// sidebar reads — a rename or a missed flatten would silently drop the size indicator.

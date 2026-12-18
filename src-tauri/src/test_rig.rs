@@ -43,6 +43,11 @@ impl TempDataDir {
     }
 }
 
+/// Use another test's data folder on this thread (for tests that start their own threads).
+pub(crate) fn use_data_dir(path: &Path) {
+    DATA_DIR.with(|d| *d.borrow_mut() = Some(path.to_path_buf()));
+}
+
 impl Drop for TempDataDir {
     fn drop(&mut self) {
         DATA_DIR.with(|d| *d.borrow_mut() = None);

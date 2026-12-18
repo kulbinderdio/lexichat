@@ -2379,6 +2379,14 @@ export default function App() {
       });
       setConversations(Array.isArray(list) ? list : []);
     } catch { /* history unavailable */ }
+    // A saved file that was damaged and restored from its backup (harness item 14) is reported
+    // here: the jobs and run log load at startup, the history list on this call.
+    try {
+      const notices = await invoke<string[]>("take_storage_notices");
+      if (Array.isArray(notices) && notices.length) {
+        setMessages(prev => [...prev, ...notices.map(text => ({ id: uid(), role: "error" as const, text }))]);
+      }
+    } catch { /* older backend */ }
   }, [settings.activeProfileId]);
 
   useEffect(() => { refreshConversations(); }, [refreshConversations]);

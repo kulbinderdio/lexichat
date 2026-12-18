@@ -98,6 +98,7 @@ On profile switch, `syncServers()`:
 - All settings live in `localStorage` via `saveSettings()` / `loadSettings()` in `App.tsx`. Tool definitions (OpenAPI specs, MCP servers, SPARQL endpoints) live once in the global `toolRegistry`; profiles reference them by ID, not by copy.
 - The data folder is `lib.rs dirs_path()`: `<data_local_dir>/lexichat` (on macOS `~/Library/Application Support/lexichat`). It holds `allowed_dirs.json`, `scheduled_jobs.json`, `job_runs.json`, `conversations/`, `skills/`, `wiki-index.json`. The wiki is `<data_local_dir>/lexichat/wiki`; usage and image-gen files are under `dirs::data_dir()` (the same folder except on Windows). Under `cargo test` all of these are temporary folders (`test_rig`).
 - OAuth2 tokens are stored in the `AuthConfig` within the profile in localStorage.
+- Saved files are crash-safe (`store.rs`). `write_atomic` writes `<name>.tmp`, flushes it to disk, keeps the previous version as `<name>.bak` (history index, jobs, run log) and renames into place; conversation files and the wiki index are atomic without a backup. `load_json` treats a missing file as a first run, moves a damaged one aside as `<name>.damaged-<time>`, loads the backup instead and queues a notice the chat shows (`take_storage_notices`, read when the history list loads). `store::lock(path)` is held across each load-change-save on the history index, the jobs file and the run log, so the scheduler and "Run now" can't drop each other's run records.
 
 ## Built-in tools (`tools.rs`)
 

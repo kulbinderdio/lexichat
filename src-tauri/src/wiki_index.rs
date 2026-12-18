@@ -60,6 +60,7 @@ fn index_path() -> PathBuf {
 }
 
 fn load_index() -> WikiIndex {
+    // Built from the wiki pages, so a damaged index is rebuilt rather than restored: no backup.
     std::fs::read_to_string(index_path())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -68,7 +69,8 @@ fn load_index() -> WikiIndex {
 
 fn save_index(index: &WikiIndex) {
     if let Ok(json) = serde_json::to_string(index) {
-        let _ = std::fs::write(index_path(), json);
+        // Harness item 14: never a half-written index.
+        let _ = crate::store::write_atomic(&index_path(), json.as_bytes(), false);
     }
 }
 
