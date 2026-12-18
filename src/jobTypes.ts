@@ -26,6 +26,8 @@ export interface JobMCPServer {
   auth?: import("./AdminPanel").AuthConfig;
   /** The user trusted this server when the job was saved: its tools run unprompted unless destructive. */
   trusted?: boolean;
+  /** The server's reply limit in seconds when the job was saved; unset = 120. */
+  call_timeout_secs?: number | null;
 }
 
 export interface JobStep {

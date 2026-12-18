@@ -143,7 +143,7 @@ export function resolveProfileContext(
     mcp_servers: registryMcp
       .filter(s => selectedMcpIds.includes(s.id))
       .map(s => ({ id: s.id, name: s.name, command: s.command, args: s.args ?? [], env: s.env ?? {}, auth: s.auth,
-        trusted: s.trusted === true })),
+        trusted: s.trusted === true, call_timeout_secs: s.call_timeout_secs ?? null })),
     disabled_mcp_tools: disabledMcpTools,
     snapshot_at: new Date().toISOString(),
     // The profile's context size, so a job without its own runs like the profile's chats.

@@ -176,7 +176,7 @@ pub async fn execute<R: tauri::Runtime>(
         }
     }
 
-    let client = reqwest::Client::builder().use_rustls_tls().build().unwrap_or_default();
+    let client = crate::net::client();
     let result = run_query(&client, ep, query, None).await;
 
     if result.starts_with("HTTP 401") {
@@ -207,15 +207,11 @@ async fn run_query(
         None => ep.auth.apply_async(client, base_req).await,
     };
 
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            match resp.text().await {
-                Ok(body) => format_results(status, &body),
-                Err(e) => format!("HTTP {status} — read error: {e}"),
-            }
-        }
-        Err(e) => format!("Request error: {e}"),
+    // A query only reads, so it may be retried; anything carrying an update is sent once.
+    let safe = forbidden_keyword(query).is_none();
+    match crate::net::send(&format!("The SPARQL endpoint '{}'", ep.title), safe, req).await {
+        Ok((status, body)) => format_results(status, &body),
+        Err(msg) => msg,
     }
 }
 
@@ -278,7 +274,7 @@ pub fn schema_text(ep: &RegisteredSparqlEndpoint) -> String {
 
 /// Best-effort probe: confirm liveness, then sample classes/properties and derive prefixes.
 pub async fn probe(endpoint_url: &str, auth: &AuthConfig) -> DiscoveryResult {
-    let client = reqwest::Client::builder().use_rustls_tls().build().unwrap_or_default();
+    let client = crate::net::client();
 
     // 1. Liveness
     let live = run_select_var(&client, endpoint_url, auth, "SELECT * WHERE { ?s ?p ?o } LIMIT 1", "s")
@@ -346,7 +342,8 @@ async fn run_select_var(
         .header("User-Agent", concat!("LexiChat/", env!("CARGO_PKG_VERSION")))
         .form(&[("query", query)]);
     let req = auth.apply_async(client, base_req).await;
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let resp = req.timeout(std::time::Duration::from_secs(crate::net::call_secs()))
+        .send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }

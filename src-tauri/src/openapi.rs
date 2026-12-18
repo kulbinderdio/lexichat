@@ -315,10 +315,7 @@ pub async fn execute<R: tauri::Runtime>(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .use_rustls_tls()
-        .build()
-        .unwrap_or_default();
+    let client = crate::net::client();
 
     // Build URL: substitute path parameters
     let mut url_path = tool.path.clone();
@@ -363,7 +360,7 @@ pub async fn execute<R: tauri::Runtime>(
         req = req.header("Content-Type", "application/json");
     }
 
-    let result = send_and_format(req, &spec.response_exclude).await;
+    let result = send_and_format(req, &spec.response_exclude, &spec.title, &tool.method).await;
 
     // On 401, try refreshing the OAuth2 token and retry once
     if result.starts_with("HTTP 401") {
@@ -391,38 +388,26 @@ pub async fn execute<R: tauri::Runtime>(
             } else if ["POST", "PUT", "PATCH"].contains(&tool.method.as_str()) {
                 retry_req = retry_req.header("Content-Type", "application/json");
             }
-            return send_and_format(retry_req, &spec.response_exclude).await;
+            return send_and_format(retry_req, &spec.response_exclude, &spec.title, &tool.method).await;
         }
     }
 
     result
 }
 
-async fn send_and_format(req: reqwest::RequestBuilder, exclude: &[String]) -> String {
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            match resp.text().await {
-                Ok(body) => {
-                    if let Ok(mut json) = serde_json::from_str::<Value>(&body) {
-                        drop_response_fields(&mut json, exclude);
-                        format!("HTTP {status}\n{}", serde_json::to_string_pretty(&json).unwrap_or(body))
-                    } else {
-                        format!("HTTP {status}\n{body}")
-                    }
-                }
-                Err(e) => format!("HTTP {status} — read error: {e}"),
+async fn send_and_format(req: reqwest::RequestBuilder, exclude: &[String], title: &str, method: &str) -> String {
+    // Only a read may be sent twice (harness item 12).
+    let safe = matches!(method, "GET" | "HEAD" | "OPTIONS");
+    match crate::net::send(&format!("The API '{title}'"), safe, req).await {
+        Ok((status, body)) => {
+            if let Ok(mut json) = serde_json::from_str::<Value>(&body) {
+                drop_response_fields(&mut json, exclude);
+                format!("HTTP {status}\n{}", serde_json::to_string_pretty(&json).unwrap_or(body))
+            } else {
+                format!("HTTP {status}\n{body}")
             }
         }
-        Err(e) => {
-            let mut msg = format!("Request error: {e}");
-            let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
-            while let Some(cause) = src {
-                msg.push_str(&format!("\n  caused by: {cause}"));
-                src = cause.source();
-            }
-            msg
-        }
+        Err(msg) => msg,
     }
 }
 
@@ -506,6 +491,61 @@ async fn persist_refreshed_token<R: tauri::Runtime>(app: &tauri::AppHandle<R>, s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Timeouts and safe retries (harness item 12) ───────────────────────────
+
+    /// A spec with one GET (/item) and one POST (/order) at `base`.
+    fn shop(base: &str) -> RegisteredSpec {
+        let spec_json = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Shop", "version": "1" },
+            "paths": {
+                "/item": { "get": { "operationId": "get_item" } },
+                "/order": { "post": { "operationId": "place_order", "requestBody": { "content": {
+                    "application/json": { "schema": { "type": "object", "properties": {
+                        "sku": { "type": "string" } } } } } } } } } }).to_string();
+        let tools = parse_spec("Shop", base, &spec_json).unwrap();
+        RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: base.into(),
+            auth: Default::default(), tools, response_exclude: vec![] }
+    }
+
+    async fn call(spec: &RegisteredSpec, op: &str, args: Value) -> String {
+        let tool = spec.tools.iter().find(|t| t.name.ends_with(op)).unwrap();
+        execute::<tauri::test::MockRuntime>(spec, tool, &args, None).await
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_replies_times_out_with_a_clear_message() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let api = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200)
+            .set_delay(std::time::Duration::from_secs(30))).mount(&api).await;
+        let spec = shop(&api.uri());
+        let out = tokio::time::timeout(std::time::Duration::from_secs(15),
+            crate::net::CALL_SECS_OVERRIDE.scope(1, call(&spec, "get_item", serde_json::json!({}))))
+            .await.expect("must give up on its own, not hang");
+        assert!(out.contains("Shop") && out.contains("did not reply within 1 second"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_read_that_gets_one_503_succeeds_on_retry() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let api = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(503)).up_to_n_times(1)
+            .with_priority(1).mount(&api).await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_string("{\"stock\": 3}"))
+            .with_priority(2).mount(&api).await;
+        let out = call(&shop(&api.uri()), "get_item", serde_json::json!({})).await;
+        assert!(out.starts_with("HTTP 200"), "{out}");
+        assert_eq!(api.received_requests().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_gets_a_503_is_sent_only_once() {
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let api = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(503)).expect(1).mount(&api).await;
+        let out = call(&shop(&api.uri()), "place_order", serde_json::json!({ "sku": "A1" })).await;
+        assert!(out.starts_with("HTTP 503"), "{out}");
+    }
 
     /// A $ref'd enum query param must surface its allowed values in the tool schema, or the
     /// model guesses and the API 400s (the Committees API CommitteeStatus bug).

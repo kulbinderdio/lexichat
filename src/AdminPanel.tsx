@@ -39,6 +39,7 @@ export interface StoredMCPServer {
   enabledTools?: Record<string, boolean>;  // prefixed tool name → enabled; absent = enabled
   enable_apps?: boolean;                    // allow this server's tools to render MCP-App UIs
   trusted?: boolean;                        // its tools run without asking unless marked destructive
+  call_timeout_secs?: number | null;        // longest wait for one reply; unset = 120 s
 }
 
 export interface StoredOpenAPISpec {
@@ -2705,11 +2706,13 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
       const trusted = !!prevSrv?.trusted && prevSrv.command === command.trim()
         && JSON.stringify(prevSrv.args ?? []) === JSON.stringify(cmdArgs);
       const info = await invoke<MCPServerInfo>("add_mcp_server", {
-        args: { ...(editingId ? { id: editingId } : {}), name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, trusted }
+        args: { ...(editingId ? { id: editingId } : {}), name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, trusted,
+          call_timeout_secs: prevSrv?.call_timeout_secs ?? null }
       });
       // Editing preserves the per-tool enable map; adding starts fresh.
       const prevTools = editingId ? stored.find(s => s.id === editingId)?.enabledTools : undefined;
-      const entry: StoredMCPServer = { id: info.id, name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, trusted, enabledTools: prevTools };
+      const entry: StoredMCPServer = { id: info.id, name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, trusted, enabledTools: prevTools,
+        call_timeout_secs: prevSrv?.call_timeout_secs ?? null };
       if (editingId) {
         setServers(prev => prev.map(s => s.id === info.id ? info : s));
         onChange(stored.map(s => s.id === editingId ? entry : s));
@@ -2745,6 +2748,7 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
           args: storedSrv.args, env: storedSrv.env ?? {}, auth: storedSrv.auth,
           enable_apps: storedSrv.enable_apps ?? false,
           trusted: storedSrv.trusted ?? false,
+          call_timeout_secs: storedSrv.call_timeout_secs ?? null,
         }});
       } else {
         updated = await invoke<MCPServerInfo>("reconnect_mcp_server", { id });
@@ -2835,6 +2839,17 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
                       Its tools run without asking, except ones it marks as destructive. Off: every call asks first.
                     </span>
                   </span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, padding: "4px 0" }}
+                  title="How long to wait for one reply before giving up. Raise it for honestly slow servers, such as image generation. Takes effect on the next connect.">
+                  <span style={{ flex: 1 }}>Reply time limit (seconds)</span>
+                  <input type="number" min={1} aria-label="Reply time limit" placeholder="120"
+                    value={storedSrv.call_timeout_secs ?? ""} style={{ width: 70 }}
+                    onChange={e => {
+                      const n = Math.floor(Number(e.target.value));
+                      const v = e.target.value && n > 0 ? n : null;
+                      onChange(stored.map(s => s.id === storedSrv.id ? { ...s, call_timeout_secs: v } : s));
+                    }} />
                 </label>
                 {tools.length > 0 && (
                   <div style={{ paddingBottom: 4, display: "flex", gap: 8 }}>

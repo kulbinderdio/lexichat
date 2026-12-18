@@ -118,6 +118,9 @@ pub struct JobMCPServer {
     /// The user trusted this server when the job was saved (see `MCPServerConfig::trusted`).
     #[serde(default)]
     pub trusted: bool,
+    /// The server's own reply limit, in seconds, when the job was saved (harness item 12).
+    #[serde(default)]
+    pub call_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -574,7 +577,7 @@ pub async fn execute_job<R: tauri::Runtime>(
         // Connect MCP servers on-demand — isolated, dropped (and killed) after run
         let mut temp_conns: std::collections::HashMap<String, crate::mcp::MCPConnection> = Default::default();
         for srv in &ctx.mcp_servers {
-            let cfg = crate::mcp::MCPServerConfig {
+            let cfg = crate::mcp::MCPServerConfig { call_timeout_secs: srv.call_timeout_secs,
                 id:      srv.id.clone(),
                 name:    srv.name.clone(),
                 command: srv.command.clone(),
@@ -1014,7 +1017,7 @@ mod tests {
         ctx.mcp_servers = vec![super::JobMCPServer {
             id: "w".into(), name: "Weather Station".into(),
             command: "/nonexistent/lexichat-test/weather-mcp".into(), args: vec![],
-            env: Default::default(), auth: Default::default(), trusted: false,
+            env: Default::default(), auth: Default::default(), trusted: false, call_timeout_secs: None,
         }];
         job.profile_context = Some(ctx);
         let (run, bodies) = run_job(job, vec![crate::test_rig::ollama_text(REPORT)]).await;

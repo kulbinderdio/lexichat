@@ -738,6 +738,13 @@ pub enum RunOutcome {
     Failed { error: String },
 }
 
+/// Resolves once Stop is pressed. Polled, like the model stream's own Stop check.
+async fn stop_pressed(cancel: &std::sync::atomic::AtomicBool) {
+    while !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Why `stream_chat` cut a response short.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum StreamCut { Deadline, Repetition, Cancelled }
@@ -2516,8 +2523,19 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let cache_hit = cached.is_some();
             let result = match cached {
                 Some(r) => r,
-                None => dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web_search_results, silent, python_reset, asker, app).await,
+                // Raced against Stop (harness item 12): Stop used to wait for the call to return.
+                // Dropping the call is safe — MCP replies are read by a background task, and an
+                // HTTP request is simply abandoned.
+                None => tokio::select! {
+                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web_search_results, silent, python_reset, asker, app) => r,
+                    _ = stop_pressed(&cancel) => String::new(),
+                },
             };
+            if cancel.load(Ordering::SeqCst) {
+                // Stop: leave this call unrecorded; the step closes every unanswered call with a
+                // "cancelled" result below, and the next step returns Cancelled.
+                break;
+            }
             // A call refused for want of permission (a job without the grant, or no one to ask)
             // means the run could not do what it set out to.
             if refused.is_none() && result.starts_with("Refused:") {
@@ -3195,12 +3213,15 @@ async fn dispatch_tool<R: tauri::Runtime>(
     }
 
     // 3. Try MCP tools
-    {
-        let mut connections = mcp_connections.lock().await;
-        for conn in connections.values_mut() {
-            if conn.tools.iter().any(|t| t.name == name) {
+    // Take this server's handle and let the map go before calling (harness item 12): the map is
+    // shared by every server, and holding it for the call let one stuck server block the rest.
+    let found = mcp_connections.lock().await.values()
+        .find(|c| c.tools.iter().any(|t| t.name == name)).cloned();
+    if let Some(conn) = found {
+        {
+            {
                 // Snapshot token before the call to detect if a refresh occurred
-                let token_before = if let crate::mcp::AuthConfig::OAuth2 { ref access_token, .. } = conn.config.auth {
+                let token_before = if let crate::mcp::AuthConfig::OAuth2 { ref access_token, .. } = conn.current_auth() {
                     Some(access_token.clone())
                 } else { None };
 
@@ -3222,7 +3243,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
                 // If the token changed (refresh happened), persist it to the frontend
                 if let (Some(before), crate::mcp::AuthConfig::OAuth2 { ref access_token, .. }) =
-                    (token_before, &conn.config.auth)
+                    (token_before, &conn.current_auth())
                 {
                     if *access_token != before {
                         use tauri::Emitter;
@@ -3790,6 +3811,98 @@ mod tests {
 
         let scripts: Vec<&str> = seen.iter().filter_map(|r| r.code.as_deref()).collect();
         assert_eq!(scripts, vec!["print(1)", "import os; os.remove('x')"], "each script asks on its own");
+    }
+
+    // ── Timeouts and Stop (harness item 12) ───────────────────────────────────
+
+    async fn stub_server(name: &str) -> MCPConnection {
+        let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
+        MCPConnection::connect(crate::mcp::MCPServerConfig {
+            id: name.to_lowercase(), name: name.into(), command: format!("node {stub}"),
+            args: vec![], env: HashMap::new(), enabled: true, auth: Default::default(),
+            enable_apps: false, trusted: true, call_timeout_secs: None,
+        }).await.expect("stub connects")
+    }
+
+    #[tokio::test]
+    async fn one_stuck_mcp_server_does_not_delay_a_call_to_another() {
+        use crate::test_rig;
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not available — skipping"); return;
+        }
+        let _data = test_rig::TempDataDir::new();
+        let app = test_rig::mock_app_with_state();
+        let mut conns = HashMap::new();
+        conns.insert("slow".to_string(), stub_server("Slow").await);
+        conns.insert("fast".to_string(), stub_server("Fast").await);
+        let mcp = tokio::sync::Mutex::new(conns);
+        let grants = crate::policy::Asker::Job(crate::policy::JobGrants { code_exec: false, changes: true });
+        let call = |name: &'static str, args: serde_json::Value| {
+            let (mcp, app) = (&mcp, &app);
+            async move {
+                dispatch_tool(name, &args, &[], &[], mcp, &[], &[], 10, true, false, grants, app.handle()).await
+            }
+        };
+        let stuck = call("slow_hang", serde_json::json!({}));
+        let quick = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await; // the stuck call is in
+            let t = std::time::Instant::now();
+            let out = call("fast_echo", serde_json::json!({ "text": "still here" })).await;
+            (out, t.elapsed())
+        };
+        let raced = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = stuck => panic!("the stuck call returned"),
+                r = quick => r,
+            }
+        }).await;
+        let (out, took) = raced.expect("the call to the healthy server waited behind the stuck one");
+        assert_eq!(out, "still here");
+        assert!(took < std::time::Duration::from_secs(2), "waited {took:?} behind the stuck server");
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_run_within_one_second_during_a_slow_tool_call() {
+        use crate::test_rig;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let _data = test_rig::TempDataDir::new();
+        let api = MockServer::start().await;
+        Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_string("{}")
+            .set_delay(std::time::Duration::from_secs(30))).mount(&api).await;
+        let spec_json = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Slow", "version": "1" },
+            "paths": { "/report": { "get": { "operationId": "get_report" } } } }).to_string();
+        let tools = crate::openapi::parse_spec("Slow", &api.uri(), &spec_json).unwrap();
+        let name = tools[0].name.clone();
+        let schemas: Vec<ToolSchema> = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
+        let spec = RegisteredSpec { id: "slow".into(), title: "Slow".into(), base_url: api.uri(),
+            auth: Default::default(), tools, response_exclude: vec![] };
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call(&name, serde_json::json!({})),
+            test_rig::ollama_text("Here is the report."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("Get the report.");
+        let cancel = no_cancel();
+        let stopped_at = std::sync::Mutex::new(None::<std::time::Instant>);
+        let model_url = model.uri();
+        let run = chat_run(&model_url, &conversation,
+            vec![ToolGroup { label: "Slow".into(), description: "Slow".into(), tools: schemas }],
+            vec![spec], false, 5, cancel.clone(), &app);
+        let press_stop = async {
+            while api.received_requests().await.unwrap_or_default().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            *stopped_at.lock().unwrap() = Some(std::time::Instant::now());
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let (r, _) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(run, press_stop)
+        }).await.expect("Stop must not wait for the slow call");
+        let took = stopped_at.lock().unwrap().unwrap().elapsed();
+        assert!(took < std::time::Duration::from_secs(1), "the run took {took:?} to stop");
+        assert_eq!(r.unwrap(), RunOutcome::Cancelled);
     }
 
     // ── Verification and final answers (harness item 11) ──────────────────────

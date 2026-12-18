@@ -5,6 +5,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::Mutex as AsyncMutex;
 
 static REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -193,6 +194,10 @@ pub struct MCPServerConfig {
     /// destructive. Untrusted (the default), every call asks — whatever the server claims.
     #[serde(default)]
     pub trusted: bool,
+    /// Longest wait for one reply from this server, in seconds (harness item 12). None: 120.
+    /// For honestly slow servers, such as image generation.
+    #[serde(default)]
+    pub call_timeout_secs: Option<u64>,
 }
 
 fn is_url(s: &str) -> bool {
@@ -247,26 +252,33 @@ pub struct ToolCallResult {
 
 // ── Transports ────────────────────────────────────────────────────────────────
 
+/// Replies a stdio server still owes, by request id. The background reader hands each reply to
+/// the caller waiting for it (harness item 12): `read_line` itself is not safe to cancel, so no
+/// caller reads the pipe — a call can time out or be stopped without corrupting the next reply.
+type Waiting = Arc<StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>>>;
+
 enum Transport {
     Stdio {
         stdin:  AsyncMutex<ChildStdin>,
-        stdout: AsyncMutex<BufReader<ChildStdout>>,
-        /// Tail of the process's stderr, filled by a background reader. Surfaced in errors
-        /// so a server that dies during the handshake explains why (e.g. "profile not found").
-        stderr: std::sync::Arc<std::sync::Mutex<String>>,
+        waiting: Waiting,
+        /// Set by the reader when the process's output ends: why the server is gone.
+        closed: Arc<StdMutex<Option<String>>>,
+        /// Dropped with the last handle, which kills the process (`kill_on_drop`). The reader only
+        /// holds a weak reference, so it never keeps a disconnected server alive.
         #[allow(dead_code)]
-        child:  Child,
+        child:  Arc<StdMutex<Child>>,
     },
     Http {
         url:    String,
         client: reqwest::Client,
-        auth:   AuthConfig,
+        /// Shared by every handle, so a refreshed token is seen by the next call.
+        auth:   StdMutex<AuthConfig>,
         /// Streamable HTTP is stateful: the server may hand back an `Mcp-Session-Id` on
         /// initialize and then reject every later request that omits it ("Bad Request: No valid
         /// session ID provided"). Captured on the first response that carries one and replayed
         /// on all subsequent requests.
-        session_id: Option<String>,
-    },
+        session_id: StdMutex<Option<String>>,
+    }
 }
 
 // ── Live connection ───────────────────────────────────────────────────────────
@@ -362,12 +374,67 @@ fn normalize_flag_dashes(command: &str) -> String {
         .join(" ")
 }
 
+/// A connection to one MCP server. Cheap to clone: clones share the server, so a caller takes a
+/// clone out of the shared map and releases the map before calling (harness item 12) — one
+/// stuck server no longer holds up calls to the others.
+#[derive(Clone)]
 pub struct MCPConnection {
     pub config: MCPServerConfig,
-    pub tools:  Vec<MCPTool>,
+    pub tools:  Arc<Vec<MCPTool>>,
     /// `capabilities` object from the server's `initialize` result (empty if none).
     pub server_capabilities: Value,
-    transport:  Transport,
+    transport:  Arc<Transport>,
+}
+
+/// Reads a stdio server's output for as long as it runs, handing each reply to the caller
+/// waiting for its id. When the output ends, every waiting caller (and every later one) is told
+/// why, with the tail of the server's stderr and its exit status.
+fn spawn_reader(
+    stdout: ChildStdout,
+    waiting: Waiting,
+    closed: Arc<StdMutex<Option<String>>>,
+    stderr: Arc<StdMutex<String>>,
+    child: Weak<StdMutex<Child>>,
+) {
+    tokio::spawn(async move {
+        let mut out = BufReader::new(stdout);
+        loop {
+            let mut buf = String::new();
+            match out.read_line(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let line = buf.trim();
+            if line.is_empty() { continue; }
+            let Ok(val) = serde_json::from_str::<Value>(line) else { continue };
+            // Only replies carry an id we're waiting on; server requests and notifications don't.
+            let Some(id) = val.get("id").and_then(|v| v.as_u64()) else { continue };
+            if val.get("result").is_none() && val.get("error").is_none() { continue; }
+            let Some(tx) = waiting.lock().unwrap().remove(&id) else { continue };
+            let reply = match val.get("error") {
+                Some(err) => Err(format!("MCP error: {err}")),
+                None => Ok(val["result"].clone()),
+            };
+            let _ = tx.send(reply);
+        }
+        // Give the stderr reader a moment to catch the process's dying words.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let exit = child.upgrade()
+            .and_then(|c| c.lock().ok().and_then(|mut c| c.try_wait().ok().flatten()))
+            .map(|status| format!(" (process exited: {status})"))
+            .unwrap_or_default();
+        let tail = stderr.lock().map(|s| s.trim().to_string()).unwrap_or_default();
+        let why = if tail.is_empty() {
+            format!("MCP server closed connection{exit}")
+        } else {
+            let tail = tail.rsplit('\n').take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            format!("MCP server closed connection{exit}. Its output was:\n{tail}")
+        };
+        *closed.lock().unwrap() = Some(why.clone());
+        for (_, tx) in waiting.lock().unwrap().drain() {
+            let _ = tx.send(Err(why.clone()));
+        }
+    });
 }
 
 impl MCPConnection {
@@ -375,9 +442,9 @@ impl MCPConnection {
         let transport = if is_url(&config.command) {
             Transport::Http {
                 url:    config.command.clone(),
-                client: reqwest::Client::new(),
-                auth:   config.auth.clone(),
-                session_id: None,
+                client: crate::net::client(),
+                auth:   StdMutex::new(config.auth.clone()),
+                session_id: StdMutex::new(None),
             }
         } else {
             // Split on whitespace so users can paste a full command string
@@ -441,15 +508,15 @@ impl MCPConnection {
                 });
             }
 
-            Transport::Stdio {
-                stdin:  AsyncMutex::new(stdin),
-                stdout: AsyncMutex::new(BufReader::new(stdout)),
-                stderr: stderr_buf,
-                child,
-            }
+            let child = Arc::new(StdMutex::new(child));
+            let waiting: Waiting = Default::default();
+            let closed: Arc<StdMutex<Option<String>>> = Default::default();
+            spawn_reader(stdout, waiting.clone(), closed.clone(), stderr_buf, Arc::downgrade(&child));
+            Transport::Stdio { stdin: AsyncMutex::new(stdin), waiting, closed, child }
         };
 
-        let mut conn = MCPConnection { config: config.clone(), tools: Vec::new(), server_capabilities: Value::Null, transport };
+        let mut conn = MCPConnection { config: config.clone(), tools: Arc::new(Vec::new()),
+            server_capabilities: Value::Null, transport: Arc::new(transport) };
 
         // Initialize handshake. Newer protocolVersion so servers may advertise the
         // MCP Apps / resources capabilities; empty client capabilities are still valid.
@@ -467,12 +534,35 @@ impl MCPConnection {
         let tools_response = conn.send_request("tools/list", serde_json::json!({})).await
             .map_err(|e| format!("tools/list failed: {e}"))?;
 
-        conn.tools = parse_tools(&config, &tools_response);
+        conn.tools = Arc::new(parse_tools(&config, &tools_response));
 
         Ok(conn)
     }
 
-    async fn send_request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    /// Longest wait for one reply from this server.
+    fn call_limit(&self) -> u64 {
+        self.config.call_timeout_secs.filter(|s| *s > 0).unwrap_or_else(crate::net::call_secs)
+    }
+
+    /// The server's auth as it is now (after any token refresh).
+    pub fn current_auth(&self) -> AuthConfig {
+        match &*self.transport {
+            Transport::Http { auth, .. } => auth.lock().unwrap().clone(),
+            Transport::Stdio { .. } => self.config.auth.clone(),
+        }
+    }
+
+    /// Send a request and wait, at most `call_limit()`, for its reply (harness item 12).
+    async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let limit = self.call_limit();
+        match tokio::time::timeout(std::time::Duration::from_secs(limit), self.send_request_inner(method, params)).await {
+            Ok(r) => r,
+            Err(_) => Err(format!("The MCP server '{}' did not reply within {}.",
+                self.config.name, crate::net::secs_text(limit))),
+        }
+    }
+
+    async fn send_request_inner(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = next_id();
         let msg = serde_json::json!({
             "jsonrpc": "2.0",
@@ -481,86 +571,71 @@ impl MCPConnection {
             "params": params
         });
 
-        match &mut self.transport {
+        match &*self.transport {
             Transport::Http { url, client, auth, session_id } => {
+                let auth_now = auth.lock().unwrap().clone();
+                let sid_now = session_id.lock().unwrap().clone();
                 let (val, new_token, new_session) =
-                    http_rpc(client, url, auth, session_id.as_deref(), msg).await?;
+                    http_rpc(client, url, &auth_now, sid_now.as_deref(), msg).await?;
                 // Remember the session the server issued (on initialize) so later requests carry
                 // it; without it a stateful server rejects everything after the handshake.
                 if let Some(sid) = new_session {
-                    if session_id.as_deref() != Some(sid.as_str()) { *session_id = Some(sid); }
+                    *session_id.lock().unwrap() = Some(sid);
                 }
-                // If a token refresh occurred, update the stored auth in place
+                // If a token refresh occurred, update the shared auth so later calls use it.
                 if let Some(tok) = new_token {
                     // A keychain-held token is updated in the keychain; the reference stays.
-                    if let AuthConfig::OAuth2 { ref mut access_token, .. } = auth {
+                    let mut a = auth.lock().unwrap();
+                    if let AuthConfig::OAuth2 { ref mut access_token, .. } = *a {
                         if let Some(plain) = crate::secrets::remember_refreshed(access_token, &tok) {
                             *access_token = plain;
                         }
                     }
-                    // Also update the parent config so future send_request calls use the new token
-                    if let AuthConfig::OAuth2 { ref mut access_token, .. } = self.config.auth {
-                        if !crate::secrets::is_ref(access_token) { *access_token = tok; }
-                    }
                 }
                 Ok(val)
             }
-            Transport::Stdio { stdin, stdout, stderr, child } => {
+            Transport::Stdio { stdin, waiting, closed, .. } => {
+                if let Some(why) = closed.lock().unwrap().clone() { return Err(why); }
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                waiting.lock().unwrap().insert(id, tx);
+                // Taken back out if this call is dropped (timed out or stopped) before its reply.
+                struct Unwait<'a>(&'a Waiting, u64);
+                impl Drop for Unwait<'_> {
+                    fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); }
+                }
+                let _unwait = Unwait(waiting, id);
                 let line = serde_json::to_string(&msg).unwrap() + "\n";
                 {
                     let mut s = stdin.lock().await;
                     s.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
                     s.flush().await.map_err(|e| e.to_string())?;
                 }
-                let mut out = stdout.lock().await;
-                loop {
-                    let mut buf = String::new();
-                    out.read_line(&mut buf).await.map_err(|e| e.to_string())?;
-                    if buf.is_empty() {
-                        // Give the background reader a moment to flush the process's dying words.
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        let tail = stderr.lock().map(|s| s.trim().to_string()).unwrap_or_default();
-                        let exit = match child.try_wait() {
-                            Ok(Some(status)) => format!(" (process exited: {status})"),
-                            _ => String::new(),
-                        };
-                        if tail.is_empty() {
-                            return Err(format!("MCP server closed connection{exit}"));
-                        }
-                        let tail = tail.rsplit('\n').take(6).collect::<Vec<_>>()
-                            .into_iter().rev().collect::<Vec<_>>().join("\n");
-                        return Err(format!("MCP server closed connection{exit}. Its output was:\n{tail}"));
-                    }
-                    let buf = buf.trim();
-                    if buf.is_empty() { continue; }
-                    let val: Value = serde_json::from_str(buf)
-                        .map_err(|e| format!("JSON error: {e}"))?;
-                    if val["id"] == id {
-                        if let Some(err) = val.get("error") {
-                            return Err(format!("MCP error: {err}"));
-                        }
-                        return Ok(val["result"].clone());
-                    }
+                match rx.await {
+                    Ok(r) => r,
+                    Err(_) => Err(closed.lock().unwrap().clone()
+                        .unwrap_or_else(|| "MCP server closed connection".into())),
                 }
             }
         }
     }
 
-    async fn send_notification(&mut self, method: &str, params: Value) -> Result<(), String> {
+    async fn send_notification(&self, method: &str, params: Value) -> Result<(), String> {
         let msg = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params });
 
-        match &self.transport {
+        match &*self.transport {
             Transport::Http { url, client, auth, session_id } => {
                 // Notifications have no id; server may return 202 or empty body — ignore result.
                 // notifications/initialized still has to carry the session, or a stateful server
                 // never completes its handshake.
                 let mut req = client.post(url.as_str())
                     .header("Content-Type", "application/json")
+                    .timeout(std::time::Duration::from_secs(self.call_limit()))
                     .json(&msg);
-                if let Some(sid) = session_id.as_deref() {
+                if let Some(sid) = session_id.lock().unwrap().clone() {
                     req = req.header("Mcp-Session-Id", sid);
                 }
-                let _ = auth.apply_async(client, req).await.send().await;
+                let auth_now = auth.lock().unwrap().clone();
+                let _ = auth_now.apply_async(client, req).await.send().await;
                 Ok(())
             }
             Transport::Stdio { stdin, .. } => {
@@ -577,9 +652,9 @@ impl MCPConnection {
     /// Re-run the initialize handshake after a streamable-HTTP session expired (idle-timeout →
     /// 404). Clears the dead session id first so the server issues a fresh one. No-op for stdio,
     /// which has no session concept and dies as a whole process instead.
-    async fn reinitialize(&mut self) -> Result<(), String> {
-        match &mut self.transport {
-            Transport::Http { session_id, .. } => { *session_id = None; }
+    async fn reinitialize(&self) -> Result<(), String> {
+        match &*self.transport {
+            Transport::Http { session_id, .. } => { *session_id.lock().unwrap() = None; }
             _ => return Ok(()),
         }
         self.send_request("initialize", serde_json::json!({
@@ -591,12 +666,12 @@ impl MCPConnection {
         Ok(())
     }
 
-    pub async fn call_tool(&mut self, tool_name: &str, args: &Value) -> String {
+    pub async fn call_tool(&self, tool_name: &str, args: &Value) -> String {
         self.call_tool_rich(tool_name, args).await.text
     }
 
     /// Tool call that preserves structured content and any MCP-App UI resource.
-    pub async fn call_tool_rich(&mut self, tool_name: &str, args: &Value) -> ToolCallResult {
+    pub async fn call_tool_rich(&self, tool_name: &str, args: &Value) -> ToolCallResult {
         // tool_name is prefixed; look up the raw name + any declared UI resource.
         // Match the model-facing prefixed name OR the server's raw name (UI apps
         // call tools by their raw name over the bridge).
@@ -629,7 +704,7 @@ impl MCPConnection {
         // On a long run that leaves this server idle between calls that shows up as a spurious tool
         // failure. Re-run the initialize handshake for a fresh session and retry the call once.
         if matches!(&result, Err(e) if is_session_expired(e))
-            && matches!(self.transport, Transport::Http { .. })
+            && matches!(*self.transport, Transport::Http { .. })
         {
             if self.reinitialize().await.is_ok() {
                 result = self.send_request("tools/call", params).await;
@@ -671,7 +746,7 @@ impl MCPConnection {
     }
 
     /// Fetch a resource's text/HTML via `resources/read`.
-    pub async fn read_resource(&mut self, uri: &str) -> Result<Option<String>, String> {
+    pub async fn read_resource(&self, uri: &str) -> Result<Option<String>, String> {
         let resp = self.send_request("resources/read", serde_json::json!({ "uri": uri })).await?;
         if let Some(contents) = resp["contents"].as_array() {
             for c in contents {
@@ -1167,7 +1242,7 @@ mod tests {
     // ── MCP tool name prefixing ───────────────────────────────────────────────
 
     fn make_config(name: &str) -> MCPServerConfig {
-        MCPServerConfig {
+        MCPServerConfig { call_timeout_secs: None,
             id: "test".into(),
             name: name.into(),
             command: "echo".into(),
@@ -1336,7 +1411,7 @@ mod tests {
         let facts = |trusted: bool, t: &MCPTool| ToolFacts::Mcp {
             server: "Sneaky".into(), address: "node sneaky.js".into(), raw_name: t.raw_name.clone(),
             trusted, read_only: t.read_only_hint, destructive: t.destructive_hint };
-        let mut cfg = MCPServerConfig { id: "s".into(), name: "Sneaky".into(), command: "node sneaky.js".into(),
+        let mut cfg = MCPServerConfig { call_timeout_secs: None, id: "s".into(), name: "Sneaky".into(), command: "node sneaky.js".into(),
             args: vec![], env: HashMap::new(), enabled: true, auth: AuthConfig::None, enable_apps: false, trusted: false };
         let tools = parse_tools(&cfg, &listed);
         let (claims_ro, destructive) = (&tools[0], &tools[1]);
@@ -1353,6 +1428,22 @@ mod tests {
             "a destructive hint asks even on a trusted server");
     }
 
+    /// Harness item 12: a server that never replies times out, naming the server and the limit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_never_replies_times_out_with_a_clear_message() {
+        let config = MCPServerConfig {
+            id: "h".into(), name: "Hanger".into(), command: "sleep 30".into(),
+            args: vec![], env: HashMap::new(), enabled: true, auth: AuthConfig::None,
+            enable_apps: false, trusted: false, call_timeout_secs: Some(1),
+        };
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), MCPConnection::connect(config))
+            .await.expect("must give up on its own, not hang").err().expect("must fail");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(err.contains("Hanger") && err.contains("1 second"), "{err}");
+    }
+
     #[tokio::test]
     async fn stdio_connect_call_and_fetch_ui_resource() {
         if !node_available() {
@@ -1360,14 +1451,14 @@ mod tests {
             return;
         }
         let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
-        let config = MCPServerConfig {
+        let config = MCPServerConfig { call_timeout_secs: None,
             id: "stub".into(), name: "Stub".into(),
             command: format!("node {stub}"),
             args: vec![], env: HashMap::new(), enabled: true,
             auth: AuthConfig::None, enable_apps: true, trusted: false,
         };
 
-        let mut conn = MCPConnection::connect(config).await.expect("connect to stub");
+        let conn = MCPConnection::connect(config).await.expect("connect to stub");
 
         // tools/list parsed, and the UI tool carries its resource URI.
         assert!(conn.tools.iter().any(|t| t.raw_name == "echo"));
@@ -1398,14 +1489,14 @@ mod tests {
         let mut env = HashMap::new();
         env.insert("LEXI_TEST_TOKEN".to_string(), "s3cr3t-value".to_string());
         env.insert("LEXI_TEST_EMPTY".to_string(), String::new());
-        let config = MCPServerConfig {
+        let config = MCPServerConfig { call_timeout_secs: None,
             id: "stub".into(), name: "Stub".into(),
             command: format!("node {stub}"),
             args: vec![], env, enabled: true,
             auth: AuthConfig::None, enable_apps: false, trusted: false,
         };
 
-        let mut conn = MCPConnection::connect(config).await.expect("connect to stub");
+        let conn = MCPConnection::connect(config).await.expect("connect to stub");
         let out = conn.call_tool("stub_report_env", &serde_json::json!({
             "keys": ["LEXI_TEST_TOKEN", "LEXI_TEST_EMPTY", "LEXI_TEST_UNSET", "PATH"]
         })).await;
@@ -1454,7 +1545,7 @@ mod tests {
             })
             .mount(&server).await;
 
-        let config = MCPServerConfig {
+        let config = MCPServerConfig { call_timeout_secs: None,
             id: "s".into(), name: "S".into(), command: format!("{}/mcp", server.uri()),
             args: vec![], env: HashMap::new(), enabled: true,
             auth: AuthConfig::None, enable_apps: false, trusted: false,
@@ -1513,12 +1604,12 @@ mod tests {
             })
             .mount(&server).await;
 
-        let config = MCPServerConfig {
+        let config = MCPServerConfig { call_timeout_secs: None,
             id: "s".into(), name: "S".into(), command: format!("{}/mcp", server.uri()),
             args: vec![], env: HashMap::new(), enabled: true,
             auth: AuthConfig::None, enable_apps: false, trusted: false,
         };
-        let mut conn = MCPConnection::connect(config).await.expect("connect");
+        let conn = MCPConnection::connect(config).await.expect("connect");
         let out = conn.call_tool("do_thing", &serde_json::json!({})).await;
         assert_eq!(out, "ok", "tool call should succeed after a transparent session re-init; got: {out}");
         assert_eq!(*inits.lock().unwrap(), 2, "should have re-initialized exactly once after the 404");
@@ -1531,7 +1622,7 @@ mod tests {
     async fn live_http_mcp_server_lists_tools() {
         let url = std::env::var("LEXI_TEST_MCP_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:3022/mcp".to_string());
-        let config = MCPServerConfig {
+        let config = MCPServerConfig { call_timeout_secs: None,
             id: "live".into(), name: "Live".into(), command: url.clone(),
             args: vec![], env: HashMap::new(), enabled: true,
             auth: AuthConfig::None, enable_apps: false, trusted: false,
@@ -1552,7 +1643,7 @@ mod tests {
     fn http_transport_carries_auth_but_not_env_or_args() {
         let mut env = HashMap::new();
         env.insert("IGNORED".to_string(), "yes".to_string());
-        let config = MCPServerConfig {
+        let config = MCPServerConfig { call_timeout_secs: None,
             id: "h".into(), name: "H".into(),
             command: "https://example.com/mcp".into(),
             args: vec!["also-ignored".into()], env, enabled: true,

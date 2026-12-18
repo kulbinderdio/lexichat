@@ -15,6 +15,7 @@ mod usage;
 mod policy;
 mod snapshots;
 mod secrets;
+mod net;
 #[cfg(test)]
 mod test_rig;
 
@@ -2064,6 +2065,9 @@ pub struct AddMCPServerArgs {
     pub enable_apps: bool,
     #[serde(default)]
     pub trusted: bool,
+    /// Longest wait for one reply, in seconds (harness item 12). None: the 120-second default.
+    #[serde(default)]
+    pub call_timeout_secs: Option<u64>,
     /// If provided, reuse this ID instead of generating a new one (used when
     /// re-registering an existing stored server that was evicted from Rust state).
     #[serde(default)]
@@ -2100,7 +2104,7 @@ async fn add_mcp_server(
     // Remove any stale entry with this ID before re-registering
     state.mcp_servers.lock().unwrap().retain(|s| s.id != id);
     state.mcp_connections.lock().await.remove(&id);
-    let config = MCPServerConfig {
+    let config = MCPServerConfig { call_timeout_secs: args.call_timeout_secs,
         id: id.clone(),
         name: args.name.clone(),
         command: args.command.clone(),
@@ -2212,7 +2216,7 @@ async fn set_mcp_servers(
 
     let mut results = Vec::new();
     for srv in servers {
-        let config = MCPServerConfig {
+        let config = MCPServerConfig { call_timeout_secs: None,
             id: srv.id.clone(), name: srv.name.clone(),
             command: srv.command.clone(), args: srv.args.clone(),
             env: srv.env.clone(), enabled: true, auth: srv.auth,
@@ -2280,8 +2284,9 @@ async fn mcp_ui_call_tool(
     if !state.apps_allowed.lock().unwrap().contains(&args.server_id) {
         return Err("This MCP app is not approved to call tools in this session.".into());
     }
-    let mut conns = state.mcp_connections.lock().await;
-    let conn = conns.get_mut(&args.server_id).ok_or("MCP server not connected")?;
+    // A handle, so the shared map isn't held while this server works (harness item 12).
+    let conn = state.mcp_connections.lock().await.get(&args.server_id).cloned()
+        .ok_or("MCP server not connected")?;
     let rich = conn.call_tool_rich(&args.tool_name, &args.arguments).await;
     Ok(serde_json::json!({
         "text": rich.text,
@@ -3076,7 +3081,7 @@ mod tests {
         }
         let _data = crate::test_rig::TempDataDir::new();
         let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
-        let conn = super::MCPConnection::connect(super::MCPServerConfig {
+        let conn = super::MCPConnection::connect(super::MCPServerConfig { call_timeout_secs: None,
             id: "stub".into(), name: "Stub".into(), command: format!("node {stub}"),
             args: vec![], env: std::collections::HashMap::new(), enabled: true,
             // Trusted, so the enabled tool runs without a prompt: this test is about which tools
