@@ -10,7 +10,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ScheduledJob, JobRun, JobSchedule, TraceStep, JobStep } from "./jobTypes";
-import { describeOutcome, OUTCOME_COLOURS, jobContextSize } from "./jobTypes";
+import { describeOutcome, OUTCOME_COLOURS, jobContextSize, type FinishCondition } from "./jobTypes";
 import { dayKey, keyToDate, prevOccurrence, expectedDays, cellState,
          type CellState } from "./runCalendar";
 
@@ -188,7 +188,52 @@ function blankJob(profile: Profile | null = null): ScheduledJob {
     catch_up: true,
     allow_code_exec: false,
     allow_changes: false,
+    finish_conditions: [],
   };
+}
+
+/** Edit a job's finish conditions (harness item 16): what must be true when a run ends. */
+export function FinishConditionsEditor({ value, onChange }: {
+  value: FinishCondition[]; onChange: (v: FinishCondition[]) => void;
+}) {
+  const update = (i: number, c: FinishCondition) => onChange(value.map((x, j) => (j === i ? c : x)));
+  const remove = (i: number) => onChange(value.filter((_, j) => j !== i));
+  const hasReport = value.some(c => c.kind === "report_not_empty");
+  const input = { fontFamily: "monospace", fontSize: 11 } as const;
+  return (
+    <div>
+      {value.map((c, i) => (
+        <div key={i} style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 4, fontSize: 12 }}>
+          {c.kind === "report_not_empty" ? (
+            <span style={{ flex: 1 }}>The report is not empty</span>
+          ) : (
+            <>
+              <span style={{ flexShrink: 0 }}>{c.kind === "file_written" ? "Written this run:" : "Rows in:"}</span>
+              <input className="admin-input" style={{ ...input, flex: 1 }} aria-label="Condition file"
+                value={c.path} placeholder="/path/to/file-{date}.csv"
+                onChange={e => update(i, { ...c, path: e.target.value })} />
+              {c.kind === "min_rows" && (
+                <>
+                  <span style={{ flexShrink: 0 }}>at least</span>
+                  <input type="number" min={1} aria-label="Minimum data rows" style={{ width: 60 }}
+                    value={c.rows}
+                    onChange={e => update(i, { ...c, rows: Math.max(0, Math.floor(Number(e.target.value) || 0)) })} />
+                </>
+              )}
+            </>
+          )}
+          <button className="btn" aria-label="Remove condition" title="Remove" onClick={() => remove(i)}>✕</button>
+        </div>
+      ))}
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+        <button className="btn" onClick={() => onChange([...value, { kind: "file_written", path: "" }])}>+ File is written</button>
+        <button className="btn" onClick={() => onChange([...value, { kind: "min_rows", path: "", rows: 1 }])}>+ File has rows</button>
+        {!hasReport && (
+          <button className="btn" onClick={() => onChange([...value, { kind: "report_not_empty" }])}>+ Report is not empty</button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function nextRunLabel(job: ScheduledJob): string {
@@ -953,7 +998,9 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
     });
   };
 
-  const [advancedOpen, setAdvancedOpen] = useState(!!job.output_file);
+  // Open when there is something to see — including finish conditions the designer suggested,
+  // which the user should confirm before saving.
+  const [advancedOpen, setAdvancedOpen] = useState(!!job.output_file || (job.finish_conditions?.length ?? 0) > 0);
 
   // In steps mode, derive the tool list from the steps themselves
   const stepsToolNames = promptMode === "steps"
@@ -1141,6 +1188,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
           <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>Advanced</span>
           <span style={{ fontSize: 10, color: "var(--text-tertiary)", fontWeight: 400 }}>
             Tools: {toolSummary}{job.output_file ? " · output file set" : ""}
+            {(job.finish_conditions?.length ?? 0) > 0 ? ` · ${job.finish_conditions!.length} finish check${job.finish_conditions!.length === 1 ? "" : "s"}` : ""}
           </span>
           <span style={{ marginLeft: "auto", fontSize: 10, opacity: 0.4 }}>{advancedOpen ? "▲" : "▼"}</span>
         </button>
@@ -1268,6 +1316,17 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
                   value={job.output_file ?? ""} onChange={e => set({ output_file: e.target.value || null })} placeholder="/path/to/output.md" />
                 <button className="btn" style={{ flexShrink: 0 }} onClick={pickOutputFile}>Browse…</button>
               </div>
+            </div>
+
+            {/* Finish conditions (harness item 16) */}
+            <div className="field" style={{ margin: 0 }}>
+              <label>Finish conditions <span style={{ fontWeight: 400, opacity: 0.5 }}>(optional)</span></label>
+              <div style={{ fontSize: 10, color: "var(--text-tertiary)", marginBottom: 6 }}>
+                Checked after each run. If one isn't met, the run is marked failed and says which.
+                Use {"{date}"} in a path for the run's date (YYYY-MM-DD). CSV rows are counted after the header.
+              </div>
+              <FinishConditionsEditor value={job.finish_conditions ?? []}
+                onChange={v => set({ finish_conditions: v })} />
             </div>
 
           </div>

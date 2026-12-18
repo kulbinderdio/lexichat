@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::jobs::{JobSchedule, JobStep, ScheduledJob};
+use crate::jobs::{FinishCondition, JobSchedule, JobStep, ScheduledJob};
 
 /// A tool the drafted job is allowed to reference. Mirrors the frontend job tool catalog,
 /// passed in so validation uses the same source of truth (jobs can't call wiki/python tools).
@@ -61,6 +61,10 @@ struct DraftSpec {
     #[serde(default)]
     system_prompt: Option<String>,
     steps: Vec<DraftStep>,
+    /// Suggested finish conditions (harness item 16). Read one by one, so one the model got
+    /// wrong is dropped with a warning instead of failing the whole draft.
+    #[serde(default)]
+    finish_conditions: Vec<serde_json::Value>,
 }
 
 const DESIGNER_SYSTEM: &str = r#"You are a job designer for LexiChat, a local AI assistant. Turn the user's goal into a scheduled job that an agent will run unattended, step by step.
@@ -71,6 +75,10 @@ Reply with ONLY a JSON object, no prose, no code fence, in exactly this shape:
   "schedule": {"type":"Daily","hour":7,"minute":0},
   "output_file": "/absolute/path/with/extension" or null,
   "system_prompt": "role/voice/judgement instructions for the agent, or null",
+  "finish_conditions": [
+    {"kind":"file_written","path":"/absolute/path/of/a/file/the/job/must/write"},
+    {"kind":"min_rows","path":"/absolute/path/to/data.csv","rows":1}
+  ],
   "steps": [
     {"step_type":"tool","instruction":"what this step achieves","tool_name":"web_search","tool_hint":"argument guidance e.g. the query"},
     {"step_type":"text","instruction":"a reasoning/composition step with no tool"}
@@ -85,7 +93,8 @@ HARD RULES — follow every one:
 3. To avoid repeating work across runs (deduplication), read a memory file near the start with read_file, and near the end (second-to-last step) rewrite it with write_file as its previous contents plus a new dated section. There is no append tool, so write_file must include the prior contents.
 4. Any path in output_file or in a read_file/write_file hint MUST sit inside one of the ALLOWED DIRECTORIES listed below. If none are provided, still write a sensible absolute path but keep it under the user's home.
 5. output_file extension picks the format: .pdf and .docx render documents, anything else is plain text.
-6. Keep it to the fewest steps that achieve the goal. Prefer concrete tool_hints (exact search queries, exact file paths)."#;
+6. Keep it to the fewest steps that achieve the goal. Prefer concrete tool_hints (exact search queries, exact file paths).
+7. finish_conditions are checked after each run; a run that fails one is marked failed. List a "file_written" condition for each data file a write_file step must produce (not the memory file, and not output_file, which is checked anyway), and a "min_rows" condition when the file is a CSV or JSON list that must hold data. A path may contain {date} for the run's date as YYYY-MM-DD. Use [] when the job produces nothing but its report."#;
 
 /// Pull the outermost `{ ... }` object out of a possibly-fenced/prosey reply.
 fn extract_json_object(s: &str) -> &str {
@@ -204,6 +213,31 @@ fn assemble(spec: DraftSpec, args: &DraftJobArgs) -> Result<DraftedJob, String> 
         }
     }
 
+    // Finish conditions (harness item 16): the designer's suggestions, checked; the user confirms
+    // them in the form before saving (a drafted job is never enabled).
+    let mut finish_conditions: Vec<FinishCondition> = Vec::new();
+    for raw in &spec.finish_conditions {
+        match serde_json::from_value::<FinishCondition>(raw.clone()) {
+            Ok(c) => {
+                if let FinishCondition::FileWritten { path } | FinishCondition::MinRows { path, .. } = &c {
+                    if path.trim().is_empty() { continue; }
+                    if !path_in_allowed(path, &args.allowed_dirs) {
+                        warnings.push(format!(
+                            "The finish condition for \"{path}\" is outside your sandbox — the job can't write there, so the check would always fail.",
+                        ));
+                    }
+                }
+                if !finish_conditions.contains(&c) { finish_conditions.push(c); }
+            }
+            Err(_) => warnings.push(format!("A suggested finish condition wasn't understood and was left out: {raw}")),
+        }
+    }
+    // A job that saves a report should at least have written one.
+    if spec.output_file.as_deref().is_some_and(|f| !f.trim().is_empty())
+        && !finish_conditions.contains(&FinishCondition::ReportNotEmpty) {
+        finish_conditions.push(FinishCondition::ReportNotEmpty);
+    }
+
     // enabled_builtin_tools = the builtin tools the steps actually use.
     let enabled_builtin_tools: Vec<String> = {
         let mut seen = std::collections::HashSet::new();
@@ -235,6 +269,7 @@ fn assemble(spec: DraftSpec, args: &DraftJobArgs) -> Result<DraftedJob, String> 
         allow_code_exec: false,
         allow_changes: false,
         num_ctx: None,
+        finish_conditions,
     };
 
     Ok(DraftedJob { job, warnings })
@@ -279,6 +314,31 @@ mod tests {
         assert!(!d.job.enabled, "a drafted background job must start disabled");
         assert_eq!(d.job.enabled_builtin_tools, vec!["get_current_datetime", "web_search"]);
         assert!(d.warnings.is_empty(), "clean spec should have no warnings: {:?}", d.warnings);
+    }
+
+    /// Harness item 16: the designer suggests finish conditions; bad ones are dropped, a report
+    /// job always checks its report.
+    #[test]
+    fn suggested_finish_conditions_are_checked_and_kept_for_the_user() {
+        let d = assemble(spec(r#"{
+            "name":"Sales export","schedule":{"type":"Daily","hour":7,"minute":0},
+            "output_file":"/Users/dio/Briefings/summary.md",
+            "finish_conditions":[
+              {"kind":"file_written","path":"/Users/dio/Briefings/sales-{date}.csv"},
+              {"kind":"min_rows","path":"/Users/dio/Briefings/sales-{date}.csv","rows":1},
+              {"kind":"file_written","path":"/etc/elsewhere.csv"},
+              {"kind":"made_up"}
+            ],
+            "steps":[{"step_type":"text","instruction":"write"}]}"#), &args()).unwrap();
+        use crate::jobs::FinishCondition as F;
+        assert_eq!(d.job.finish_conditions, vec![
+            F::FileWritten { path: "/Users/dio/Briefings/sales-{date}.csv".into() },
+            F::MinRows { path: "/Users/dio/Briefings/sales-{date}.csv".into(), rows: 1 },
+            F::FileWritten { path: "/etc/elsewhere.csv".into() },
+            F::ReportNotEmpty,
+        ]);
+        assert!(d.warnings.iter().any(|w| w.contains("/etc/elsewhere.csv") && w.contains("sandbox")), "{:?}", d.warnings);
+        assert!(d.warnings.iter().any(|w| w.contains("made_up")), "{:?}", d.warnings);
     }
 
     #[test]

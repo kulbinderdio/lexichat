@@ -79,6 +79,23 @@ export interface ScheduledJob {
   allow_changes?: boolean;
   /** Context size for this job's model. Unset: the profile's, else 32768 (see jobContextSize). */
   num_ctx?: number | null;
+  /** What must be true when the run ends; checked after the run (harness item 16). */
+  finish_conditions?: FinishCondition[];
+}
+
+/** A result a job promises (harness item 16). Mirrors `jobs::FinishCondition`. A path may hold
+ *  `{date}`, the run's date as YYYY-MM-DD. */
+export type FinishCondition =
+  | { kind: "file_written"; path: string }
+  | { kind: "min_rows"; path: string; rows: number }
+  | { kind: "report_not_empty" };
+
+export function describeFinishCondition(c: FinishCondition): string {
+  switch (c.kind) {
+    case "file_written": return `${c.path || "(no file chosen)"} is written during the run`;
+    case "min_rows": return `${c.path || "(no file chosen)"} has at least ${c.rows} data row${c.rows === 1 ? "" : "s"}`;
+    case "report_not_empty": return "The report is not empty";
+  }
 }
 
 export const JOB_DEFAULT_NUM_CTX = 32768;

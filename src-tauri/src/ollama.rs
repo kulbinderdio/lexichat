@@ -4405,7 +4405,7 @@ mod tests {
             prompt: "p".into(), model: "m".into(), system_prompt: None, enabled_builtin_tools: vec![],
             output_file: None, created_at: chrono::Utc::now(), last_run_at: None, profile_id: None,
             profile_name: None, profile_context: None, steps: vec![], catch_up: true,
-            allow_code_exec: false, allow_changes: false, num_ctx: None,
+            allow_code_exec: false, allow_changes: false, num_ctx: None, finish_conditions: vec![],
         };
         let run = crate::jobs::run_scheduled_job(app.handle(), job).await;
         match &run.outcome {

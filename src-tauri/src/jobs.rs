@@ -72,9 +72,115 @@ pub struct ScheduledJob {
     /// its system prompt instead of having the server cut it.
     #[serde(default)]
     pub num_ctx: Option<u32>,
+    /// What must be true when the run ends (harness item 16). Checked in code after the model
+    /// finishes; a run that fails one is recorded as failed, naming it. Empty: as before.
+    #[serde(default)]
+    pub finish_conditions: Vec<FinishCondition>,
 }
 
 fn default_catch_up() -> bool { true }
+
+/// A result a job promises (harness item 16). A path may contain `{date}`, which becomes the
+/// run's local date as YYYY-MM-DD.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FinishCondition {
+    /// The file exists and was written during this run.
+    FileWritten { path: String },
+    /// The file holds at least `rows` data rows (CSV records after the header, items of a JSON
+    /// list, or non-blank lines of a text file).
+    MinRows { path: String, rows: usize },
+    /// The job's report (its final answer) is not empty.
+    ReportNotEmpty,
+}
+
+/// File systems that keep modified times to the whole second or two (FAT, some network shares)
+/// can show a file written just after the run started as slightly older.
+const MTIME_SLACK_SECS: i64 = 2;
+
+fn condition_path(path: &str, started: DateTime<Utc>) -> String {
+    path.trim().replace("{date}", &started.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+}
+
+/// Number of CSV records, following quotes: a quoted field may contain a line break, which does
+/// not start a new record. Blank lines don't count.
+fn csv_records(text: &str) -> usize {
+    let (mut records, mut in_quotes, mut has_content) = (0, false, false);
+    for c in text.chars() {
+        match c {
+            '"' => { in_quotes = !in_quotes; has_content = true; }
+            '\n' if !in_quotes => { if has_content { records += 1; } has_content = false; }
+            '\u{feff}' => {}
+            c if !c.is_whitespace() => has_content = true,
+            _ => {}
+        }
+    }
+    records + usize::from(has_content)
+}
+
+/// Data rows in a file: CSV/TSV records after the header, the items of a JSON list (or of the one
+/// list inside a JSON object), or the non-blank lines of anything else that is text.
+fn count_rows(path: &str) -> Result<usize, String> {
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if matches!(ext.as_str(), "xlsx" | "xls" | "pdf" | "docx" | "png" | "jpg" | "zip") {
+        return Err(format!("rows can't be counted in a .{ext} file"));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("it could not be read ({e})"))?;
+    Ok(match ext.as_str() {
+        "csv" | "tsv" => csv_records(&text).saturating_sub(1),
+        "json" => {
+            let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("it is not valid JSON ({e})"))?;
+            match v {
+                serde_json::Value::Array(a) => a.len(),
+                serde_json::Value::Object(o) => {
+                    let lists: Vec<usize> = o.values().filter_map(|v| v.as_array().map(Vec::len)).collect();
+                    match lists.as_slice() {
+                        [n] => *n,
+                        _ => return Err("it is not a JSON list (or an object holding one list)".into()),
+                    }
+                }
+                _ => return Err("it is not a JSON list".into()),
+            }
+        }
+        _ => text.lines().filter(|l| !l.trim().is_empty()).count(),
+    })
+}
+
+/// Check a job's finish conditions after its run (harness item 16). `Err` names every one that
+/// failed.
+pub fn check_finish_conditions(conditions: &[FinishCondition], started: DateTime<Utc>, report: &str) -> Result<(), String> {
+    let mut failed: Vec<String> = Vec::new();
+    for c in conditions {
+        match c {
+            FinishCondition::FileWritten { path } => {
+                let path = condition_path(path, started);
+                match std::fs::metadata(&path).and_then(|m| m.modified()) {
+                    Err(_) => failed.push(format!("the file '{path}' was not written (it does not exist)")),
+                    Ok(modified) => {
+                        let modified: DateTime<Utc> = modified.into();
+                        if modified < started - chrono::Duration::seconds(MTIME_SLACK_SECS) {
+                            failed.push(format!("the file '{path}' was not written during this run (last changed {}, before the run started)",
+                                modified.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")));
+                        }
+                    }
+                }
+            }
+            FinishCondition::MinRows { path, rows } => {
+                let path = condition_path(path, started);
+                match count_rows(&path) {
+                    Ok(n) if n >= *rows => {}
+                    Ok(n) => failed.push(format!("the file '{path}' has {n} data row{} (at least {rows} expected)",
+                        if n == 1 { "" } else { "s" })),
+                    Err(why) => failed.push(format!("the rows in '{path}' could not be counted: {why}")),
+                }
+            }
+            FinishCondition::ReportNotEmpty => {
+                if report.trim().is_empty() { failed.push("the report is empty".into()); }
+            }
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(format!("Finish check failed: {}.", failed.join("; "))) }
+}
 
 /// Serialised into scheduled_jobs.json. Its keys, tokens and MCP environment values are keychain
 /// references, never the values: `save_jobs` moves any plain text out first (harness item 7).
@@ -698,6 +804,13 @@ pub async fn execute_job<R: tauri::Runtime>(
             }
         }
     }
+    // Harness item 16: the model saying it is done is not proof. Check what the job promised.
+    // A run that already failed keeps its own reason.
+    if outcome == RunOutcome::Completed {
+        if let Err(error) = check_finish_conditions(&job.finish_conditions, started_at, &output) {
+            outcome = RunOutcome::Failed { error };
+        }
+    }
     (started_at, output, trace, outcome)
 }
 
@@ -926,7 +1039,7 @@ mod tests {
             catch_up: true,
             allow_code_exec: false,
             allow_changes: false,
-            num_ctx: None,
+            num_ctx: None, finish_conditions: vec![],
         }
     }
 
@@ -1107,6 +1220,92 @@ mod tests {
         }];
         let err = super::load_job_specs(&specs).expect_err("an unreadable spec must fail the job");
         assert!(err.contains("Crime Figures"), "{err}");
+    }
+
+    // ── Finish conditions (harness item 16) ───────────────────────────────────
+
+    use super::FinishCondition;
+
+    #[tokio::test]
+    async fn a_job_that_promised_a_file_but_made_none_is_marked_failed_and_names_the_file() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let promised = dir.path().join("sales-{date}.csv").to_string_lossy().to_string();
+        let mut job = test_job("Sales export");
+        job.finish_conditions = vec![FinishCondition::FileWritten { path: promised }];
+        // The model only says it is done.
+        let (run, _) = run_job(job, vec![crate::test_rig::ollama_text("Done — the sales file has been saved.")]).await;
+        assert!(!matches!(run.status, super::RunStatus::Success));
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        match &run.outcome {
+            Some(RunOutcome::Failed { error }) => assert!(
+                error.contains(&format!("sales-{today}.csv")) && error.contains("not written"), "{error}"),
+            other => panic!("expected failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_with_no_finish_conditions_runs_as_before() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let (run, _) = run_job(test_job("Report"), vec![crate::test_rig::ollama_text(REPORT)]).await;
+        assert!(matches!(run.status, super::RunStatus::Success), "{:?}", run.error);
+        assert_eq!(run.outcome, Some(RunOutcome::Completed));
+        assert_eq!(run.output, REPORT);
+    }
+
+    #[test]
+    fn yesterdays_file_with_the_right_name_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.md");
+        std::fs::write(&path, "old report").unwrap();
+        let yesterday = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(yesterday).unwrap();
+        let cond = [FinishCondition::FileWritten { path: path.to_string_lossy().into() }];
+        let err = super::check_finish_conditions(&cond, chrono::Utc::now(), "").unwrap_err();
+        assert!(err.contains("report.md") && err.contains("before the run started"), "{err}");
+        // Written a second before the run's recorded start still counts (coarse file-system clocks).
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(super::check_finish_conditions(&cond, chrono::Utc::now(), ""), Ok(()));
+    }
+
+    #[test]
+    fn a_file_with_too_few_rows_fails_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("people.csv");
+        // A header and two records; the second record's quoted address spans two lines.
+        std::fs::write(&path, "name,address\nAda,\"1 High St\"\nBob,\"Flat 2\n3 Low Rd\"\n\n").unwrap();
+        let p = path.to_string_lossy().to_string();
+        let err = super::check_finish_conditions(&[FinishCondition::MinRows { path: p.clone(), rows: 3 }],
+            chrono::Utc::now(), "").unwrap_err();
+        assert!(err.contains("people.csv") && err.contains("2 data rows") && err.contains("at least 3"), "{err}");
+        assert_eq!(super::check_finish_conditions(&[FinishCondition::MinRows { path: p, rows: 2 }],
+            chrono::Utc::now(), ""), Ok(()));
+    }
+
+    #[test]
+    fn rows_are_counted_for_json_and_text_and_reports_must_not_be_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("items.json");
+        std::fs::write(&json, r#"{"items": [1, 2, 3]}"#).unwrap();
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, "one\n\ntwo\n").unwrap();
+        let now = chrono::Utc::now();
+        assert_eq!(super::check_finish_conditions(&[
+            FinishCondition::MinRows { path: json.to_string_lossy().into(), rows: 3 },
+            FinishCondition::MinRows { path: txt.to_string_lossy().into(), rows: 2 },
+            FinishCondition::ReportNotEmpty,
+        ], now, "Report."), Ok(()));
+        let err = super::check_finish_conditions(&[FinishCondition::ReportNotEmpty], now, "  \n").unwrap_err();
+        assert!(err.contains("report is empty"), "{err}");
+    }
+
+    #[test]
+    fn jobs_saved_before_finish_conditions_load_with_none() {
+        let mut v = serde_json::to_value(test_job("Old")).unwrap();
+        v.as_object_mut().unwrap().remove("finish_conditions");
+        let job: super::ScheduledJob = serde_json::from_value(v).unwrap();
+        assert!(job.finish_conditions.is_empty());
     }
 
     #[tokio::test]
