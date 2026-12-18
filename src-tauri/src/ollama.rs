@@ -1944,6 +1944,128 @@ impl RepeatedCalls {
     }
 }
 
+/// Move `name` to the most-recent end of an LRU list, inserting it if absent.
+fn touch(lru: &mut Vec<String>, name: &str) {
+    lru.retain(|n| n != name);
+    lru.push(name.to_string());
+}
+
+/// The two meta-tools, `find_tools` and `use_skill`, answered from the run itself: they change
+/// what the model can call or read, and run nothing. `None` for any other tool. A step of
+/// `agent_loop` (harness item 17).
+fn answer_meta_tool(name: &str, args: &serde_json::Value, tool_groups: &[ToolGroup],
+    skills: &[crate::skills::RegisteredSkill], loaded_tools: &mut Vec<String>, shows_progress: bool) -> Option<String> {
+    // Discovery meta-tool: load specialized tools matching the query so they become
+    // callable next step. Handled here (not dispatch_tool) because it mutates the per-run
+    // loaded set. No-op if discovery mode isn't active.
+    if name == "find_tools" {
+        let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
+        let found = search_tools(query, tool_groups, 12);
+        for (nm, _) in &found { touch(loaded_tools, nm); }
+        return Some(if found.is_empty() {
+            format!("No tools matched \"{query}\". Try broader or different keywords, or \
+                proceed with your built-in tools.")
+        } else {
+            format!("Loaded {} tool(s) — now available to call directly on your next step:\n{}",
+                found.len(),
+                found.iter().map(|(n, d)| format!("- {n}: {d}")).collect::<Vec<_>>().join("\n"))
+        });
+    }
+
+    // Skill loader: return the named skill's full instructions so the model can follow them
+    // (progressive disclosure — only descriptions were in the prompt). Mirrors find_tools.
+    if name == "use_skill" {
+        let want = args.get("name").and_then(|q| q.as_str()).unwrap_or("").trim();
+        return Some(match skills.iter()
+            .find(|s| s.name.eq_ignore_ascii_case(want) || s.id.eq_ignore_ascii_case(want))
+        {
+            Some(s) => {
+                // Stage the skill's bundled resources into /work/skills. Interactive only,
+                // because jobs are passed no skills at all. They land in the staging dir
+                // already in dispatch_paths.
+                let mut note = String::new();
+                if shows_progress && !s.resources.is_empty() {
+                    let dir = skill_staging_dir();
+                    let mut staged = Vec::new();
+                    for src in crate::skills::skill_resource_paths(s) {
+                        if let Some(fname) = src.file_name() {
+                            if std::fs::copy(&src, dir.join(fname)).is_ok() {
+                                staged.push(format!("/work/skills/{}", fname.to_string_lossy()));
+                            }
+                        }
+                    }
+                    if !staged.is_empty() {
+                        note = format!("\n\nBundled resources are available to run_python at: {}.", staged.join(", "));
+                    }
+                }
+                format!("SKILL: {}\n\n{}{}\n\n(Now follow these instructions to complete the task.)", s.name, s.body, note)
+            }
+            None => format!("No skill named \"{want}\". Available skills: {}.",
+                skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")),
+        });
+    }
+    None
+}
+
+/// Where a run keeps its working files: the folder oversized tool results are offloaded to, and
+/// every path run_python may reach. A step of `agent_loop` (harness item 17).
+struct Workspace {
+    results_dir: std::path::PathBuf,
+    dispatch_paths: Vec<String>,
+}
+
+fn prepare_workspace<R: tauri::Runtime>(app: &AppHandle<R>, run: &crate::run::RunContext,
+    mode: crate::run::RunMode, sandbox_paths: &[String], code_available: bool) -> Workspace {
+    // Oversized tool results are offloaded here for run_python to read. run_python is given read
+    // access to this dir via dispatch_paths — including in a job, when that job may run code.
+    // Interactive chats keep working files under the conversation so they survive for as long as
+    // the chat does; background jobs (silent) have no conversation and use the swept temp dir.
+    let (results_dir, artifacts_dir, ephemeral) = {
+        let conv = if !mode.has_chat_folder() { None } else {
+            app.try_state::<crate::AppState>().and_then(|st| {
+                let d = crate::conversation_files_dir(&st, "data")?;
+                let a = crate::conversation_files_dir(&st, "artifacts")?;
+                Some((d, a))
+            })
+        };
+        match conv {
+            Some((d, a)) => (d, a, false),
+            None => (tool_results_dir(), artifact_data_dir(), true),
+        }
+    };
+    // Skill resources loaded via use_skill are copied here and staged into /work/skills for run_python.
+    let skill_staging = skill_staging_dir();
+    let dispatch_paths: Vec<String> = if !mode.has_chat_folder() {
+        // A job with run_python still needs the offload directory staged into /work/data, or the
+        // file the truncation notice names is not there when it looks. Deliberately without the
+        // interactive housekeeping below: the temp dir is shared, and jobs can run concurrently,
+        // so one job must not sweep another's working files out from under it.
+        let mut v = sandbox_paths.to_vec();
+        if code_available {
+            let _ = std::fs::create_dir_all(&results_dir);
+            v.push(results_dir.to_string_lossy().into_owned());
+        }
+        v
+    } else {
+        if ephemeral { clean_tool_results(&results_dir); }
+        // Fresh turn: reset the per-turn image counter so generated_image_N.png restarts at 1 and
+        // lines up with {{figure:N}}. We deliberately do NOT delete previous turns' generated images
+        // — they persist (cleaned by the 6h TTL above) so a follow-up turn ("now build the deck")
+        // can still read /work/data/generated_image_N.png to embed them into a .pptx.
+        *run.image_count.lock().unwrap() = 0;
+        let _ = std::fs::remove_dir_all(&skill_staging); // clear any resources from a previous run
+        let _ = std::fs::create_dir_all(&skill_staging);
+        let mut v = sandbox_paths.to_vec();
+        v.push(results_dir.to_string_lossy().into_owned());
+        // Artifact data from earlier turns, re-staged into /work/artifacts.
+        if ephemeral { clean_tool_results(&artifacts_dir); }
+        v.push(artifacts_dir.to_string_lossy().into_owned());
+        v.push(skill_staging.to_string_lossy().into_owned());
+        v
+    };
+    Workspace { results_dir, dispatch_paths }
+}
+
 /// What an agent run is asked to do and with what (harness item 17: was 25 separate arguments).
 /// `AgentSetup::basic` gives the defaults; set the fields that differ.
 pub struct AgentSetup<'a> {
@@ -2028,7 +2150,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Read the turn's cumulative (prompt, completion) token counts (accumulated by the stream parser
     // into AppState). Used for per-step deltas and the per-run total shown in the DebugPanel.
     let read_tokens = || -> (u64, u64) { run.tokens() };
-    // Emit debug-run-done with the run id + running token totals (no-op for !shows_progress job runs).
+    // Emit debug-run-done with the run id + running token totals (no-op for silent job runs).
     let emit_run_done = |error: Option<String>| {
         if !shows_progress { return; }
         let (tokens_in, tokens_out) = read_tokens();
@@ -2063,67 +2185,17 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // Whether `run_python` is actually reachable this run. Three things key off it: whether an
     // oversized result is offloaded to a file at all, whether the offload directory is staged into
     // the sandbox, and what the truncation notice tells the model to do. All three used to be
-    // keyed off `!shows_progress` ("is this a job?"), which was only ever a proxy for "can this run execute
+    // keyed off `silent` ("is this a job?"), which was only ever a proxy for "can this run execute
     // code" — true because jobs had no run_python. Now that a job can be granted it, ask the real
     // question: a job with code gets the same treatment as chat, and an interactive run with code
     // tools switched off stops being pointed at a file it cannot open.
     let code_available = always_tools.iter().chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
         .any(|t| t.function.name == "run_python");
-    // Oversized tool results are offloaded here for run_python to read. run_python is given read
-    // access to this dir via dispatch_paths — including in a job, when that job may run code.
-    // Interactive chats keep working files under the conversation so they survive for as long as
-    // the chat does; background jobs (!shows_progress) have no conversation and use the swept temp dir.
-    let (results_dir, artifacts_dir, ephemeral) = {
-        let conv = if !mode.has_chat_folder() { None } else {
-            app.try_state::<crate::AppState>().and_then(|st| {
-                let d = crate::conversation_files_dir(&st, "data")?;
-                let a = crate::conversation_files_dir(&st, "artifacts")?;
-                Some((d, a))
-            })
-        };
-        match conv {
-            Some((d, a)) => (d, a, false),
-            None => (tool_results_dir(), artifact_data_dir(), true),
-        }
-    };
-    // Skill resources loaded via use_skill are copied here and staged into /work/skills for run_python.
-    let skill_staging = skill_staging_dir();
-    let dispatch_paths: Vec<String> = if !mode.has_chat_folder() {
-        // A job with run_python still needs the offload directory staged into /work/data, or the
-        // file the truncation notice names is not there when it looks. Deliberately without the
-        // interactive housekeeping below: the temp dir is shared, and jobs can run concurrently,
-        // so one job must not sweep another's working files out from under it.
-        let mut v = sandbox_paths.clone();
-        if code_available {
-            let _ = std::fs::create_dir_all(&results_dir);
-            v.push(results_dir.to_string_lossy().into_owned());
-        }
-        v
-    } else {
-        if ephemeral { clean_tool_results(&results_dir); }
-        // Fresh turn: reset the per-turn image counter so generated_image_N.png restarts at 1 and
-        // lines up with {{figure:N}}. We deliberately do NOT delete previous turns' generated images
-        // — they persist (cleaned by the 6h TTL above) so a follow-up turn ("now build the deck")
-        // can still read /work/data/generated_image_N.png to embed them into a .pptx.
-        *run.image_count.lock().unwrap() = 0;
-        let _ = std::fs::remove_dir_all(&skill_staging); // clear any resources from a previous run
-        let _ = std::fs::create_dir_all(&skill_staging);
-        let mut v = sandbox_paths.clone();
-        v.push(results_dir.to_string_lossy().into_owned());
-        // Artifact data from earlier turns, re-staged into /work/artifacts.
-        if ephemeral { clean_tool_results(&artifacts_dir); }
-        v.push(artifacts_dir.to_string_lossy().into_owned());
-        v.push(skill_staging.to_string_lossy().into_owned());
-        v
-    };
+    let Workspace { results_dir, dispatch_paths } =
+        prepare_workspace(app, run, mode, &sandbox_paths, code_available);
     // Tools the model called last step — kept available next step so a multi-step chain
     // isn't broken by them dropping out of the fresh selection.
     let mut last_used: Vec<String> = Vec::new();
-    /// Move `name` to the most-recent end of an LRU list, inserting it if absent.
-    fn touch(lru: &mut Vec<String>, name: &str) {
-        lru.retain(|n| n != name);
-        lru.push(name.to_string());
-    }
     // Per-run cache of successful remote reads (OpenAPI GET, SPARQL query), keyed by tool + args.
     // Local models often re-issue an identical lookup a few steps later; serve it from here instead
     // of re-hitting the API (latency, rate limits). Cleared by any OpenAPI write, so a read after
@@ -2157,7 +2229,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     // tools (and skips per-step selection) so a non-tool model degrades to plain chat.
     let mut disable_tools = false;
     let discoverable_total: usize = tool_groups.iter().map(|g| g.tools.len()).sum();
-    // Who answers approval prompts for this run's calls: the user, or (!shows_progress = a job) nobody.
+    // Who answers approval prompts for this run's calls: the user, or (silent = a job) nobody.
     let asker = mode.asker();
     // Per-call guards, checked before each tool call runs (see `CallGuards`). The run may use
     // what it was given, plus the two meta-tools.
@@ -2338,9 +2410,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
         }
 
         // The model must eval the whole prompt (history + tool schemas) before the first token
-        // streams — !shows_progress time that grows with the conversation. Flag it as "Thinking…".
+        // streams — silent time that grows with the conversation. Flag it as "Thinking…".
         if shows_progress {
-            // "Thinking…" gave no clue why a turn sat !shows_progress for minutes. Name the actual work, and
+            // "Thinking…" gave no clue why a turn sat silent for minutes. Name the actual work, and
             // call out the context overflow — past num_ctx the prefix cache dies and the WHOLE
             // prompt is re-read every step, which is the difference between a 300s and a 1400s turn.
             let est = wire_tokens(&wire, &tools);
@@ -2491,7 +2563,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 continue;
             }
 
-            // In !shows_progress (job) mode there is no human to say "continue". Small models do stop after
+            // In silent (job) mode there is no human to say "continue". Small models do stop after
             // announcing a step ("Now I'll fetch…:") or after a structured step's "Step N complete"
             // note, so those get a bounded nudge. Any other written reply IS the job's report and
             // ends the run. (Harness item 10: the old rule nudged after every reply with "Call the
@@ -2619,6 +2691,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             budget.count_call();
 
             // A refused call is not run: the model reads the guard's note as the call's result.
+            // The meta-tools' answers are reported the same way.
             let refuse = |r: Refusal| {
                 if shows_progress {
                     if r.shown == Shown::CallAndResult {
@@ -2638,73 +2711,9 @@ pub async fn agent_loop<R: tauri::Runtime>(
 
             if let Some(r) = guards.check(GUARDS_BEFORE_META_TOOLS, name, args) { refuse(r); continue; }
 
-            // Discovery meta-tool: load specialized tools matching the query so they become
-            // callable next step. Handled here (not dispatch_tool) because it mutates the per-run
-            // loaded set. No-op if discovery mode isn't active.
-            if name == "find_tools" {
-                let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
-                let found = search_tools(query, tool_groups, 12);
-                for (nm, _) in &found { touch(&mut loaded_tools, nm); }
-                let result = if found.is_empty() {
-                    format!("No tools matched \"{query}\". Try broader or different keywords, or \
-                        proceed with your built-in tools.")
-                } else {
-                    format!("Loaded {} tool(s) — now available to call directly on your next step:\n{}",
-                        found.len(),
-                        found.iter().map(|(n, d)| format!("- {n}: {d}")).collect::<Vec<_>>().join("\n"))
-                };
-                if shows_progress {
-                    let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
-                    let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
-                        name: name.clone(), image_note: None, result: result.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
-                }
-                conversation.lock().unwrap().push(WireMessage {
-                    role: "tool".into(), content: Some(result),
-                    tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None,
-                });
-                continue;
-            }
-
-            // Skill loader: return the named skill's full instructions so the model can follow them
-            // (progressive disclosure — only descriptions were in the prompt). Mirrors find_tools.
-            if name == "use_skill" {
-                let want = args.get("name").and_then(|q| q.as_str()).unwrap_or("").trim();
-                let result = match skills.iter()
-                    .find(|s| s.name.eq_ignore_ascii_case(want) || s.id.eq_ignore_ascii_case(want))
-                {
-                    Some(s) => {
-                        // Stage the skill's bundled resources into /work/skills. Interactive only,
-                        // because jobs are passed no skills at all. They land in the staging dir
-                        // already in dispatch_paths.
-                        let mut note = String::new();
-                        if shows_progress && !s.resources.is_empty() {
-                            let dir = skill_staging_dir();
-                            let mut staged = Vec::new();
-                            for src in crate::skills::skill_resource_paths(s) {
-                                if let Some(fname) = src.file_name() {
-                                    if std::fs::copy(&src, dir.join(fname)).is_ok() {
-                                        staged.push(format!("/work/skills/{}", fname.to_string_lossy()));
-                                    }
-                                }
-                            }
-                            if !staged.is_empty() {
-                                note = format!("\n\nBundled resources are available to run_python at: {}.", staged.join(", "));
-                            }
-                        }
-                        format!("SKILL: {}\n\n{}{}\n\n(Now follow these instructions to complete the task.)", s.name, s.body, note)
-                    }
-                    None => format!("No skill named \"{want}\". Available skills: {}.",
-                        skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")),
-                };
-                if shows_progress {
-                    let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
-                    let _ = app.emit("agent-tool-result", ToolResultEvent { failed: false, error_kind: None,
-                        name: name.clone(), image_note: None, result: result.clone(), full_result: String::new(), full_truncated: false, ui: None, images: Vec::new(), artifact: None });
-                }
-                conversation.lock().unwrap().push(WireMessage {
-                    role: "tool".into(), content: Some(result),
-                    tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None,
-                });
+            // The meta-tools answer from the run itself (see `answer_meta_tool`).
+            if let Some(result) = answer_meta_tool(name, args, tool_groups, &skills, &mut loaded_tools, shows_progress) {
+                refuse(Refusal { note: result, shown: Shown::CallAndResult });
                 continue;
             }
 
@@ -3175,7 +3184,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
     }
 
     // 0b. Model-authored HTML artifact — stashed for the agent loop to render inline (sandboxed
-    // iframe + Save). No file/tool access; display only. Skipped in !shows_progress (job) runs.
+    // iframe + Save). No file/tool access; display only. Skipped in silent (job) runs.
     if name == "create_artifact" {
         let title = args.get("title").and_then(|t| t.as_str()).unwrap_or("Artifact").to_string();
         let html = args.get("html").and_then(|h| h.as_str()).unwrap_or("").to_string();
@@ -3209,7 +3218,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
     // 0c. Local image generation — shell out to stable-diffusion.cpp (offline, no cloud). The PNG
     // is pushed as a data: URL onto pending_tool_images so the agent loop renders it inline, exactly
-    // like a Mapbox static map. Skipped-display in !shows_progress (job) runs, which have no UI.
+    // like a Mapbox static map. Skipped-display in silent (job) runs, which have no UI.
     if name == "generate_image" {
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
         let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("").trim().to_string();
@@ -3264,7 +3273,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
             .map(|s| s.image_gen_config.lock().unwrap().clone())
             .unwrap_or_default();
         // Stream sampling progress to the UI: a component model can run for minutes, and silence
-        // is indistinguishable from a hang. Jobs (!shows_progress) have no UI to report to.
+        // is indistinguishable from a hang. Jobs (silent) have no UI to report to.
         let progress_app = app.clone();
         let emit_progress = move |p: crate::image_gen::ImageProgress| {
             if shows_progress {
@@ -3341,7 +3350,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         let allow = crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false);
         let result = crate::tools::dispatch_builtin(name, args, &allow, web).await;
 
-        // In !shows_progress (job) mode, compose_email returns a large base64 string that
+        // In silent (job) mode, compose_email returns a large base64 string that
         // overwhelms the context window and causes the model to skip the send step.
         // Store the full result and return a short acknowledgment instead so the
         // model can proceed to the send step without needing to handle the raw value.
@@ -4759,7 +4768,7 @@ mod tests {
                 tool_groups: &groups,
                 openapi_specs: vec![spec],
                 max_steps: 6,
-                discover_tools: true, // discover_tools
+                discover_tools: true,
                 ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
             },
             &conversation, crate::run::RunMode::Chat, app.handle(),
@@ -4802,8 +4811,8 @@ mod tests {
         let r = agent_loop(
             AgentSetup {
                 tool_groups: &groups,
-                allowed_dirs: vec![], // allowed_dirs: no folder set
-                sandbox_paths: vec![path.clone()], // sandbox_paths: the attached file
+                allowed_dirs: vec![], // no folder set
+                sandbox_paths: vec![path.clone()], // the attached file
                 max_steps: 5,
                 ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
             },
@@ -4865,11 +4874,11 @@ mod tests {
 
         let result = agent_loop(
             AgentSetup {
-                verify_before_done: false, // verify_before_done: not exercised here
+                verify_before_done: false, // not exercised here
                 max_steps: 20,
-                web_tool_cap: 0, // web_tool_cap: default
-                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
-                skills: vec![], // skills
+                web_tool_cap: 0, // default
+                discover_tools: false, // exercise the legacy pre-flight path
+                skills: vec![],
                 ..AgentSetup::basic(&Backend::ollama(server.uri()), "qwen3.6:latest", "You are a helpful assistant.", &mcp)
             },
             &conversation, crate::run::RunMode::Chat, app.handle(), // allow_code_exec: not a job
@@ -5014,9 +5023,9 @@ mod tests {
                 tool_groups: &groups,
                 tool_cap: 5,
                 max_steps: 5,
-                web_tool_cap: 0, // web_tool_cap: default
-                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
-                skills: vec![], // skills
+                web_tool_cap: 0, // default
+                discover_tools: false, // exercise the legacy pre-flight path
+                skills: vec![],
                 ..AgentSetup::basic(&Backend::ollama(server.uri()), "m", "sys", &mcp)
             },
             &conversation, crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), app.handle(),
@@ -5281,9 +5290,9 @@ mod tests {
         let result = agent_loop(
             AgentSetup {
                 max_steps: 20,
-                web_tool_cap: 0, // web_tool_cap: default
-                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
-                skills: vec![], // skills
+                web_tool_cap: 0, // default
+                discover_tools: false, // exercise the legacy pre-flight path
+                skills: vec![],
                 ..AgentSetup::basic(&Backend::ollama(server.uri()), "qwen3.6:latest", "You are a helpful assistant.", &mcp)
             },
             &conversation, crate::run::RunMode::Chat, app.handle(),
@@ -5385,9 +5394,9 @@ mod tests {
             AgentSetup {
                 always_tools: &[tool("get_current_datetime")], // always-on tool, no selection LLM call
                 max_steps: 20,
-                web_tool_cap: 0, // web_tool_cap: default
-                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
-                skills: vec![], // skills
+                web_tool_cap: 0, // default
+                discover_tools: false, // exercise the legacy pre-flight path
+                skills: vec![],
                 ..AgentSetup::basic(&backend, "gpt-4o-mini", "You are helpful.", &mcp)
             },
             &conversation, crate::run::RunMode::Chat, app.handle(),
@@ -5479,10 +5488,10 @@ mod tests {
             AgentSetup {
                 always_tools: &schemas,
                 openapi_specs: vec![spec],
-                tool_result_limit: 0, // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
                 max_steps: 20,
                 ..AgentSetup::basic(&backend, "gpt-4o-mini", "You are helpful.", &mcp)
             },
+            // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
             &conversation, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: false, changes: true }), app.handle(),
         ).await;
         assert!(result.is_ok(), "run should complete: {result:?}");
@@ -5523,6 +5532,22 @@ mod tests {
         let mut guards = CallGuards::new(Default::default(), 10);
         guards.emitted_artifact_titles = seen.to_vec();
         guards.duplicate_artifact("create_artifact", &serde_json::json!({ "title": title })).is_some()
+    }
+
+    #[test]
+    fn use_skill_returns_the_named_skill_or_lists_the_skills() {
+        let skill: crate::skills::RegisteredSkill = serde_json::from_value(serde_json::json!({
+            "id": "deck", "name": "Slide deck", "description": "Make slides", "body": "Use python-pptx."
+        })).unwrap();
+        let skills = [skill];
+        let mut loaded = Vec::new();
+        let got = answer_meta_tool("use_skill", &serde_json::json!({ "name": "slide DECK" }), &[], &skills, &mut loaded, true)
+            .expect("a meta-tool");
+        assert!(got.starts_with("SKILL: Slide deck\n\nUse python-pptx."), "{got}");
+        let got = answer_meta_tool("use_skill", &serde_json::json!({ "name": "nope" }), &[], &skills, &mut loaded, true).unwrap();
+        assert_eq!(got, "No skill named \"nope\". Available skills: Slide deck.");
+        assert!(answer_meta_tool("read_file", &serde_json::json!({}), &[], &skills, &mut loaded, true).is_none(),
+            "any other tool is left to the guards and dispatch");
     }
 
     #[test]
@@ -5803,9 +5828,9 @@ mod tests {
             AgentSetup {
                 always_tools: &[tool("list_files")], // always-on tool → first request carries tools
                 max_steps: 20,
-                web_tool_cap: 0, // web_tool_cap: default
-                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
-                skills: vec![], // skills
+                web_tool_cap: 0, // default
+                discover_tools: false, // exercise the legacy pre-flight path
+                skills: vec![],
                 ..AgentSetup::basic(&backend, "some/model", "You are helpful.", &mcp)
             },
             &conversation, crate::run::RunMode::Chat, app.handle(),
