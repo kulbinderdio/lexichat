@@ -1728,52 +1728,78 @@ fn looks_like_continuation(text: &str) -> bool {
     false
 }
 
+/// What an agent run is asked to do and with what (harness item 17: was 25 separate arguments).
+/// `AgentSetup::basic` gives the defaults; set the fields that differ.
+pub struct AgentSetup<'a> {
+    pub backend: &'a Backend,
+    pub model: &'a str,
+    pub system_prompt: &'a str,
+    /// Tools sent every step, never filtered (e.g. the wiki workflow).
+    pub always_tools: &'a [ToolSchema],
+    /// Discoverable tool groups; when numerous, narrowed per step to those relevant now.
+    pub tool_groups: &'a [ToolGroup],
+    /// Upper bound on tools shown to the model per step (0 → DEFAULT_TOOL_CAP).
+    pub tool_cap: usize,
+    pub options: Option<ChatOptions>,
+    pub keep_alive: Option<String>,
+    pub openapi_specs: Vec<RegisteredSpec>,
+    pub sparql_endpoints: Vec<RegisteredSparqlEndpoint>,
+    pub mcp_connections: &'a tokio::sync::Mutex<HashMap<String, MCPConnection>>,
+    pub allowed_dirs: Vec<String>,
+    /// Extra paths the run_python sandbox may access (e.g. user-attached files), in addition to
+    /// `allowed_dirs`. Empty for background jobs.
+    pub sandbox_paths: Vec<String>,
+    pub web: crate::tools::WebOptions,
+    /// Max chars of a tool result fed back to the model (0 → DEFAULT_TOOL_RESULT_LIMIT).
+    pub tool_result_limit: usize,
+    /// Per-profile "verify before done": when the model reaches a final answer after actually
+    /// using tools, run ONE more bounded turn (with tools) that re-reads state and confirms or
+    /// corrects the claim — a guard against the "false completion" failure mode. Off by default.
+    pub verify_before_done: bool,
+    pub max_steps: usize,
+    /// Per-turn cap on web_search + fetch_webpage calls (0 → default). A runaway guard; raise it
+    /// for research/scraping profiles that legitimately fetch many pages.
+    pub web_tool_cap: usize,
+    /// Discovery mode: when there are many tools, expose only built-ins + `find_tools` and let
+    /// the model load specialized tools on demand, instead of the LLM pre-flight. Jobs pass false.
+    pub discover_tools: bool,
+    /// On-demand capability recipes. Their descriptions go in the prompt; the model loads a body
+    /// via `use_skill`. Empty for background jobs.
+    pub skills: Vec<crate::skills::RegisteredSkill>,
+}
+
+impl<'a> AgentSetup<'a> {
+    /// No tools, no connectors, default limits (12 steps).
+    pub fn basic(backend: &'a Backend, model: &'a str, system_prompt: &'a str,
+        mcp_connections: &'a tokio::sync::Mutex<HashMap<String, MCPConnection>>) -> Self {
+        Self {
+            backend, model, system_prompt,
+            always_tools: &[], tool_groups: &[], tool_cap: 0,
+            options: None, keep_alive: None,
+            openapi_specs: vec![], sparql_endpoints: vec![], mcp_connections,
+            allowed_dirs: vec![], sandbox_paths: vec![],
+            web: 10.into(), tool_result_limit: 0,
+            verify_before_done: false, max_steps: 12, web_tool_cap: 0,
+            discover_tools: false, skills: vec![],
+        }
+    }
+}
+
 pub async fn agent_loop<R: tauri::Runtime>(
-    backend: &Backend,
-    model: &str,
-    system_prompt: &str,
-    // Tools sent every step, never filtered (e.g. the wiki workflow).
-    always_tools: &[ToolSchema],
-    // Discoverable tool groups; when numerous, narrowed per step to those relevant now.
-    tool_groups: &[ToolGroup],
-    // Upper bound on tools shown to the model per step (0 → DEFAULT_TOOL_CAP).
-    tool_cap: usize,
-    options: Option<ChatOptions>,
-    keep_alive: Option<String>,
+    setup: AgentSetup<'_>,
     // This run's own state: its conversation, cancel token, token count and what its tool calls
     // left to show (harness item 17).
     run: &crate::run::RunContext,
-    openapi_specs: Vec<RegisteredSpec>,
-    sparql_endpoints: Vec<RegisteredSparqlEndpoint>,
-    mcp_connections: &tokio::sync::Mutex<HashMap<String, MCPConnection>>,
-    allowed_dirs: Vec<String>,
-    // Extra paths the run_python sandbox may access (e.g. user-attached files),
-    // in addition to `allowed_dirs`. Empty for background jobs.
-    sandbox_paths: Vec<String>,
-    web: impl Into<crate::tools::WebOptions>,
-    // Max chars of a tool result fed back to the model (0 → DEFAULT_TOOL_RESULT_LIMIT).
-    tool_result_limit: usize,
-    app: &AppHandle<R>,
-    // A chat or a job, and what that changes (harness item 17; was `!shows_progress` + `job_grants`).
+    // A chat or a job, and what that changes (harness item 17; was `silent` + `job_grants`).
     // A job carries what it was allowed in advance (code, changes); a chat asks the user.
     mode: crate::run::RunMode,
-    // Per-profile "verify before done": when the model reaches a final answer after actually using
-    // tools, run ONE more bounded turn (with tools) that re-reads state and confirms or corrects
-    // the claim — a guard against the "false completion" failure mode. Off by default.
-    verify_before_done: bool,
-    max_steps: usize,
-    // Per-turn cap on web_search + fetch_webpage calls (0 → default). A runaway guard; raise it for
-    // research/scraping profiles that legitimately fetch many pages.
-    web_tool_cap: usize,
-    // Set by the Stop button; checked between steps and while streaming to abort the run.
-    // Discovery mode: when there are many tools, expose only built-ins + `find_tools` and let the
-    // model load specialized tools on demand, instead of the LLM pre-flight. Jobs pass false.
-    discover_tools: bool,
-    // On-demand capability recipes. Their descriptions go in the prompt; the model loads a body via
-    // `use_skill`. Empty for background jobs.
-    skills: Vec<crate::skills::RegisteredSkill>,
+    app: &AppHandle<R>,
 ) -> anyhow::Result<RunOutcome> {
-    let web: crate::tools::WebOptions = web.into();
+    let AgentSetup {
+        backend, model, system_prompt, always_tools, tool_groups, tool_cap, options, keep_alive,
+        openapi_specs, sparql_endpoints, mcp_connections, allowed_dirs, sandbox_paths, web,
+        tool_result_limit, verify_before_done, max_steps, web_tool_cap, discover_tools, skills,
+    } = setup;
     let conversation: &Mutex<Vec<WireMessage>> = &run.conversation;
     let cancel = run.cancel.clone();
     let shows_progress = mode.shows_progress();
@@ -3835,10 +3861,14 @@ mod tests {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
 
         let r = agent_loop(
-            &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
-            &conversation, vec![], vec![], &mcp,
-            vec![base.to_string_lossy().to_string()], vec![],
-            10, 0, app.handle(), crate::run::RunMode::Chat, false, 5, 0, false, vec![],).await;
+            AgentSetup {
+                tool_groups: &groups,
+                allowed_dirs: vec![base.to_string_lossy().to_string()],
+                max_steps: 5,
+                ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
+        ).await;
 
         assert!(r.is_ok(), "{r:?}");
         assert!(file.exists(), "a tool that was never offered must not run");
@@ -3867,10 +3897,14 @@ mod tests {
         let done = std::sync::atomic::AtomicBool::new(false);
         let run = async {
             let r = agent_loop(
-                &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
-                &conversation, vec![], vec![], &mcp,
-                vec![dir.to_string_lossy().to_string()], vec![],
-                10, 0, app.handle(), crate::run::RunMode::Chat, false, 6, 0, false, vec![],).await;
+                AgentSetup {
+                    tool_groups: &groups,
+                    allowed_dirs: vec![dir.to_string_lossy().to_string()],
+                    max_steps: 6,
+                    ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
+                },
+                &conversation, crate::run::RunMode::Chat, app.handle(),
+            ).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             r
         };
@@ -3951,9 +3985,14 @@ mod tests {
         });
         let conversation = user_says("Save the notes.");
         let groups = vec![ToolGroup { label: "Disk".into(), description: "Disk".into(), tools: schemas }];
-        agent_loop(&Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Chat, false,
-            5, 0, false, vec![]).await.unwrap();
+        agent_loop(
+            AgentSetup {
+                tool_groups: &groups,
+                max_steps: 5,
+                ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
+        ).await.unwrap();
 
         let shown = events.lock().unwrap().iter().find(|e| e["name"] == "disk_fail").cloned()
             .expect("a tool-result event for the call");
@@ -4005,10 +4044,15 @@ mod tests {
         let app = crate::test_rig::mock_app_with_state();
         let conversation = user_says("How many A1 are in stock?");
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
-        agent_loop(&backend, "m", "sys", &[],
-            &[ToolGroup { label: "Shop".into(), description: "Shop".into(), tools: schemas }], 0, None, None,
-            &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false,
-            5, 0, false, vec![]).await.unwrap();
+        agent_loop(
+            AgentSetup {
+                tool_groups: &[ToolGroup { label: "Shop".into(), description: "Shop".into(), tools: schemas }],
+                openapi_specs: vec![spec],
+                max_steps: 5,
+                ..AgentSetup::basic(&backend, "m", "sys", &mcp)
+            },
+            &conversation, crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), app.handle(),
+        ).await.unwrap();
 
         let conv = conversation.lock().unwrap();
         let result = conv.iter().find(|m| m.role == "tool").and_then(|m| m.content.clone()).unwrap_or_default();
@@ -4196,9 +4240,15 @@ mod tests {
     ) -> anyhow::Result<RunOutcome> {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
         agent_loop(
-            &Backend::ollama(model_url.to_string()), "m", "sys", &[], &groups, 0, None, None,
-            &crate::run::RunContext::new(conversation.conversation.clone(), cancel), specs, vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), crate::run::RunMode::Chat, verify, max_steps, 0, false, vec![],).await
+            AgentSetup {
+                tool_groups: &groups,
+                openapi_specs: specs,
+                verify_before_done: verify,
+                max_steps,
+                ..AgentSetup::basic(&Backend::ollama(model_url.to_string()), "m", "sys", &mcp)
+            },
+            &crate::run::RunContext::new(conversation.conversation.clone(), cancel), crate::run::RunMode::Chat, app.handle(),
+        ).await
     }
 
     fn no_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
@@ -4337,9 +4387,13 @@ mod tests {
         let groups = [builtin_group(&["fetch_webpage"])];
         let stop_run = crate::run::RunContext::new(conversation.conversation.clone(), cancel.clone());
         let run = agent_loop(
-            &backend, "m", "sys", &[], &groups, 0, None, None,
-            &stop_run, vec![], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false, 10, 0, false, vec![],);
+            AgentSetup {
+                tool_groups: &groups,
+                max_steps: 10,
+                ..AgentSetup::basic(&backend, "m", "sys", &mcp)
+            },
+            &stop_run, crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), app.handle(),
+        );
         let press_stop = async {
             while web.received_requests().await.unwrap_or_default().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4371,9 +4425,13 @@ mod tests {
         let groups = [builtin_group(&["fetch_webpage"])];
         let stop_run = crate::run::RunContext::new(conversation.conversation.clone(), cancel.clone());
         let run = agent_loop(
-            &backend, "m", "sys", &[], &groups, 0, None, None,
-            &stop_run, vec![], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false, 1, 0, false, vec![],);
+            AgentSetup {
+                tool_groups: &groups,
+                max_steps: 1,
+                ..AgentSetup::basic(&backend, "m", "sys", &mcp)
+            },
+            &stop_run, crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), app.handle(),
+        );
         let press_stop = async {
             while web.received_requests().await.unwrap_or_default().is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -4435,9 +4493,17 @@ mod tests {
         let done = std::sync::atomic::AtomicBool::new(false);
         let run = async {
             let r = agent_loop(
-                &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, options, None,
-                &conversation, specs, vec![], &mcp, dirs, vec![],
-                10, 40_000, app.handle(), crate::run::RunMode::Chat, false, 8, 0, false, vec![],).await;
+                AgentSetup {
+                    tool_groups: &groups,
+                    options,
+                    openapi_specs: specs,
+                    allowed_dirs: dirs,
+                    tool_result_limit: 40_000,
+                    max_steps: 8,
+                    ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
+                },
+                &conversation, crate::run::RunMode::Chat, app.handle(),
+            ).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             r
         };
@@ -4611,11 +4677,15 @@ mod tests {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
 
         let r = agent_loop(
-            &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
-            &conversation, vec![spec], vec![], &mcp, vec![], vec![],
-            10, 0, app.handle(), crate::run::RunMode::Chat, false, 6, 0,
-            true, // discover_tools
-            vec![],).await;
+            AgentSetup {
+                tool_groups: &groups,
+                openapi_specs: vec![spec],
+                max_steps: 6,
+                discover_tools: true, // discover_tools
+                ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
+        ).await;
 
         assert!(r.is_ok(), "{r:?}");
         let conv = conversation.lock().unwrap();
@@ -4652,11 +4722,15 @@ mod tests {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
 
         let r = agent_loop(
-            &Backend::ollama(model.uri()), "m", "sys", &[], &groups, 0, None, None,
-            &conversation, vec![], vec![], &mcp,
-            vec![],            // allowed_dirs: no folder set
-            vec![path.clone()], // sandbox_paths: the attached file
-            10, 0, app.handle(), crate::run::RunMode::Chat, false, 5, 0, false, vec![],).await;
+            AgentSetup {
+                tool_groups: &groups,
+                allowed_dirs: vec![], // allowed_dirs: no folder set
+                sandbox_paths: vec![path.clone()], // sandbox_paths: the attached file
+                max_steps: 5,
+                ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
+        ).await;
 
         assert!(r.is_ok(), "{r:?}");
         let conv = conversation.lock().unwrap();
@@ -4712,29 +4786,15 @@ mod tests {
             tokio::sync::Mutex::new(HashMap::new());
 
         let result = agent_loop(
-            &Backend::ollama(server.uri()),
-            "qwen3.6:latest",
-            "You are a helpful assistant.",
-            &[],
-            &[],
-            0,
-            None,
-            None,
-            &conversation,
-            vec![],
-            vec![],
-            &mcp,
-            vec![],
-            vec![],
-            10,
-            0,
-            app.handle(),
-            crate::run::RunMode::Chat, // allow_code_exec: not a job
-            false, // verify_before_done: not exercised here
-            20,
-            0, // web_tool_cap: default
-            false, // discover_tools: exercise the legacy pre-flight path
-            vec![], // skills
+            AgentSetup {
+                verify_before_done: false, // verify_before_done: not exercised here
+                max_steps: 20,
+                web_tool_cap: 0, // web_tool_cap: default
+                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
+                skills: vec![], // skills
+                ..AgentSetup::basic(&Backend::ollama(server.uri()), "qwen3.6:latest", "You are a helpful assistant.", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(), // allow_code_exec: not a job
         )
         .await;
 
@@ -4872,11 +4932,16 @@ mod tests {
             tokio::sync::Mutex::new(HashMap::new());
 
         let result = agent_loop(
-            &Backend::ollama(server.uri()), "m", "sys", &[], &groups, 5, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), false, 5,
-            0, // web_tool_cap: default
-            false, // discover_tools: exercise the legacy pre-flight path
-            vec![], // skills
+            AgentSetup {
+                tool_groups: &groups,
+                tool_cap: 5,
+                max_steps: 5,
+                web_tool_cap: 0, // web_tool_cap: default
+                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
+                skills: vec![], // skills
+                ..AgentSetup::basic(&Backend::ollama(server.uri()), "m", "sys", &mcp)
+            },
+            &conversation, crate::run::RunMode::Job(crate::policy::JobGrants::from(false)), app.handle(),
         ).await;
         assert!(result.is_ok(), "run should complete: {result:?}");
     }
@@ -5136,11 +5201,14 @@ mod tests {
             tokio::sync::Mutex::new(HashMap::new());
 
         let result = agent_loop(
-            &Backend::ollama(server.uri()), "qwen3.6:latest", "You are a helpful assistant.", &[], &[], 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(), crate::run::RunMode::Chat, false, 20,
-            0, // web_tool_cap: default
-            false, // discover_tools: exercise the legacy pre-flight path
-            vec![], // skills
+            AgentSetup {
+                max_steps: 20,
+                web_tool_cap: 0, // web_tool_cap: default
+                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
+                skills: vec![], // skills
+                ..AgentSetup::basic(&Backend::ollama(server.uri()), "qwen3.6:latest", "You are a helpful assistant.", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
         )
         .await;
 
@@ -5236,14 +5304,15 @@ mod tests {
             tokio::sync::Mutex::new(HashMap::new());
 
         let result = agent_loop(
-            &backend, "gpt-4o-mini", "You are helpful.",
-            &[tool("get_current_datetime")], // always-on tool, no selection LLM call
-            &[], 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0,
-            app.handle(), crate::run::RunMode::Chat, false, 20,
-            0, // web_tool_cap: default
-            false, // discover_tools: exercise the legacy pre-flight path
-            vec![], // skills
+            AgentSetup {
+                always_tools: &[tool("get_current_datetime")], // always-on tool, no selection LLM call
+                max_steps: 20,
+                web_tool_cap: 0, // web_tool_cap: default
+                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
+                skills: vec![], // skills
+                ..AgentSetup::basic(&backend, "gpt-4o-mini", "You are helpful.", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
         ).await;
 
         assert!(result.is_ok(), "OpenAI run should complete: {result:?}");
@@ -5329,11 +5398,14 @@ mod tests {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
 
         let result = agent_loop(
-            &backend, "gpt-4o-mini", "You are helpful.", &schemas, &[], 0, None, None,
-            &conversation, vec![spec], vec![], &mcp, vec![], vec![], 10, 0,
-            // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
-            app.handle(), crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: false, changes: true }), false, 20, 0,
-            false, vec![],
+            AgentSetup {
+                always_tools: &schemas,
+                openapi_specs: vec![spec],
+                tool_result_limit: 0, // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
+                max_steps: 20,
+                ..AgentSetup::basic(&backend, "gpt-4o-mini", "You are helpful.", &mcp)
+            },
+            &conversation, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: false, changes: true }), app.handle(),
         ).await;
         assert!(result.is_ok(), "run should complete: {result:?}");
         let convo = conversation.lock().unwrap();
@@ -5574,14 +5646,15 @@ mod tests {
             tokio::sync::Mutex::new(HashMap::new());
 
         let result = agent_loop(
-            &backend, "some/model", "You are helpful.",
-            &[tool("list_files")], // always-on tool → first request carries tools
-            &[], 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0,
-            app.handle(), crate::run::RunMode::Chat, false, 20,
-            0, // web_tool_cap: default
-            false, // discover_tools: exercise the legacy pre-flight path
-            vec![], // skills
+            AgentSetup {
+                always_tools: &[tool("list_files")], // always-on tool → first request carries tools
+                max_steps: 20,
+                web_tool_cap: 0, // web_tool_cap: default
+                discover_tools: false, // discover_tools: exercise the legacy pre-flight path
+                skills: vec![], // skills
+                ..AgentSetup::basic(&backend, "some/model", "You are helpful.", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
         ).await;
 
         assert!(result.is_ok(), "run should survive an unsupported-tools endpoint: {result:?}");

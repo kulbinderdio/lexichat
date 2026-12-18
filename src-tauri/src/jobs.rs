@@ -740,15 +740,19 @@ pub async fn execute_job<R: tauri::Runtime>(
 
         let job_groups = job_tool_groups(all_tools);
         let r = agent_loop(
-            &backend, &job.model, &system_prompt, &[], &job_groups, 0,
-            options.clone(), None, &run,
-            registered_specs, Vec::new(), &temp_mcp,
-            crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
-            Vec::new(), // no attached-file sandbox paths in jobs
-            crate::tools::WebOptions { search_results: 10, reader_fallback: ctx.web_reader_fallback },
-            0, app, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), false, 25, 0, // tool_result_limit=default; 25 steps; web_tool_cap=default
-            false, // discover_tools: jobs keep the deterministic LLM pre-flight
-            Vec::new(), // skills: interactive only
+            crate::ollama::AgentSetup {
+                tool_groups: &job_groups,
+                options: options.clone(),
+                openapi_specs: registered_specs,
+                allowed_dirs: crate::tools::file_tool_allow_list(&ctx.allowed_dirs, &[], ctx.full_disk_access),
+                sandbox_paths: Vec::new(), // no attached-file sandbox paths in jobs
+                web: crate::tools::WebOptions { search_results: 10, reader_fallback: ctx.web_reader_fallback },
+                max_steps: 25,
+                discover_tools: false, // jobs keep the deterministic LLM pre-flight
+                skills: Vec::new(), // interactive only
+                ..crate::ollama::AgentSetup::basic(&backend, &job.model, &system_prompt, &temp_mcp)
+            },
+            &run, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), app,
         ).await;
         // temp_mcp drops here → MCPConnections drop → kill_on_drop kills stdio processes
         r
@@ -773,13 +777,18 @@ pub async fn execute_job<R: tauri::Runtime>(
 
         let job_groups = job_tool_groups(all_tools);
         agent_loop(
-            &backend, &job.model, &system_prompt, &[], &job_groups, 0,
-            options.clone(), None, &run,
-            specs, Vec::new(), &state.mcp_connections, allowed_dirs,
-            Vec::new(), // no attached-file sandbox paths in jobs
-            10, 0, app, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), false, 25, 0, // web_search=10, tool_result_limit=default; 25 steps; web_tool_cap=default
-            false, // discover_tools: jobs keep the deterministic LLM pre-flight
-            Vec::new(), // skills: interactive only
+            crate::ollama::AgentSetup {
+                tool_groups: &job_groups,
+                options: options.clone(),
+                openapi_specs: specs,
+                allowed_dirs,
+                sandbox_paths: Vec::new(), // no attached-file sandbox paths in jobs
+                max_steps: 25,
+                discover_tools: false, // jobs keep the deterministic LLM pre-flight
+                skills: Vec::new(), // interactive only
+                ..crate::ollama::AgentSetup::basic(&backend, &job.model, &system_prompt, &state.mcp_connections)
+            },
+            &run, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), app,
         ).await
     };
 
@@ -1232,9 +1241,15 @@ mod tests {
         run.lock().unwrap().push(crate::ollama::WireMessage {
             role: "user".into(), content: Some(ask.into()),
             tool_calls: None, tool_call_id: None, name: None, images: None });
-        crate::ollama::agent_loop(&crate::ollama::Backend::ollama(model_url), "m", "sys", &[], &groups, 0,
-            None, None, &run, specs, vec![], &state.mcp_connections, vec![], vec![], 10, 0,
-            app.handle(), crate::run::RunMode::Chat, false, 10, 0, false, vec![]).await.unwrap();
+        crate::ollama::agent_loop(
+            crate::ollama::AgentSetup {
+                tool_groups: &groups,
+                openapi_specs: specs,
+                max_steps: 10,
+                ..crate::ollama::AgentSetup::basic(&crate::ollama::Backend::ollama(model_url), "m", "sys", &state.mcp_connections)
+            },
+            &run, crate::run::RunMode::Chat, app.handle(),
+        ).await.unwrap();
     }
 
     fn builtin_group(names: &[&str]) -> crate::ollama::ToolGroup {

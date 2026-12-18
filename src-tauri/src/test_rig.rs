@@ -222,9 +222,12 @@ mod tests {
         }]);
         let mcp = tokio::sync::Mutex::new(std::collections::HashMap::new());
         let r = crate::ollama::agent_loop(
-            &crate::ollama::Backend::ollama(model.uri()), "m", "sys", &[], &[], 0, None, None,
-            &conversation, vec![], vec![], &mcp, vec![], vec![], 10, 0, app.handle(),
-            crate::run::RunMode::Chat, false, 5, 0, false, vec![],).await;
+            crate::ollama::AgentSetup {
+                max_steps: 5,
+                ..crate::ollama::AgentSetup::basic(&crate::ollama::Backend::ollama(model.uri()), "m", "sys", &mcp)
+            },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
+        ).await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(conversation.lock().unwrap().last().unwrap().content.as_deref(),
             Some("Hello from the fake model."));

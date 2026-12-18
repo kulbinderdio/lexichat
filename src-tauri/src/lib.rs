@@ -1012,41 +1012,38 @@ async fn chat_turn<R: tauri::Runtime>(
     };
 
     ollama::agent_loop(
-        &backend,
-        &args.model,
-        &args.system_prompt,
-        &always_tools,
-        &tool_groups,
-        args.max_tools.unwrap_or(0),
-        options,
-        args.keep_alive.clone(),
-        &run,
-        specs_snapshot,
-        sparql_snapshot,
-        &state.mcp_connections,
-        allowed_dirs_snapshot,
-        {
-            // The sandbox may read/write attached files. Attached IMAGES are included too (in
-            // addition to being base64'd for vision above) so they stage into /work/uploads and
-            // run_python (Pillow) can open/edit the actual pixels — otherwise the model has no path
-            // to the photo and loops searching the user's folders for it.
-            let mut p = args.file_paths.clone();
-            p.extend(args.image_paths.iter().cloned());
-            // Earlier attachments stay reachable for the whole conversation.
-            p.extend(args.prior_file_paths.iter().cloned());
-            p.sort();
-            p.dedup();
-            p
+        ollama::AgentSetup {
+            always_tools: &always_tools,
+            tool_groups: &tool_groups,
+            tool_cap: args.max_tools.unwrap_or(0),
+            options,
+            keep_alive: args.keep_alive.clone(),
+            openapi_specs: specs_snapshot,
+            sparql_endpoints: sparql_snapshot,
+            allowed_dirs: allowed_dirs_snapshot,
+            sandbox_paths: {
+                // The sandbox may read/write attached files. Attached IMAGES are included too (in
+                // addition to being base64'd for vision above) so they stage into /work/uploads and
+                // run_python (Pillow) can open/edit the actual pixels — otherwise the model has no path
+                // to the photo and loops searching the user's folders for it.
+                let mut p = args.file_paths.clone();
+                p.extend(args.image_paths.iter().cloned());
+                // Earlier attachments stay reachable for the whole conversation.
+                p.extend(args.prior_file_paths.iter().cloned());
+                p.sort();
+                p.dedup();
+                p
+            },
+            web,
+            tool_result_limit: args.tool_result_limit.unwrap_or(0), // 0 → default
+            verify_before_done: args.verify_before_done, // verify-before-done: per-profile opt-in
+            max_steps: if args.max_steps == 0 { usize::MAX } else { args.max_steps.max(1) }, // 0 = no limit; else uncapped (loop guards still stop runaways)
+            web_tool_cap: args.web_tool_cap.unwrap_or(0), // 0 → default web-tool cap
+            discover_tools: true, // interactive chat uses find_tools discovery for large tool sets
+            skills: skills_snapshot,
+            ..ollama::AgentSetup::basic(&backend, &args.model, &args.system_prompt, &state.mcp_connections)
         },
-        web,
-        args.tool_result_limit.unwrap_or(0), // 0 → default
-        &app,
-        crate::run::RunMode::Chat, // a chat: progress is shown, and the user answers approval prompts
-        args.verify_before_done, // verify-before-done: per-profile opt-in
-        if args.max_steps == 0 { usize::MAX } else { args.max_steps.max(1) }, // 0 = no limit; else uncapped (loop guards still stop runaways)
-        args.web_tool_cap.unwrap_or(0), // 0 → default web-tool cap
-        true, // discover_tools: interactive chat uses find_tools discovery for large tool sets
-        skills_snapshot,
+        &run, crate::run::RunMode::Chat, &app, // a chat: progress is shown, and the user answers approval prompts
     )
     .await
     // A chat shows how it ended through its own events; the outcome matters to jobs.
