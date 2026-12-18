@@ -204,6 +204,8 @@ All file tools are sandboxed — they only operate within directories you explic
 
 **Approvals.** Reading runs freely, but anything that changes or sends asks first: deleting, overwriting or moving a file, deleting a wiki page, API writes, every Python script, and tools on MCP servers you haven't marked as trusted. The prompt shows the real file path, request address, email recipient or server — taken from the request itself, not from the assistant's description. "Allow for this session" covers that one exact action until LexiChat quits. Scheduled jobs can't ask, so they need **Allow changes without asking** (and **Allow this job to run code** for Python) switched on per job.
 
+**Planted instructions.** Once a chat has read text from outside — a web page, search results, an API or MCP result — anything that could send your information out asks first, including opening another web address (you can allow a site for the rest of that reply). The prompt explains why. This lasts until you start a new chat.
+
 **Keys.** API keys, tokens and MCP environment values are kept in the system keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service), not in LexiChat's settings or job files. Where there's no keychain, LexiChat never falls back to plain text: it asks for a key the first time it's needed in a session and keeps it in memory until you quit.
 
 **Undo.** Before the assistant overwrites a file or moves one on top of another, LexiChat keeps a copy in its own data folder, and an **Undo** button appears next to the change in the chat. Copies are kept for 30 days or until they reach 500 MB. Deleted files go to the system bin (Trash / Recycle Bin), never straight to permanent deletion — where there is no bin, the file is left alone.

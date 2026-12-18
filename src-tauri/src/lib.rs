@@ -58,6 +58,12 @@ pub struct AppState {
     /// "Allow for this session" answers: one exact action each (`policy::ApprovalRequest::key`).
     /// In memory only, so they end when the app quits. Never consulted for jobs.
     pub session_approvals: Mutex<std::collections::HashSet<String>>,
+    /// This chat has read untrusted text (harness item 8): see `policy::Caution`. Lives here, not
+    /// in the messages, so context trimming can't clear it. Cleared by New chat; recomputed from
+    /// the history when a saved chat is opened.
+    pub chat_tainted: std::sync::atomic::AtomicBool,
+    /// Sites allowed for the rest of the current run ("Allow this site for this run").
+    pub run_allowed_hosts: Mutex<std::collections::HashSet<String>>,
     /// `secret-needed` prompts waiting for `provide_secret`, keyed by id.
     pub pending_secret_asks: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Option<String>>>>,
     /// In-flight `run_python` executions, keyed by request id: the agent loop parks a oneshot
@@ -172,6 +178,8 @@ impl Default for AppState {
             approval_seq: std::sync::atomic::AtomicU64::new(1),
             session_approvals: Mutex::new(std::collections::HashSet::new()),
             pending_secret_asks: Mutex::new(HashMap::new()),
+            chat_tainted: std::sync::atomic::AtomicBool::new(false),
+            run_allowed_hosts: Mutex::new(std::collections::HashSet::new()),
             pending_python_result: Mutex::new(HashMap::new()),
             python_request_seq: std::sync::atomic::AtomicU64::new(0),
             pending_tool_ui: Mutex::new(None),
@@ -351,6 +359,8 @@ async fn reset_conversation(state: State<'_, AppState>) -> Result<(), String> {
     state.cancel.lock().unwrap().store(true, std::sync::atomic::Ordering::SeqCst);
     state.conversation.lock().unwrap().clear();
     *state.active_conversation_id.lock().unwrap() = None;
+    // New chat: no untrusted text in the history any more (harness item 8).
+    state.chat_tainted.store(false, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 
@@ -548,6 +558,10 @@ fn load_conversation(
     state: State<'_, AppState>,
 ) -> Result<LoadedConversation, String> {
     let conv = history::load_one(&args.id).ok_or("conversation not found")?;
+    // A saved chat that read untrusted text still has it in its history (harness item 8).
+    let tainted = conv.wire.iter()
+        .any(|m| m.role == "tool" && m.name.as_deref().is_some_and(policy::untrusted_result_name));
+    state.chat_tainted.store(tainted, std::sync::atomic::Ordering::SeqCst);
     let (attachments, missing_attachments) = history::split_attachments(&conv.attachments);
     *state.conversation.lock().unwrap() = conv.wire;
     *state.active_conversation_id.lock().unwrap() = Some(args.id);
@@ -754,6 +768,8 @@ async fn send_message(
     // Supersede any previous run: cancel its (distinct) token and install a fresh one for this run,
     // so a stopped run can't be revived by this new one and leak its answer into this chat.
     let cancel = supersede_run(&state.cancel);
+    // "Allow this site for this run" answers belong to the run that gave them.
+    state.run_allowed_hosts.lock().unwrap().clear();
     // Reset the per-turn token accumulator (the stream parser sums into it; the frontend reads it
     // back via record_turn_usage when the turn ends).
     *state.turn_tokens.lock().unwrap() = (0, 0);
@@ -1031,6 +1047,8 @@ pub enum ApprovalAnswer {
     Once,
     /// Allow this exact action again until the app quits.
     Session,
+    /// Allow this web site for the rest of the run (web fetches asked because of untrusted text).
+    Host,
 }
 
 /// Route an answer to the prompt with this id. Unknown ids (already timed out, or stopped) are ignored.

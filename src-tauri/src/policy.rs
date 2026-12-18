@@ -42,7 +42,49 @@ pub enum ToolFacts {
     Builtin,
     OpenApi { method: String, url: String },
     Mcp { server: String, address: String, raw_name: String, trusted: bool, read_only: bool, destructive: bool },
+    Sparql,
     Other,
+}
+
+/// What the chat has been exposed to (harness item 8). Once it has read text from outside —
+/// a web page, search results, an API, SPARQL or MCP result — that text may carry planted
+/// instructions, so anything that can send information out asks first.
+#[derive(Clone, Debug, Default)]
+pub struct Caution {
+    /// The chat has read untrusted text. Held in app state, not the messages, so trimming the
+    /// context cannot clear it; cleared by New chat.
+    pub untrusted_read: bool,
+    /// Sites the user allowed for the rest of this run ("Allow this site for this run").
+    pub allowed_hosts: std::collections::HashSet<String>,
+}
+
+/// Shown in every prompt the caution causes, so the user knows why the app is asking.
+pub const CAUTION_REASON: &str = "This chat has read text from outside (a web page, search results, \
+    an API or MCP result). That text could contain hidden instructions telling the assistant to \
+    send your information somewhere, so anything that can send data out needs your OK.";
+
+/// Does this tool bring text from outside into the conversation?
+pub fn reads_untrusted(name: &str, facts: &ToolFacts) -> bool {
+    matches!(name, "web_search" | "fetch_webpage")
+        || matches!(facts, ToolFacts::OpenApi { .. } | ToolFacts::Mcp { .. } | ToolFacts::Sparql)
+}
+
+/// The same question for a tool result found in a saved chat (no registries to ask): anything
+/// that is not one of LexiChat's own local tools counts as outside text.
+pub fn untrusted_result_name(name: &str) -> bool {
+    const LOCAL: &[&str] = &["list_files", "read_file", "write_file", "search_files", "search_in_files",
+        "get_file_info", "list_directory_tree", "create_directory", "move_file", "delete_file",
+        "find_old_files", "get_current_datetime", "compose_email", "generate_image", "run_python",
+        "create_artifact", "create_report", "find_tools", "use_skill"];
+    !(LOCAL.contains(&name) || name.starts_with("wiki_"))
+}
+
+/// The host of an http(s) address, lower-cased.
+pub fn host_of(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    let host = host.split(':').next()?.to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -65,6 +107,9 @@ pub struct ApprovalRequest {
     pub details: Vec<Detail>,
     /// The script, for run_python.
     pub code: Option<String>,
+    /// For a web fetch asked because of the caution: the site, so the prompt can offer "Allow this
+    /// site for this run".
+    pub host: Option<String>,
     /// Identifies this exact action for "allow for this session": the tool, what it acts on
     /// (resolved path, URL, server address) and its exact arguments. Never sent to the webview.
     #[serde(skip)]
@@ -80,6 +125,46 @@ pub enum Decision {
 /// Decide whether `name(args)` may run straight away. `allow_list` is the file tools' folder list
 /// (a file outside it is refused by the tool itself, so asking about it would only add noise).
 pub fn decide(name: &str, args: &Value, facts: &ToolFacts, allow_list: &[String]) -> Decision {
+    decide_with(name, args, facts, allow_list, &Caution::default())
+}
+
+/// [`decide`], plus the caution rule (harness item 8): after untrusted text, anything that can
+/// send information out asks, and says why. The rule — not the "data, not instructions" label on
+/// the text — is the protection.
+pub fn decide_with(name: &str, args: &Value, facts: &ToolFacts, allow_list: &[String], caution: &Caution) -> Decision {
+    let base = decide_base(name, args, facts, allow_list);
+    if !caution.untrusted_read { return base; }
+    let why = || detail("Why", CAUTION_REASON);
+    match (base, name, facts) {
+        // Already asking because it sends something out: add the reason.
+        (Decision::Ask(mut r), _, ToolFacts::OpenApi { .. } | ToolFacts::Mcp { .. }) => {
+            r.details.push(why());
+            Decision::Ask(r)
+        }
+        (Decision::Ask(r), _, _) => Decision::Ask(r),
+        // A web address can carry data out in its path or query.
+        (Decision::Allow, "fetch_webpage", _) => {
+            let url = args.get("url").and_then(|u| u.as_str()).unwrap_or("");
+            let host = host_of(url);
+            if host.as_ref().is_some_and(|h| caution.allowed_hosts.contains(h)) { return Decision::Allow; }
+            match ask(name, args, "Open this web address?", vec![detail("Address", url), why()], None) {
+                Decision::Ask(mut r) => { r.host = host; Decision::Ask(r) }
+                d => d,
+            }
+        }
+        // A trusted server's tools ran freely; after untrusted text only read-only ones do.
+        (Decision::Allow, _, ToolFacts::Mcp { server, address, raw_name, read_only: false, .. }) => {
+            let mut d = vec![detail("Server", format!("{server} ({address})")), detail("Tool", raw_name.clone())];
+            d.extend(recipients(args));
+            d.push(detail("Arguments", pretty(args)));
+            d.push(why());
+            ask(name, args, &format!("Run a tool on {server}?"), d, None)
+        }
+        (d, _, _) => d,
+    }
+}
+
+fn decide_base(name: &str, args: &Value, facts: &ToolFacts, allow_list: &[String]) -> Decision {
     let path_ok = |p: &str| !p.is_empty() && crate::tools::check_path(p, allow_list).is_ok();
     let shown = |p: &str| std::fs::canonicalize(p)
         .map(|c| c.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string());
@@ -133,7 +218,7 @@ fn is_read_method(m: &str) -> bool {
 fn ask(name: &str, args: &Value, title: &str, details: Vec<Detail>, code: Option<String>) -> Decision {
     let target = details.iter().map(|d| format!("{}={}", d.label, d.value)).collect::<Vec<_>>().join("\u{1}");
     let key = format!("{name}\u{0}{target}\u{0}{}", canonical(args));
-    Decision::Ask(ApprovalRequest { id: 0, title: title.into(), tool: name.into(), details, code, key })
+    Decision::Ask(ApprovalRequest { id: 0, title: title.into(), tool: name.into(), details, code, host: None, key })
 }
 
 /// Arguments as JSON with object keys sorted, so the same action always has the same key.

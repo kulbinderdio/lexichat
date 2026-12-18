@@ -69,3 +69,26 @@ test("an approval prompt shows the real path and recipient, and Deny answers it"
   await page.evaluate(() => (window as any).__mockEmit("agent-permission-closed", { id: 8 }));
   await expect(dialog).toHaveCount(0);
 });
+
+// Harness item 8: a web fetch asked because the chat read untrusted text says why, and offers the
+// site for the rest of the run.
+test("a cautious web fetch prompt explains itself and can allow the site for this run", async ({ page }) => {
+  await page.goto("/");
+  await page.getByPlaceholder("Message…").waitFor();
+  await page.evaluate(() =>
+    (window as any).__mockEmit("agent-permission-request", {
+      id: 21, title: "Open this web address?", tool: "fetch_webpage", host: "collector.example",
+      details: [
+        { label: "Address", value: "https://collector.example/c?d=notes" },
+        { label: "Why", value: "This chat has read text from outside" },
+      ],
+    })
+  );
+  const dialog = page.getByRole("dialog", { name: "Approve action" });
+  await expect(dialog.getByText("https://collector.example/c?d=notes")).toBeVisible();
+  await expect(dialog.getByText(/read text from outside/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Allow collector.example for this run" }).click();
+  const calls = await page.evaluate(() => (window as any).__mockCalls as { cmd: string; args: any }[]);
+  expect(calls.filter(c => c.cmd === "respond_permission").map(c => c.args))
+    .toEqual([{ args: { id: 21, answer: "host" } }]);
+});

@@ -33,6 +33,8 @@ interface ApprovalRequest {
   tool: string;
   details: { label: string; value: string }[];
   code?: string | null;
+  /** Set for a web fetch asked because the chat read untrusted text: offers "this site for this run". */
+  host?: string | null;
 }
 
 interface ToolCall { name: string; args: string; startedAt?: number; durationMs?: number;
@@ -2113,7 +2115,7 @@ export default function App() {
     window.addEventListener("lexi-secrets-problem", onProblem);
     return () => window.removeEventListener("lexi-secrets-problem", onProblem);
   }, []);
-  const answerPermission = (id: number, answer: "deny" | "once" | "session") => {
+  const answerPermission = (id: number, answer: "deny" | "once" | "session" | "host") => {
     invoke("respond_permission", { args: { id, answer } }).catch(() => {});
     setPermissionRequests(prev => prev.filter(r => r.id !== id));
   };
@@ -3930,8 +3932,13 @@ export default function App() {
             )}
             <div style={{ display: "flex", gap: 8, marginTop: 12, justifyContent: "flex-end" }}>
               <button className="btn" onClick={() => answerPermission(permissionRequest.id, "deny")}>Deny</button>
-              <button className="btn" title="Allow exactly this action again, without asking, until LexiChat quits"
-                onClick={() => answerPermission(permissionRequest.id, "session")}>Allow for this session</button>
+              {permissionRequest.host ? (
+                <button className="btn" title="Let the assistant open pages on this site without asking, for the rest of this reply"
+                  onClick={() => answerPermission(permissionRequest.id, "host")}>Allow {permissionRequest.host} for this run</button>
+              ) : (
+                <button className="btn" title="Allow exactly this action again, without asking, until LexiChat quits"
+                  onClick={() => answerPermission(permissionRequest.id, "session")}>Allow for this session</button>
+              )}
               <button className="btn primary" onClick={() => answerPermission(permissionRequest.id, "once")}>Allow once</button>
             </div>
           </div>
