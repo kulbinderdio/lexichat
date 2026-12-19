@@ -3,9 +3,12 @@
 const LABELS: Record<string, string> = {
   tool_error: "Failed",
   refused: "Refused",
+  unanswered: "Not run — no answer",
   cancelled: "Cancelled",
   network: "Failed — no reply",
   http_error: "Failed — server error",
+  blocked: "Failed — blocked by the site",
+  needs_javascript: "Failed — page needs JavaScript",
   unknown_tool: "Failed — unknown tool",
   bad_arguments: "Not run — unreadable arguments",
 };

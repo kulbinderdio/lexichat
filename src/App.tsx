@@ -2363,6 +2363,11 @@ export default function App() {
     invoke("set_code_exec_unlocked", { unlocked: settings.alwaysAllowCodeExec === true }).catch(() => {});
   }, [settings.alwaysAllowCodeExec]);
 
+  // Mirror "Notify me when LexiChat needs my OK" into Rust (see attention.rs). On unless false.
+  useEffect(() => {
+    invoke("set_prompt_notifications", { args: { enabled: settings.promptNotifications !== false } }).catch(() => {});
+  }, [settings.promptNotifications]);
+
   // Seed the Rust image-generation config (sd.cpp binary/model paths + defaults) from settings, so
   // the generate_image tool can find them. Fires at startup and whenever the config changes.
   useEffect(() => {

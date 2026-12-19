@@ -248,6 +248,24 @@ pub struct ToolCallResult {
     /// `ui://` URI referenced by the tool/result when the HTML wasn't inlined.
     #[serde(default)]
     pub ui_uri: Option<String>,
+    /// Set when the call failed on LexiChat's side rather than the server reporting a failure:
+    /// "network" (no reply, unreachable), "http_error" or "bad_arguments".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<&'static str>,
+}
+
+/// Which kind of failure a `send_request` error is, and how to say it.
+fn call_failure(server: &str, e: &str) -> Option<(&'static str, String)> {
+    if e.starts_with("MCP error") { return None; } // the server answered with an error
+    Some(if e.contains("did not reply within") {
+        ("network", e.to_string())
+    } else if e.starts_with("HTTP request failed") {
+        ("network", format!("The MCP server '{server}' could not be reached ({e})."))
+    } else if e.starts_with("HTTP ") {
+        ("http_error", format!("The MCP server '{server}' answered {e}."))
+    } else {
+        ("tool_error", format!("The call to the MCP server '{server}' failed: {e}"))
+    })
 }
 
 // ── Transports ────────────────────────────────────────────────────────────────
@@ -691,7 +709,7 @@ impl MCPConnection {
             if let Err(msg) = validate_args_against_schema(tool_name, &coerced, &input_schema) {
                 return ToolCallResult {
                     text: msg, structured: None, content: Value::Null, meta: Value::Null,
-                    is_error: true, ui_html: None, ui_uri: None,
+                    is_error: true, ui_html: None, ui_uri: None, failure_kind: Some("bad_arguments"),
                 };
             }
         }
@@ -713,11 +731,16 @@ impl MCPConnection {
 
         let resp = match result {
             Ok(r) => r,
-            Err(e) => return ToolCallResult {
-                text: format!("MCP tool error: {e}"),
-                structured: None, content: Value::Null, meta: Value::Null,
-                is_error: true, ui_html: None, ui_uri: None,
-            },
+            Err(e) => {
+                let (failure_kind, text) = match call_failure(&self.config.name, &e) {
+                    Some((kind, text)) => (Some(kind), text),
+                    None => (None, format!("MCP tool error: {e}")),
+                };
+                return ToolCallResult {
+                    text, structured: None, content: Value::Null, meta: Value::Null,
+                    is_error: true, ui_html: None, ui_uri: None, failure_kind,
+                };
+            }
         };
 
         // Text: join content[].text, else pretty-print the whole result (unchanged).
@@ -742,7 +765,7 @@ impl MCPConnection {
 
         let content = resp["content"].clone();
         let meta = resp["_meta"].clone();
-        ToolCallResult { text, structured, content, meta, is_error, ui_html, ui_uri }
+        ToolCallResult { text, structured, content, meta, is_error, ui_html, ui_uri, failure_kind: None }
     }
 
     /// Fetch a resource's text/HTML via `resources/read`.

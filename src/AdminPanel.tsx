@@ -241,6 +241,9 @@ export interface AppSettings {
   // When true, run_python scripts run without the per-script approval prompt (persisted here;
   // seeded into the Rust flag at startup via set_code_exec_unlocked). Other risky calls still ask.
   alwaysAllowCodeExec?: boolean;
+  /** Show a system notification when a prompt needs the user and LexiChat isn't in front.
+   *  On unless set to false. */
+  promptNotifications?: boolean;
   // Capture the verbatim context in the debug panel, not just its size breakdown. Off by default:
   // a long research turn holds tens of MB of history in the renderer, and it puts every tool result
   // the run touched on screen.
@@ -1609,6 +1612,20 @@ function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s:
             </div>
           </label>
         )}
+        <label className="admin-row" style={{ cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={settings.promptNotifications !== false}
+            onChange={e => onChange({ ...settings, promptNotifications: e.target.checked })}
+            className="admin-checkbox"
+            data-testid="prompt-notifications"
+          />
+          <span className="tool-icon">🔔</span>
+          <div className="admin-row-text">
+            <span className="admin-row-title">Notify me when LexiChat needs my OK</span>
+            <span className="admin-row-sub">On by default. When a tool needs your approval (or a key) and LexiChat isn't in front, show a system notification. The Dock badge and the menu-bar icon show it either way.</span>
+          </div>
+        </label>
       </section>
 
       <section className="admin-section">

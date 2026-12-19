@@ -773,7 +773,8 @@ const UNREADABLE_ARGS: &str = "_unreadable_arguments";
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ToolOutcome {
     pub failed: bool,
-    /// tool_error, refused, cancelled, network, http_error, unknown_tool or bad_arguments.
+    /// tool_error, refused, unanswered, cancelled, network, http_error, blocked, needs_javascript,
+    /// unknown_tool or bad_arguments.
     pub error_kind: Option<&'static str>,
 }
 
@@ -801,7 +802,8 @@ pub fn classify_tool_result(name: &str, text: &str) -> ToolOutcome {
     // The loop's own failure line carries the kind.
     if let Some(rest) = first.strip_prefix("Error (") {
         let kind = rest.split(')').next().unwrap_or("");
-        for k in ["tool_error", "refused", "cancelled", "network", "http_error", "unknown_tool", "bad_arguments"] {
+        for k in ["tool_error", "refused", "unanswered", "cancelled", "network", "http_error", "blocked",
+                  "needs_javascript", "unknown_tool", "bad_arguments"] {
             if kind == k { return fail(k); }
         }
     }
@@ -820,7 +822,11 @@ pub fn classify_tool_result(name: &str, text: &str) -> ToolOutcome {
             || first.contains("is inside the run_python sandbox") || first.starts_with("Invalid DOCX:") {
             fail("tool_error")
         } else if first.starts_with("Could not fetch '") || first.starts_with("Could not read ") {
-            fail("network")
+            // Say what went wrong: a site refusing LexiChat is not "no reply" (`tools::fetch_webpage`).
+            if first.contains("the site blocked the request") { fail("blocked") }
+            else if first.contains("the page needs JavaScript") { fail("needs_javascript") }
+            else if first.contains("': HTTP ") { fail("http_error") }
+            else { fail("network") }
         } else if name == "wiki_read" && first.starts_with("Error:") {
             fail("tool_error")
         } else { ok };
@@ -3029,6 +3035,18 @@ fn needs_base64url_encoding(s: &str) -> bool {
 /// How long a prompt waits for the user before counting as a refusal.
 const APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+tokio::task_local! {
+    /// Tests shorten the approval wait for the task they run in.
+    pub static APPROVAL_TIMEOUT_OVERRIDE: std::time::Duration;
+}
+
+/// What the model is told when nobody answered an approval prompt in time.
+fn approval_unanswered(name: &str) -> String {
+    format!("Error (unanswered): Nobody answered the approval prompt for {name} in time, so it was \
+        not done. The user may be away; do not try it again another way. Tell the user what you \
+        wanted to do and ask them to approve it.")
+}
+
 /// Ask whether this call may run (harness item 5). `Ok` to go ahead; `Err` is the tool result the
 /// model sees instead. The facts come from the real registries and arguments, never from the
 /// model's description of what it is doing.
@@ -3115,10 +3133,13 @@ async fn seek_approval<R: tauri::Runtime>(
     // Register before announcing, so an answer that comes straight back always finds its prompt.
     state.pending_approvals.lock().unwrap().insert(id, crate::PendingApproval { request: request.clone(), tx });
     let _ = app.emit("agent-permission-request", &request);
+    // Signal it outside the window too (Dock badge, menu-bar icon, notification) until it is
+    // answered, times out or the run stops: the guard clears them on every path out.
+    let _waiting = crate::attention::prompt_waiting(app, &request.title);
 
     // Wait for the answer, the timeout, or Stop (the run's cancel token at the time we asked).
     let cancel = state.cancel.lock().unwrap().clone();
-    let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + APPROVAL_TIMEOUT_OVERRIDE.try_with(|d| *d).unwrap_or(APPROVAL_TIMEOUT);
     let answer = loop {
         tokio::select! {
             a = &mut rx => break a.ok(),
@@ -3141,8 +3162,13 @@ async fn seek_approval<R: tauri::Runtime>(
             if let Some(h) = host { state.run_allowed_hosts.lock().unwrap().insert(h); }
             Ok(())
         }
-        _ => Err(format!("The user did not approve {name}, so it was not done. Do not try it again \
+        Some(crate::ApprovalAnswer::Deny) => Err(format!("The user did not approve {name}, so it was not done. Do not try it again \
                 another way; tell the user what you wanted to do and let them decide.")),
+        // Stop while the prompt waited.
+        None if cancel.load(std::sync::atomic::Ordering::SeqCst) =>
+            Err(format!("Cancelled: the run was stopped while {name} waited for approval, so it was not done.")),
+        // Nobody answered before the timeout. Not a refusal: the user may simply be away.
+        None => Err(approval_unanswered(name)),
     }
 }
 
@@ -3493,6 +3519,11 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
                 // Harness item 13: the server's failure flag used to be read and dropped, so a
                 // failure looked like a result.
+                // A failure on LexiChat's side (no reply, unreachable, bad arguments) says what it
+                // was; only a failure the server reports is put down to the server.
+                if let Some(kind) = rich.failure_kind {
+                    return format!("Error ({kind}): {}", rich.text);
+                }
                 if rich.is_error {
                     return format!("Error: the MCP server '{}' reported that the tool failed:\n{}",
                         conn.config.name, rich.text);
@@ -4175,8 +4206,48 @@ mod tests {
         assert_eq!(read("Error reading '/a.txt': No such file or directory"), Some("tool_error"));
         assert_eq!(read("Access denied: '/a/../b' contains '..'."), Some("refused"));
         assert_eq!(read("No folder is set up for file tools, so '/a' cannot be accessed."), Some("tool_error"));
-        assert_eq!(classify_tool_result("fetch_webpage", "Could not fetch 'https://x': HTTP 404").error_kind, Some("network"));
         assert_eq!(classify_tool_result("fetch_webpage", "Error: the page says so").error_kind, None);
+    }
+
+    /// A blocked page or an HTTP error is not "no reply": each fetch failure says what went wrong.
+    #[test]
+    fn fetch_failures_say_what_went_wrong() {
+        let f = |t: &str| classify_tool_result("fetch_webpage", t).error_kind;
+        assert_eq!(f("Could not fetch 'https://x': the site blocked the request (HTTP 403). Turn on …"), Some("blocked"));
+        assert_eq!(f("Could not read 'https://x': the page needs JavaScript or has almost no text. Turn on …"), Some("needs_javascript"));
+        assert_eq!(f("Could not fetch 'https://x': HTTP 404. The page may not exist."), Some("http_error"));
+        assert_eq!(f("Could not fetch 'https://x' (Jina fallback also failed: timed out)"), Some("network"));
+        assert_eq!(f("Error fetching 'https://x': operation timed out"), Some("tool_error"));
+    }
+
+    /// A prompt nobody answered was not refused, and the model is told so.
+    #[test]
+    fn an_unanswered_prompt_is_not_a_refusal() {
+        assert_eq!(classify_tool_result("delete_file", &approval_unanswered("delete_file")).error_kind, Some("unanswered"));
+        assert!(approval_unanswered("delete_file").contains("Nobody answered"));
+    }
+
+    /// LexiChat giving up on a slow MCP server is "no reply", not the server reporting a failure.
+    #[tokio::test]
+    async fn an_mcp_call_that_runs_out_of_time_is_no_reply_not_a_server_failure() {
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not available — skipping"); return;
+        }
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
+        let conn = MCPConnection::connect(crate::mcp::MCPServerConfig {
+            id: "slow".into(), name: "Slow".into(), command: format!("node {stub}"),
+            args: vec![], env: HashMap::new(), enabled: true, auth: Default::default(),
+            enable_apps: false, trusted: true, call_timeout_secs: Some(1),
+        }).await.expect("stub connects");
+        let mcp = tokio::sync::Mutex::new(HashMap::from([("slow".to_string(), conn)]));
+        let grants = crate::policy::Asker::Job(crate::policy::JobGrants { code_exec: false, changes: true });
+        let out = dispatch_tool("slow_hang", &serde_json::json!({}), &[], &[], &mcp, &[], &[], 10, false, false, grants,
+            &crate::run::RunContext::with_messages(vec![]), app.handle()).await;
+        assert!(!out.contains("reported that the tool failed"), "{out}");
+        assert!(out.contains("did not reply within 1 second"), "{out}");
+        assert_eq!(classify_tool_result("slow_hang", &out).error_kind, Some("network"));
     }
 
     /// A no-parameter tool called with empty arguments still runs.

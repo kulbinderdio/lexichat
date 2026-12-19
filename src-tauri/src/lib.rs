@@ -18,6 +18,7 @@ mod secrets;
 mod net;
 mod store;
 mod run;
+mod attention;
 #[cfg(test)]
 mod test_rig;
 
@@ -65,6 +66,11 @@ pub struct AppState {
     /// "Allow for this session" answers: one exact action each (`policy::ApprovalRequest::key`).
     /// In memory only, so they end when the app quits. Never consulted for jobs.
     pub session_approvals: Mutex<std::collections::HashSet<String>>,
+    /// Prompts (approvals, keys) waiting for the user; drives the Dock badge and menu-bar icon.
+    /// See `attention`.
+    pub waiting_prompts: std::sync::atomic::AtomicUsize,
+    /// The "Notify me when LexiChat needs my OK" setting (seeded by the frontend; on by default).
+    pub notify_prompts: std::sync::atomic::AtomicBool,
     /// This chat has read untrusted text (harness item 8): see `policy::Caution`. Lives here, not
     /// in the messages, so context trimming can't clear it. Cleared by New chat; recomputed from
     /// the history when a saved chat is opened.
@@ -158,6 +164,8 @@ impl Default for AppState {
             pending_approvals: Mutex::new(HashMap::new()),
             approval_seq: std::sync::atomic::AtomicU64::new(1),
             session_approvals: Mutex::new(std::collections::HashSet::new()),
+            waiting_prompts: std::sync::atomic::AtomicUsize::new(0),
+            notify_prompts: std::sync::atomic::AtomicBool::new(true),
             pending_secret_asks: Mutex::new(HashMap::new()),
             chat_tainted: std::sync::atomic::AtomicBool::new(false),
             run_allowed_hosts: Mutex::new(std::collections::HashSet::new()),
@@ -1285,6 +1293,15 @@ async fn fetch_ollama_ps(base: &str) -> serde_json::Value {
 fn set_code_exec_unlocked(unlocked: bool, state: State<'_, AppState>) -> Result<(), String> {
     *state.code_exec_unlocked.lock().unwrap() = unlocked;
     Ok(())
+}
+
+#[derive(Deserialize)]
+struct SetPromptNotificationsArgs { enabled: bool }
+
+/// Mirror the "Notify me when LexiChat needs my OK" setting into the flag `attention` reads.
+#[tauri::command]
+fn set_prompt_notifications(args: SetPromptNotificationsArgs, state: State<'_, AppState>) {
+    state.notify_prompts.store(args.enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[derive(Deserialize)]
@@ -2534,6 +2551,7 @@ fn install_secret_asker<R: tauri::Runtime>(app: AppHandle<R>) {
             state.pending_secret_asks.lock().unwrap().insert(id, tx);
             let _ = app.emit("secret-needed", serde_json::json!({
                 "id": id, "label": secrets::label(&reference), "reason": why }));
+            let _waiting = attention::prompt_waiting(&app, &format!("Enter the key for {}", secrets::label(&reference)));
             let answer = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
             state.pending_secret_asks.lock().unwrap().remove(&id);
             answer.ok().and_then(|r| r.ok()).flatten()
@@ -2686,6 +2704,8 @@ fn toggle_window(app: &AppHandle) {
 }
 
 pub fn update_tray_tooltip<R: tauri::Runtime>(app: &AppHandle<R>) {
+    // While a prompt waits the tooltip says so (`show_tray_attention`); it is restored after.
+    if attention::waiting(app) > 0 { return; }
     let job_count = app.try_state::<AppState>()
         .map(|s| s.jobs.lock().map(|j| j.iter().filter(|x| x.enabled).count()).unwrap_or(0))
         .unwrap_or(0);
@@ -2703,16 +2723,46 @@ pub fn update_tray_tooltip<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
-fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
-    use tauri::{
-        menu::{Menu, MenuItem, PredefinedMenuItem},
-        tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    };
+/// The menu-bar menu. With prompts waiting it starts with "Review request…" (see `attention`).
+fn tray_menu<M: Manager<tauri::Wry>>(m: &M, waiting: usize) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let open = MenuItem::with_id(m, "open", "Open LexiChat", true, None::<&str>)?;
+    let sep  = PredefinedMenuItem::separator(m)?;
+    let quit = MenuItem::with_id(m, "quit", "Quit LexiChat", true, None::<&str>)?;
+    if waiting == 0 {
+        return Menu::with_items(m, &[&open, &sep, &quit]);
+    }
+    let label = if waiting == 1 { "Review request…".to_string() } else { format!("Review {waiting} requests…") };
+    let review = MenuItem::with_id(m, "review", label, true, None::<&str>)?;
+    let sep2 = PredefinedMenuItem::separator(m)?;
+    Menu::with_items(m, &[&review, &sep2, &open, &sep, &quit])
+}
 
-    let open = MenuItem::with_id(app, "open", "Open LexiChat", true, None::<&str>)?;
-    let sep  = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit LexiChat", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &sep, &quit])?;
+/// Show (or clear) the menu-bar icon's "waiting for you" state: the icon with an amber dot, the
+/// count beside it (macOS), a tooltip and the "Review request…" item.
+pub fn show_tray_attention(tray: &tauri::tray::TrayIcon<tauri::Wry>, waiting: usize) {
+    static DOTTED: std::sync::OnceLock<Option<tauri::image::Image<'static>>> = std::sync::OnceLock::new();
+    let app = tray.app_handle();
+    let Some(base) = app.default_window_icon() else { return };
+    if waiting > 0 {
+        if let Some(icon) = DOTTED.get_or_init(|| Some(attention::with_attention_dot(base))) {
+            let _ = tray.set_icon(Some(icon.clone()));
+        }
+        let _ = tray.set_title(Some(waiting.to_string()));
+        let _ = tray.set_tooltip(Some(if waiting == 1 { "LexiChat is waiting for your OK".to_string() }
+            else { format!("LexiChat is waiting for your OK ({waiting} requests)") }));
+    } else {
+        let _ = tray.set_icon(Some(base.clone()));
+        let _ = tray.set_title(None::<&str>);
+        update_tray_tooltip(app);
+    }
+    if let Ok(menu) = tray_menu(app, waiting) { let _ = tray.set_menu(Some(menu)); }
+}
+
+fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let menu = tray_menu(app, 0)?;
 
     let tray = TrayIconBuilder::with_id("main")
         .icon(app.default_window_icon().unwrap().clone())
@@ -2720,7 +2770,7 @@ fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .tooltip("LexiChat")
         .on_menu_event(|app: &AppHandle, event| match event.id.as_ref() {
-            "open" => {
+            "open" | "review" => {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.show();
                     let _ = w.set_focus();
@@ -2906,6 +2956,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         // Remember the window's size, position and maximised state across restarts.
         // VISIBLE is deliberately excluded: the window is hidden (not destroyed) when closed to the
         // tray, so saving visibility would restore the app with no window on next launch.
@@ -2987,6 +3038,7 @@ pub fn run() {
             provide_secret,
             undo_file_change,
             set_code_exec_unlocked,
+            set_prompt_notifications,
             set_image_gen_config,
             download_image_model,
             cancel_image_model_download,
@@ -3129,6 +3181,95 @@ mod tests {
         assert_eq!(seen[0].tool, "delete_file");
         assert!(file.exists(), "declined, so the file stays");
         assert!(format!("{result:?}").contains("did not approve"), "{result:?}");
+    }
+
+    /// A prompt nobody answers is not a refusal: the model is told nobody answered, and a Stop
+    /// while it waits is a cancellation.
+    #[tokio::test]
+    async fn an_unanswered_or_stopped_prompt_says_so() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let file = base.join("keep.txt");
+        std::fs::write(&file, "precious").unwrap();
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<super::AppState>();
+        *state.allowed_dirs.lock().unwrap() = vec![base.to_string_lossy().to_string()];
+        let run = crate::run::RunContext::with_messages(vec![]);
+        {
+            let mut code = run.code.lock().unwrap();
+            code.allowed = true;
+            code.tool_names = ["delete_file".to_string()].into_iter().collect();
+            code.builtins = ["delete_file".to_string()].into_iter().collect();
+        }
+        state.runs.register(&run);
+        let ask = || super::code_mode_call(&state, app.handle(), super::CallToolFromCodeArgs {
+            name: "delete_file".into(), args: serde_json::json!({ "path": file.to_string_lossy() }),
+            run_id: Some(run.id) });
+
+        let unanswered = crate::ollama::APPROVAL_TIMEOUT_OVERRIDE.scope(std::time::Duration::from_millis(300), ask()).await;
+        let text = format!("{unanswered:?}");
+        assert!(text.contains("Nobody answered"), "{text}");
+        assert!(!text.contains("did not approve"), "nobody refused it: {text}");
+
+        let stop = async {
+            while state.pending_approvals.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            state.cancel.lock().unwrap().store(true, SeqCst);
+        };
+        let (stopped, _) = tokio::join!(ask(), stop);
+        let text = format!("{stopped:?}");
+        assert!(text.contains("Cancelled"), "{text}");
+        assert!(file.exists());
+    }
+
+    /// A prompt nobody sees stalls the chat. While one waits it is counted (Dock badge, menu-bar
+    /// icon) and a notification names it; once answered, nothing is left waiting.
+    #[tokio::test]
+    async fn a_waiting_approval_is_signalled_until_it_is_answered() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let file = base.join("keep.txt");
+        std::fs::write(&file, "precious").unwrap();
+
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<super::AppState>();
+        *state.allowed_dirs.lock().unwrap() = vec![base.to_string_lossy().to_string()];
+        let run = crate::run::RunContext::with_messages(vec![]);
+        {
+            let mut code = run.code.lock().unwrap();
+            code.allowed = true;
+            code.tool_names = ["delete_file".to_string()].into_iter().collect();
+            code.builtins = ["delete_file".to_string()].into_iter().collect();
+        }
+        state.runs.register(&run);
+        crate::attention::take_notified();
+
+        let call = super::code_mode_call(&state, app.handle(), super::CallToolFromCodeArgs {
+            name: "delete_file".into(), args: serde_json::json!({ "path": file.to_string_lossy() }),
+            run_id: Some(run.id) });
+        let user = async {
+            loop {
+                let id = state.pending_approvals.lock().unwrap().keys().next().copied();
+                if let Some(id) = id {
+                    let while_waiting = crate::attention::waiting(app.handle());
+                    crate::answer_approval(&state, id, super::ApprovalAnswer::Deny);
+                    return while_waiting;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let (_, while_waiting) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(call, user)
+        }).await.expect("must not hang");
+
+        assert_eq!(while_waiting, 1, "the prompt is counted while it waits");
+        assert_eq!(crate::attention::waiting(app.handle()), 0, "and not once it is answered");
+        assert_eq!(crate::attention::take_notified(), ["Move this file to the bin?"]);
     }
 
     /// Harness item 4: code mode offered every tool of every connected MCP server, so a Python
