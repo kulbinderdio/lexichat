@@ -3179,6 +3179,29 @@ mod tests {
             history.iter().map(|m| (m.role.clone(), m.content.clone())).collect::<Vec<_>>());
     }
 
+    /// Harness item 19: the webview sends only the profile's prompt and facts; Rust builds the rest.
+    #[tokio::test]
+    async fn a_chat_sends_the_prompt_built_from_its_profile_and_tools() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let read_file = super::tools::registry::find("read_file").unwrap().schema();
+        for (prompt, starts) in [(serde_json::json!("You are a pirate."), "You are a pirate."), (serde_json::Value::Null, "You are Lexi,")] {
+            let model = crate::test_rig::scripted_ollama(vec![crate::test_rig::ollama_text("Hello there, how can I help you?")]).await;
+            let args: super::SendMessageArgs = serde_json::from_value(serde_json::json!({
+                "model": "m", "message": "Hi", "system_prompt": prompt, "tools": [read_file],
+                "context_vars": [{ "name": "Home", "value": "Leeds" }],
+                "base_url": model.uri(), "provider": "ollama",
+            })).unwrap();
+            super::chat_turn(args, &app.state::<super::AppState>(), app.handle()).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&model.received_requests().await.unwrap()[0].body).unwrap();
+            let system = body["messages"][0]["content"].as_str().unwrap();
+            assert!(system.starts_with(starts), "{system}");
+            for part in ["CORE RULES", "LOCAL FILES", "- Home: Leeds", "TODAY'S DATE"] { assert!(system.contains(part), "no {part}"); }
+            assert!(!system.contains("WEB:") && !system.contains("TOOL ROUTING"), "promises a tool the chat lacks");
+        }
+    }
+
     /// Harness item 5: approving a script approves that script, not what it does. A delete it
     /// asks for through call_tool() goes through the same approval as one the model asks for.
     #[tokio::test]

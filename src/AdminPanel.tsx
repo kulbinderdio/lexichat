@@ -704,15 +704,11 @@ type Tab = "profiles" | "tools" | "images" | "skills" | "models" | "openapi" | "
 /** A loaded skill, from the `get_skills` command. */
 export interface SkillInfo { id: string; name: string; description: string; category?: string; requires?: string[]; body?: string; builtin?: boolean; resources?: string[]; }
 
-// Starting point for a new profile, and what the "Reset to default" button restores. Kept to
-// rules that hold whatever the profile enables: tool-specific guidance is appended at send time
-// (src-tauri/src/prompt.rs), gated on the tool actually being on, so a profile prompt that
-// names tools would only risk promising ones this profile doesn't have.
+// Starting point for a new profile, and what the "Reset to default" button restores. Who the
+// assistant is, and no more: src-tauri/src/prompt.rs adds the rules every chat and job gets, and
+// guidance for the tools that are actually on.
 export const DEFAULT_SYSTEM_PROMPT = `You are Lexi, a personal AI assistant running locally for a single authorised user.
-Be proactive — use the tools you have immediately rather than asking the user for paths or clarification.
-- ALWAYS write a helpful text response after using tools: summarise what you found, list the results, or answer the question directly. Never leave the chat blank after a tool call.
-- If asked about your own tools, capabilities, or what you can do, answer from your own knowledge — do not call a tool to find out.
-- Work only from the tools actually available to you in this turn. If a request needs one you do not have, say so plainly rather than guessing or inventing the result.`;
+Be proactive — use the tools you have immediately rather than asking the user for paths or clarification.`;
 
 const uid = () => Math.random().toString(36).slice(2);
 

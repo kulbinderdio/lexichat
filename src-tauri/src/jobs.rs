@@ -619,10 +619,20 @@ pub async fn execute_job<R: tauri::Runtime>(
 
     let base_prompt = job.system_prompt.as_deref().unwrap_or(
         if job.steps.is_empty() { crate::prompt::JOB_BASE } else { crate::prompt::JOB_STEPS_BASE });
-    let system_prompt = crate::prompt::build(&crate::prompt::PromptInputs {
-        folders: allowed_dirs_for_prompt,
-        ..crate::prompt::PromptInputs::new(crate::prompt::Kind::Job, base_prompt)
-    });
+    let builtin_names: Vec<String> = all_tools.iter().map(|t| t.function.name.clone())
+        .filter(|n| n != "run_python" || job.allow_code_exec) // refused without it, so never advised
+        .collect();
+    let prompt_for = |openapi: Vec<String>, mut mcp: Vec<String>| {
+        mcp.sort(); // a map has no fixed order, and a changed prompt loses the model's cache
+        // Steps name their own tools, so nothing should steer them to another.
+        let (openapi, mcp) = if job.steps.is_empty() { (openapi, mcp) } else { (vec![], vec![]) };
+        crate::prompt::build(&crate::prompt::PromptInputs {
+            tools: builtin_names.iter().map(String::as_str).collect(),
+            openapi, mcp,
+            folders: allowed_dirs_for_prompt.clone(),
+            ..crate::prompt::PromptInputs::new(crate::prompt::Kind::Job, base_prompt)
+        })
+    };
 
     // Harness item 10: every job has a context size (its own, else its profile's, else 32768). It
     // goes to the model, and the agent loop trims old tool results to fit it — without one, the
@@ -683,6 +693,8 @@ pub async fn execute_job<R: tauri::Runtime>(
             temp_conns.insert(srv.id.clone(), conn);
         }
 
+        let system_prompt = prompt_for(registered_specs.iter().map(|s| s.title.clone()).collect(),
+            temp_conns.values().map(|c| c.config.name.clone()).collect());
         let temp_mcp = tokio::sync::Mutex::new(temp_conns);
 
         let job_groups = job_tool_groups(all_tools);
@@ -721,6 +733,8 @@ pub async fn execute_job<R: tauri::Runtime>(
             .flat_map(|c| c.tools.iter().filter_map(|t| serde_json::from_value::<ToolSchema>(t.schema.clone()).ok()))
             .collect();
         all_tools.extend(mcp_extra);
+        let system_prompt = prompt_for(specs.iter().map(|s| s.title.clone()).collect(),
+            state.mcp_connections.lock().await.values().map(|c| c.config.name.clone()).collect());
 
         let job_groups = job_tool_groups(all_tools);
         agent_loop(
@@ -1084,6 +1098,30 @@ mod tests {
             assert!(used <= num_ctx as usize, "request {i} needs ~{used} tokens, over {num_ctx}: the system prompt would be cut");
         }
         assert_eq!(run.outcome, Some(RunOutcome::Completed));
+    }
+
+    /// Harness item 19: the prompt a job really sends, with a connected service.
+    #[tokio::test]
+    async fn a_free_form_job_is_told_about_its_services_and_a_stepped_one_is_not_steered() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut job = test_job("Prices");
+        job.enabled_builtin_tools = vec!["web_search".into()];
+        let mut ctx = profile_context(vec![]);
+        ctx.openapi_specs.push(serde_json::from_value(serde_json::json!({
+            "id": "s", "title": "House Prices", "base_url": "http://127.0.0.1:9", "spec_json": serde_json::json!({
+                "openapi": "3.0.0", "info": { "title": "House Prices", "version": "1" },
+                "paths": { "/p": { "get": { "operationId": "prices", "responses": {} } } } }).to_string(),
+        })).unwrap());
+        job.profile_context = Some(ctx);
+        let mut stepped = job.clone();
+        stepped.steps = serde_json::from_value(serde_json::json!([
+            { "id": "1", "step_type": "tool", "tool_name": "web_search", "instruction": "Search." }])).unwrap();
+
+        let system = |bodies: &[serde_json::Value]| bodies.last().unwrap()["messages"][0]["content"].as_str().unwrap().to_string();
+        let free = system(&run_job(job, vec![crate::test_rig::ollama_text(REPORT)]).await.1);
+        assert!(free.contains("CORE RULES") && free.contains("OpenAPI services you can call: House Prices."), "{free}");
+        let stepped = system(&run_job(stepped, vec![crate::test_rig::ollama_text(REPORT)]).await.1);
+        assert!(stepped.contains("CORE RULES") && !stepped.contains("TOOL ROUTING"), "{stepped}");
     }
 
     #[tokio::test]

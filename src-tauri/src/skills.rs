@@ -216,7 +216,7 @@ pub fn seed_builtin_skills() {
     }
 }
 
-const BUILTIN_SKILLS: &[(&str, &str)] = &[
+pub const BUILTIN_SKILLS: &[(&str, &str)] = &[
     ("presentation", PRESENTATION_SKILL),
     ("branded-deck", BRANDED_DECK_SKILL),
     ("spreadsheet-model", SPREADSHEET_SKILL),

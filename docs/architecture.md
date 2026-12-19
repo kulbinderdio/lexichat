@@ -15,6 +15,7 @@ src-tauri/src/
   lib.rs                    Tauri command handlers, AppState, OAuth2 auth-code flow, data folder (dirs_path)
   ollama.rs                 Ollama / OpenAI-compatible chat, streaming, agent loop, tool dispatch routing
   tools.rs                  Built-in tools: file access and its sandbox, web search/fetch
+  prompt.rs                 Every system prompt, chat and job, built from named sections
   tools/registry.rs         Every built-in tool defined once: schema, label, risk, time limit, handler
   openapi.rs                OpenAPI 3.0 spec parsing → tool generation, HTTP execution with auth
   mcp.rs                    MCP client (protocol 2025-06-18) — stdio and HTTP transports, JSON-RPC
@@ -25,6 +26,7 @@ src-tauri/src/
 ## Chat → agent loop
 
 1. `App.tsx send()` collects message + attachments + enabled tools → `invoke("send_message", { args: {...} })`
+   - It sends only the profile's own prompt and context variables. `prompt.rs` builds the system prompt for chats and jobs alike from named sections (who it is for, when it applies, a token budget), stable text first and the date last so the model server's prompt cache survives. One section, `routing`, ranks the tools. Any wording change shows up in `src-tauri/src/prompt/*.txt`; refresh them with `UPDATE_PROMPTS=1 cargo test --lib standard_prompts`.
 2. `lib.rs send_message` (body in `chat_turn`) base64-encodes images, gathers all active tool schemas, makes a `RunContext` for the turn → calls `ollama::agent_loop(setup, run, mode, app)`
 3. `ollama::agent_loop` runs up to the profile's step limit (12 by default, `default_max_steps`; 0 = no limit, loop guards still stop runaways): streams the response via `agent-token` events, detects tool calls, dispatches them, appends results, loops
 4. `dispatch_tool()` routes by name: built-ins first, then OpenAPI tools, then MCP tools

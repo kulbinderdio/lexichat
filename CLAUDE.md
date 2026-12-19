@@ -69,6 +69,9 @@ Built-in tools: `list_files`, `read_file`, `get_file_info`, `search_files`, `sea
   images/artifacts/email draft, tokens, code-mode access) and `run::RunMode` (`Chat` or
   `Job(grants)`). Anything a run produces belongs on its `RunContext`, never on `AppState`:
   chats and jobs run at the same time. Chats go through `lib::chat_turn`, jobs `jobs::execute_job`.
+- Every system prompt is built in `prompt.rs` from named sections with token budgets; the loop and
+  the frontend add nothing. After a deliberate wording change, refresh the saved copies with
+  `UPDATE_PROMPTS=1 cargo test --lib standard_prompts` and read the diff.
 - Tool results are labelled failed/ok by `ollama::classify_tool_result` (kinds shown via
   `src/toolOutcome.ts`); approval prompts go through `ollama::seek_approval` and
   `attention::prompt_waiting` (Dock badge, tray icon, notification).

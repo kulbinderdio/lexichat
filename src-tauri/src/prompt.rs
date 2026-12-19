@@ -48,6 +48,8 @@ impl<'a> PromptInputs<'a> {
     fn connected(&self) -> bool { !(self.openapi.is_empty() && self.mcp.is_empty() && self.sparql.is_empty()) }
 }
 
+const FILE_TOOLS: &[&str] = &["list_files", "read_file", "list_directory_tree", "search_files"];
+
 struct Section {
     name: &'static str,
     /// `None`: both chats and jobs.
@@ -62,43 +64,53 @@ const JOB: Option<Kind> = Some(Kind::Job);
 
 fn when(on: bool, text: &str) -> String { if on { text.to_string() } else { String::new() } }
 
-/// Every section, in the order it is sent.
+/// Every section, in the order it is sent: what never changes first, what changes per user next,
+/// and the date last. A model server reuses its work up to the first difference, so the date (or
+/// a job's start time, which used to open its prompt) must not come before anything stable.
 static SECTIONS: &[Section] = &[
-    Section { name: "job date", only: JOB, budget: 60, text: |p| format!("Current date and time: {} ({})\n\n",
-        p.now.format("%A, %d %B %Y at %H:%M"), p.now.format("%Y-%m-%d_%H-%M")) },
-    Section { name: "base", only: None, budget: 4000, text: |p| p.base.to_string() },
-    Section { name: "files", only: CHAT, budget: 90, text: |p| when(
-        p.has_any(&["list_files", "read_file", "list_directory_tree", "search_files"]), FILES) },
-    Section { name: "web", only: CHAT, budget: 120, text: |p| when(p.has_any(&["web_search", "fetch_webpage"]), WEB) },
+    Section { name: "base", only: None, budget: 4000, text: |p| without_core_rules(p.base) },
+    Section { name: "core rules", only: None, budget: 160, text: |_| CORE_RULES.to_string() },
+    Section { name: "files", only: None, budget: 90, text: |p| when(
+        p.has_any(FILE_TOOLS), FILES) },
+    Section { name: "web", only: None, budget: 120, text: |p| when(p.has_any(&["web_search", "fetch_webpage"]), WEB) },
     Section { name: "attached images", only: CHAT, budget: 90, text: |p| when(p.has("read_file"), ATTACHED_IMAGES) },
-    Section { name: "routing (named)", only: CHAT, budget: 80, text: |p| when(p.connected(), ROUTING_NAMED) },
-    Section { name: "routing", only: CHAT, budget: 1200, text: routing },
-    Section { name: "context vars", only: CHAT, budget: 1000, text: context_vars },
     Section { name: "wiki", only: CHAT, budget: 900, text: |p| when(p.has("wiki_search"), WIKI) },
     Section { name: "code tools", only: CHAT, budget: 250, text: |p| when(p.code_tools, CODE_TOOLS) },
-    Section { name: "exact figures", only: CHAT, budget: 220, text: |p| when(p.has("run_python") && p.connected(), EXACT_FIGURES) },
-    Section { name: "street maps", only: CHAT, budget: 750, text: |p| when(p.has("run_python"), STREET_MAPS) },
+    Section { name: "exact figures", only: None, budget: 220, text: |p| when(p.has("run_python") && p.connected(), EXACT_FIGURES) },
+    Section { name: "street maps", only: CHAT, budget: 750, text: |p| when(
+        p.has("run_python") && p.has("create_artifact"), STREET_MAPS) },
     Section { name: "output rules", only: CHAT, budget: 150, text: |_| OUTPUT_RULES.to_string() },
     Section { name: "images", only: CHAT, budget: 350, text: |p| when(p.has("generate_image"), IMAGES) },
+    Section { name: "discovery", only: CHAT, budget: 160, text: |p| when(p.discover, DISCOVERY) },
+    Section { name: "routing", only: None, budget: 700, text: routing },
+    Section { name: "skills", only: CHAT, budget: 2500, text: skills },
+    Section { name: "context vars", only: CHAT, budget: 1000, text: context_vars },
+    Section { name: "folders", only: None, budget: 600, text: folders },
+    Section { name: "job ending", only: JOB, budget: 60, text: |_| "\n\nIMPORTANT: Always finish with a written \
+        summary or report of what you found or did. Never end on a tool call alone — always produce a final text \
+        response.".into() },
     Section { name: "date", only: CHAT, budget: 220, text: |p| format!("\n\nTODAY'S DATE is {} ({}). Use this whenever \
         the user asks for the \"latest\", \"recent\", \"current\", \"this month/year\", \"today\", etc. — you already \
         know today's date and do not need a tool for it. Be aware some data sources lag behind today (e.g. UK police \
         street-crime data is usually 1–2 months old), so the \"latest available\" data may be for an earlier month \
         than the current one — request the most recent month the source actually offers.",
         p.now.format("%A, %-d %B %Y"), p.now.format("%Y-%m-%d")) },
-    Section { name: "folders", only: None, budget: 600, text: folders },
-    Section { name: "discovery", only: CHAT, budget: 350, text: |p| when(p.discover, DISCOVERY) },
-    Section { name: "skills", only: CHAT, budget: 2500, text: skills },
-    Section { name: "job ending", only: JOB, budget: 60, text: |_| "\n\nIMPORTANT: Always finish with a written \
-        summary or report of what you found or did. Never end on a tool call alone — always produce a final text \
-        response.".into() },
+    Section { name: "job date", only: JOB, budget: 60, text: |p| format!("\n\nCurrent date and time: {} ({})",
+        p.now.format("%A, %d %B %Y at %H:%M"), p.now.format("%Y-%m-%d_%H-%M")) },
 ];
+
+/// The most the whole prompt may take with every feature on and the default base: under a third
+/// of the smallest context a chat is given (16K).
+#[cfg(test)]
+const TOTAL_BUDGET: usize = 5000;
 
 /// The whole system prompt for a run.
 pub fn build(p: &PromptInputs) -> String {
     SECTIONS.iter().filter(|s| s.only.is_none_or(|k| k == p.kind)).map(|s| (s.text)(p)).collect()
 }
 
+/// Which tool to use when several could answer: the only place that ranks them (Dio's choice,
+/// harness item 19: connected tools win when the topic matches, file tools for this computer).
 fn routing(p: &PromptInputs) -> String {
     if !p.connected() { return String::new(); }
     let mut parts = Vec::new();
@@ -111,18 +123,24 @@ fn routing(p: &PromptInputs) -> String {
             h => format!("{title} (best for: {h})"),
         }).collect::<Vec<_>>().join("; ");
         parts.push(format!("Connected SPARQL / linked-data endpoints — {list}. To use one, call its \"…_query\" tool \
-            with a SPARQL query (call its \"…_schema\" tool first if unsure of the vocabulary). These return \
-            authoritative structured data — prefer them over web_search when the question matches their topic."));
+            with a SPARQL query (call its \"…_schema\" tool first if unsure of the vocabulary)."));
     }
     if !p.mcp.is_empty() { parts.push(format!("MCP servers connected: {}.", p.mcp.join(", "))); }
-    format!("\nTOOL ROUTING: connected data tools are available — strongly prefer them over web_search whenever the \
-        user's request matches their topic, and only fall back to web_search for general open-web information they do \
-        not cover. When the user's question is about a topic a connected tool covers (e.g. crime/safety, house \
-        prices/property, planning, deprivation/demographics, health/care ratings), call the tool(s) that match WHAT \
-        THE USER ACTUALLY ASKED and answer from their real returned data — do not answer a data question from general \
-        knowledge, and do not substitute a map or geocode for the data. But stay on topic: only call the tools \
-        relevant to the question — do NOT pull in unrelated data tools just because they exist, and if a tool keeps \
-        failing, stop and answer with what you have rather than retrying it many times. {}", parts.join(" "))
+    let load = if p.discover {
+        " They are not loaded yet: for any question about specific data, facts, figures, statistics or records they \
+         might cover, call find_tools FIRST — do NOT jump straight to web_search."
+    } else { "" };
+    let files = if p.has_any(FILE_TOOLS) {
+        "anything about files on this computer uses the local file tools. Otherwise, "
+    } else { "" };
+    format!("\n\nTOOL ROUTING: {files}connected data tools are available — strongly prefer them over web_search whenever the user's request matches their \
+        topic, and only fall back to web_search for general open-web information they do not cover.{load} When the \
+        user's question is about a topic a connected tool covers (e.g. crime/safety, house prices/property, \
+        planning, deprivation/demographics, health/care ratings), call the tool(s) that match WHAT THE USER ACTUALLY \
+        ASKED and answer from their real returned data — do not answer a data question from general knowledge, and do \
+        not substitute a map or geocode for the data. But stay on topic: only call the tools relevant to the \
+        question — do NOT pull in unrelated data tools just because they exist, and if a tool keeps failing, stop and \
+        answer with what you have rather than retrying it many times. {}", parts.join(" "))
 }
 
 fn context_vars(p: &PromptInputs) -> String {
@@ -138,7 +156,7 @@ fn folders(p: &PromptInputs) -> String {
     let Some(first) = p.folders.first() else { return String::new() };
     let all = p.folders.join(", ");
     match p.kind {
-        Kind::Chat => format!("\nThe user's configured folders are: {all}. Rules for file operations:\n\
+        Kind::Chat => format!("\n\nThe user's configured folders are: {all}. Rules for file operations:\n\
             - When reading or listing files without a specified path, use these folders immediately — do not ask for \
             clarification.\n\
             - When writing or saving a file without a specified path, save it to {first} with a sensible filename \
@@ -171,29 +189,42 @@ pub const JOB_STEPS_BASE: &str = "You are a fully autonomous automated job execu
 /// A free-form job with no prompt of its own.
 pub const JOB_BASE: &str = "You are a helpful assistant. Complete the user's request thoroughly.";
 
-const DISCOVERY: &str = "\n\nTOOL DISCOVERY: You have built-in tools (files, web search, \
-    fetch, date/time, email, code) plus a `find_tools` tool. Specialized tools (external \
-    APIs, SPARQL/linked-data endpoints, MCP servers) are NOT loaded yet — nor is image \
-    generation, so call find_tools(\"generate an image\") before trying to create a picture. When the task \
-    needs one, FIRST call find_tools with a short description of what you need; the matching \
-    tools become callable on your next step. Never guess a specialized tool's name before \
-    loading it with find_tools. IMPORTANT: for any question about specific data, facts, \
-    figures, statistics, records, or a domain your connected tools might cover, call \
-    find_tools FIRST — do NOT jump straight to web_search. web_search is a fallback only for \
-    general open-web information the connected tools don't cover; prefer authoritative \
-    connected tools whenever the topic could match one.";
+/// How to load tools; which tools to prefer is `routing`'s job.
+const DISCOVERY: &str = "\n\nTOOL DISCOVERY: You have built-in tools plus a `find_tools` tool. Specialized \
+    tools (external APIs, SPARQL/linked-data endpoints, MCP servers) are NOT loaded yet. When the task needs one, \
+    FIRST call find_tools with a short description of what you need; the matching tools become callable on your next \
+    step. Never guess a specialized tool's name before loading it with find_tools, and never say you lack a tool \
+    before looking for it there.";
+
+/// Rules for every chat and job, whatever its own prompt says.
+const CORE_RULES: &str = "\n\nCORE RULES:\n\
+    - ALWAYS write a helpful text response after using tools: summarise what you found, list the results, or answer \
+    the question directly. Never end on a tool call.\n\
+    - If asked about your own tools, capabilities, or what you can do, answer from your own knowledge — do not call a \
+    tool to find out.\n\
+    - Work only from the tools actually available to you in this turn. If a request needs one you do not have, say so \
+    plainly rather than guessing or inventing the result.";
+
+/// The core rules as the default prompt used to carry them. Every saved profile has a copy.
+const OLD_CORE_RULES: [&str; 3] = [
+    "- ALWAYS write a helpful text response after using tools: summarise what you found, list the results, or answer \
+     the question directly. Never leave the chat blank after a tool call.",
+    "- If asked about your own tools, capabilities, or what you can do, answer from your own knowledge — do not call a \
+     tool to find out.",
+    "- Work only from the tools actually available to you in this turn. If a request needs one you do not have, say so \
+     plainly rather than guessing or inventing the result.",
+];
+
+/// A saved prompt without its copy of the core rules, which are sent once, for everyone.
+fn without_core_rules(base: &str) -> String {
+    if !OLD_CORE_RULES.iter().any(|r| base.contains(r)) { return base.to_string(); }
+    base.lines().filter(|l| !OLD_CORE_RULES.contains(&l.trim())).collect::<Vec<_>>().join("\n")
+}
 
 /// The chat prompt with no profile. The same text as `DEFAULT_SYSTEM_PROMPT` in AdminPanel.tsx,
 /// which new profiles start from (checked by `src/test/promptDefaults.test.ts`).
 pub const DEFAULT_BASE: &str = "You are Lexi, a personal AI assistant running locally for a single authorised user.\n\
-    Be proactive — use the tools you have immediately rather than asking the user for paths or \
-    clarification.\n\
-    - ALWAYS write a helpful text response after using tools: summarise what you found, list the \
-    results, or answer the question directly. Never leave the chat blank after a tool call.\n\
-    - If asked about your own tools, capabilities, or what you can do, answer from your own \
-    knowledge — do not call a tool to find out.\n\
-    - Work only from the tools actually available to you in this turn. If a request needs one \
-    you do not have, say so plainly rather than guessing or inventing the result.";
+    Be proactive — use the tools you have immediately rather than asking the user for paths or clarification.";
 
 const FILES: &str = "\n\
     \n\
@@ -213,12 +244,6 @@ const ATTACHED_IMAGES: &str = "\n\
     ATTACHED IMAGES: never call read_file on an image file — attached images are already \
     provided to you visually, so describe what you see. If the user refers to an image and none \
     is attached, ask them to attach it with the paperclip button.";
-
-const ROUTING_NAMED: &str = "\n\
-    \n\
-    TOOL ROUTING: external API tools (OpenAPI / MCP) are only for requests that name that \
-    service or the data it holds. Anything about files on this computer uses the local file \
-    tools.";
 
 const WIKI: &str = "\n\
     \n\
@@ -348,12 +373,13 @@ mod tests {
         static VARS: std::sync::LazyLock<Vec<ContextVar>> = std::sync::LazyLock::new(|| (0..8)
             .map(|i| ContextVar { name: format!("Fact {i}"), value: "a short fact about the user".into() }).collect());
         PromptInputs {
-            tools: crate::tools::registry::BUILTIN_TOOLS.iter().map(|t| t.name).collect(),
+            tools: crate::tools::registry::BUILTIN_TOOLS.iter()
+                .filter(|t| kind == Kind::Chat || t.job_schema().is_some()).map(|t| t.name).collect(),
             openapi: vec!["OS Names API".into(), "Postcode Lookup".into()],
             mcp: vec!["MapBox".into()],
             sparql: vec![("Land Registry".into(), "house prices".into())],
             context_vars: &VARS,
-            code_tools: true, discover: true,
+            code_tools: true, discover: kind == Kind::Chat,
             skills: vec![("slide-deck".into(), "Build a slide deck".into())],
             folders: vec!["/Users/me/Documents".into(), "/Users/me/Reports".into()],
             now: Local.with_ymd_and_hms(2026, 1, 5, 9, 30, 0).unwrap(),
@@ -375,10 +401,65 @@ mod tests {
         }
     }
 
+    /// Two blocks were both headed TOOL ROUTING and disagreed: one preferred connected tools when
+    /// the topic matched, the other allowed them only when the service was named. The text about
+    /// find_tools then stated the first rule again.
+    #[test]
+    fn there_is_one_set_of_tool_routing_rules() {
+        for kind in [Kind::Chat, Kind::Job] {
+            for discover in [false, true] {
+                let p = PromptInputs { discover, ..everything(kind) };
+                let text = build(&p);
+                let rules = text.matches("TOOL ROUTING").count();
+                assert_eq!(rules, 1, "{kind:?}, discover {discover}: {rules} sets of routing rules");
+                let rest = text.replace(&routing(&p), "").replace(WEB, "");
+                assert!(!rest.contains("web_search"), "{kind:?}, discover {discover}: web_search is ranked elsewhere too");
+                assert!(!text.contains("only for requests that name"), "the rule that lost is gone");
+            }
+        }
+    }
+
+    #[test]
+    fn chat_and_job_prompts_for_one_profile_share_the_core_rules() {
+        let text = |kind| build(&PromptInputs { base: "You are a pirate.", discover: false, ..everything(kind) });
+        let (chat, job) = (text(Kind::Chat), text(Kind::Job));
+        for rule in [CORE_RULES, FILES, WEB, EXACT_FIGURES, &routing(&PromptInputs { discover: false, ..everything(Kind::Chat) })] {
+            assert!(chat.contains(rule), "chat lacks {rule}");
+            assert!(job.contains(rule), "job lacks {rule}");
+        }
+    }
+
+    #[test]
+    fn a_saved_prompt_does_not_repeat_the_core_rules() {
+        let saved = format!("You are Lexi.\n{}\n- My own rule.", OLD_CORE_RULES.join("\n"));
+        let text = build(&PromptInputs::new(Kind::Chat, &saved));
+        assert!(text.starts_with("You are Lexi.\n- My own rule.\n\nCORE RULES:"), "{text}");
+        assert_eq!(text.matches("Work only from the tools actually available").count(), 1);
+    }
+
+    /// Only the end of the prompt may differ from one run to the next.
+    #[test]
+    fn the_time_comes_after_everything_stable() {
+        for kind in [Kind::Chat, Kind::Job] {
+            let p = everything(kind);
+            let later = PromptInputs { now: p.now + chrono::Duration::days(40), ..everything(kind) };
+            let (a, b) = (build(&p), build(&later));
+            let same = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
+            let last = SECTIONS.iter().rfind(|s| s.only == Some(kind)).unwrap();
+            assert!(same >= a.len() - (last.text)(&p).len(), "{kind:?} changes at byte {same} of {}", a.len());
+        }
+    }
+
     #[test]
     fn every_section_stays_within_its_budget_with_every_feature_on() {
         for kind in [Kind::Chat, Kind::Job] {
-            let p = everything(kind);
+            let mut p = everything(kind);
+            p.skills = crate::skills::BUILTIN_SKILLS.iter()
+                .filter_map(|(id, text)| crate::skills::parse_skill_md(id, text))
+                .map(|s| (s.name, s.description)).collect();
+            assert!(p.skills.len() > 3);
+            let total = crate::ollama::estimate_tokens(&build(&p));
+            assert!(total <= TOTAL_BUDGET, "the {kind:?} prompt takes {total} tokens, over {TOTAL_BUDGET}");
             for s in SECTIONS.iter().filter(|s| s.only.is_none_or(|k| k == kind)) {
                 let used = crate::ollama::estimate_tokens(&(s.text)(&p));
                 assert!(used <= s.budget, "{} takes {used} tokens, over its {}", s.name, s.budget);
