@@ -23,6 +23,8 @@ mod prompt;
 mod attention;
 #[cfg(test)]
 mod test_rig;
+#[cfg(test)]
+mod eval;
 
 use std::collections::HashMap;
 use std::sync::Mutex;

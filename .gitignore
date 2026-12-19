@@ -34,6 +34,9 @@ playwright-report/
 # Tauri / Rust
 src-tauri/target/
 
+# Evaluation suite output
+eval-results/
+
 # Local scratch
 temp/
 *.json.bak

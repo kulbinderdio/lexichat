@@ -23,6 +23,9 @@ cd src-tauri && cargo test --lib <name_substring>      # e.g. cargo test --lib d
 npx vitest run src/test/toolFailure.test.tsx
 npx playwright test e2e/app.spec.ts -g "approval"
 
+# Evaluation suite: real models, slow, not part of check (TESTING.md)
+npm run eval -- --models qwen3.6:latest
+
 # Release builds — see BUILDING.md (signing, notarization, Linux deps)
 npm run tauri build -- --target universal-apple-darwin   # macOS (needs both apple targets)
 npm run tauri build                                       # Windows / Linux

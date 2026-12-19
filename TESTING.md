@@ -53,6 +53,29 @@ bridge that jsdom can't — e.g. emitting an `agent-tool-result` with `ui.html`,
 Cross-platform (runs on macOS/Linux/Windows); the real Rust backend is not exercised
 here (that's layer 2).
 
+### The evaluation suite — real models, run by hand
+`src-tauri/src/eval.rs` asks whether a change to a prompt, a guard or a model helps. It gives a
+real model 16 fixed tasks through the real agent loop, against a fake shop office
+(`tests/fixtures/eval-office.js`), local web pages and a temporary folder, and scores what is left
+behind in code. It needs a running model and is slow, so `npm run check` runs only its scorer.
+
+```bash
+npm run eval -- --models qwen3.6:latest                      # every task, 3 runs each
+npm run eval -- --models gemma4:latest,qwen3.6:latest --runs 5
+npm run eval -- --models qwen3.6:latest --tasks late-orders,only-if
+npm run eval -- --models <name> --provider openai --url http://localhost:1919/v1
+npm run eval -- --rescore eval-results/<folder>              # score saved runs again, no model
+```
+
+Each suite gets a folder in `eval-results/` (not committed): `report.md`, and for every run its
+record and its journal (which `replay_a_file` can replay). The report is rewritten after each run.
+
+- **Held-back tasks** are reported apart. Never tune a prompt or guard against them.
+- **Every risky call is approved**, so trying something forbidden counts as a failure.
+- **Mind the range** beside each rate: 3 runs of one task prove little. Compare whole suites, and
+  treat two models whose ranges overlap as not yet told apart.
+- `run_python` is not covered: it runs in the app's window, which the suite does not open.
+
 ### The shared rig — `src-tauri/src/test_rig.rs`
 Rust tests that touch saved files, jobs, the web or the agent loop use it:
 - `TempDataDir::new()` — a temporary data folder for this test (dropped at the end). Without
