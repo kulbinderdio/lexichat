@@ -2703,23 +2703,30 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-pub fn update_tray_tooltip<R: tauri::Runtime>(app: &AppHandle<R>) {
-    // While a prompt waits the tooltip says so (`show_tray_attention`); it is restored after.
-    if attention::waiting(app) > 0 { return; }
+/// The menu-bar icon, copied out of `AppState.tray` with the lock already released. Always use
+/// this: a tray call waits for the main thread, so holding the lock across one can deadlock, and
+/// locking it again from inside (as clearing the attention state once did) hangs the run for good.
+pub fn tray_handle<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<tauri::tray::TrayIcon<tauri::Wry>> {
+    app.try_state::<AppState>()?.tray.lock().ok()?.clone()
+}
+
+/// "LexiChat" or "LexiChat — 2 scheduled jobs". Takes no tray lock.
+fn tray_tooltip_text<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
     let job_count = app.try_state::<AppState>()
         .map(|s| s.jobs.lock().map(|j| j.iter().filter(|x| x.enabled).count()).unwrap_or(0))
         .unwrap_or(0);
-    let tip = if job_count == 0 {
+    if job_count == 0 {
         "LexiChat".to_string()
     } else {
         format!("LexiChat — {job_count} scheduled job{}", if job_count == 1 { "" } else { "s" })
-    };
-    if let Some(state) = app.try_state::<AppState>() {
-        if let Ok(guard) = state.tray.lock() {
-            if let Some(tray) = guard.as_ref() {
-                let _ = tray.set_tooltip(Some(tip.as_str()));
-            }
-        }
+    }
+}
+
+pub fn update_tray_tooltip<R: tauri::Runtime>(app: &AppHandle<R>) {
+    // While a prompt waits the tooltip says so (`show_tray_attention`); it is restored after.
+    if attention::waiting(app) > 0 { return; }
+    if let Some(tray) = tray_handle(app) {
+        let _ = tray.set_tooltip(Some(tray_tooltip_text(app)));
     }
 }
 
@@ -2753,8 +2760,10 @@ pub fn show_tray_attention(tray: &tauri::tray::TrayIcon<tauri::Wry>, waiting: us
             else { format!("LexiChat is waiting for your OK ({waiting} requests)") }));
     } else {
         let _ = tray.set_icon(Some(base.clone()));
-        let _ = tray.set_title(None::<&str>);
-        update_tray_tooltip(app);
+        // Not `None`: on macOS tray-icon only changes the title when given one, so `None` left
+        // the count showing after the prompt was answered.
+        let _ = tray.set_title(Some(""));
+        let _ = tray.set_tooltip(Some(tray_tooltip_text(app)));
     }
     if let Ok(menu) = tray_menu(app, waiting) { let _ = tray.set_menu(Some(menu)); }
 }

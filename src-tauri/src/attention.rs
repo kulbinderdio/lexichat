@@ -62,10 +62,9 @@ fn refresh<R: Runtime>(app: &AppHandle<R>) {
         // Not supported on Windows (an error, ignored): the taskbar flash and tray cover it there.
         let _ = w.set_badge_count(if n > 0 { Some(n as i64) } else { None });
     }
-    if let Some(st) = app.try_state::<crate::AppState>() {
-        if let Some(tray) = st.tray.lock().unwrap().as_ref() {
-            crate::show_tray_attention(tray, n);
-        }
+    // Copied out of the lock first: see `tray_handle`.
+    if let Some(tray) = crate::tray_handle(app) {
+        crate::show_tray_attention(&tray, n);
     }
 }
 
