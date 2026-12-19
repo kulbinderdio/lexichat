@@ -1,6 +1,9 @@
 use serde_json::Value;
 use std::path::Path;
 use std::fs;
+use registry::Handler;
+
+pub mod registry;
 
 /// How the web tools may behave for a run. Passed in (from the chat's settings or the job's
 /// snapshot), never read from global state.
@@ -21,45 +24,15 @@ impl From<usize> for WebOptions {
 /// Dispatch a built-in tool call. Returns the result string.
 pub async fn dispatch_builtin(name: &str, args: &Value, allowed_dirs: &[String], web: impl Into<WebOptions>) -> String {
     let web = web.into();
-    let web_search_results = web.search_results;
-    match name {
-        "read_file"          => read_file(args, allowed_dirs),
-        "write_file"         => write_file(args, allowed_dirs),
-        "list_files"         => list_files(args, allowed_dirs),
-        "search_files"       => search_files(args, allowed_dirs),
-        "search_in_files"    => search_in_files(args, allowed_dirs),
-        "get_file_info"      => get_file_info(args, allowed_dirs),
-        "list_directory_tree"=> list_directory_tree(args, allowed_dirs),
-        "create_directory"   => create_directory(args, allowed_dirs),
-        "move_file"          => move_file(args, allowed_dirs),
-        "delete_file"        => delete_file(args, allowed_dirs),
-        "find_old_files"     => find_old_files(args, allowed_dirs),
-        "web_search"         => web_search(args, web_search_results).await,
-        "fetch_webpage"      => fetch_webpage(args, web.reader_fallback).await,
-        // Some models call this instead of web_search — treat as an alias.
-        // The schema uses "queries" (array); we take the first element.
-        "google:search" | "google_search" => {
-            let query = args["queries"]
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-                .or_else(|| args["query"].as_str())
-                .unwrap_or("");
-            let patched = serde_json::json!({ "query": query });
-            web_search(&patched, web_search_results).await
-        },
-        "compose_email"         => compose_email(args),
-        "get_current_datetime"  => get_current_datetime(),
-        // Wiki memory tools
-        "wiki_list"             => crate::wiki::wiki_list(),
-        "wiki_search"           => crate::wiki::wiki_search(args),
-        "wiki_read"             => crate::wiki::wiki_read(args),
-        "wiki_write"            => crate::wiki::wiki_write(args),
-        "wiki_patch"            => crate::wiki::wiki_patch(args),
-        "wiki_delete"           => crate::wiki::wiki_delete(args),
-        "wiki_append"           => crate::wiki::wiki_append(args),
-        "wiki_lint"             => crate::wiki::wiki_lint(),
-        _                       => format!("Unknown tool: {name}"),
+    match registry::find(name).map(|t| t.handler) {
+        Some(Handler::File(run)) => run(args, allowed_dirs),
+        Some(Handler::Plain(run)) => run(args),
+        Some(Handler::WebSearch) => web_search(args, web.search_results).await,
+        Some(Handler::FetchWebpage) => fetch_webpage(args, web.reader_fallback).await,
+        Some(Handler::WikiSearch) => crate::wiki::wiki_search(args),
+        Some(Handler::RunPython | Handler::CreateArtifact | Handler::CreateReport | Handler::GenerateImage) =>
+            format!("Error: {name} can only be called from a chat or a job."),
+        None => registry::unknown_tool(name),
     }
 }
 
@@ -1332,6 +1305,7 @@ async fn web_search(args: &Value, max_results: usize) -> String {
 
     let client = match reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+        .timeout(registry::limit_of("web_search"))
         .build()
     {
         Ok(c) => c,
@@ -1457,7 +1431,7 @@ fn shared_http_client() -> reqwest::Client {
             .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
             .default_headers(headers)
             .cookie_store(true)
-            .timeout(std::time::Duration::from_secs(20))
+            .timeout(registry::limit_of("fetch_webpage"))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     }).clone()
@@ -1837,142 +1811,6 @@ fn glob_matches(s: &str, pattern: &str) -> bool {
     }
     while pi < p.len() && p[pi] == b'*' { pi += 1; }
     pi == p.len()
-}
-
-// ── Schema definitions ────────────────────────────────────────────────────────
-
-/// `run_python` is normally supplied by the frontend (Pyodide lives in the webview), so it is
-/// absent from `all_builtin_schemas`. Scheduled jobs build their tool list from the Rust side and
-/// so could never see it — even though `dispatch` has always handled run_python for background
-/// runs (it waits on the webview with its own timeout). This is that schema, offered to a job only
-/// when its `enabled_builtin_tools` asks for it. Deliberately terser than the interactive
-/// description: a job has no attachments, no inline chart rendering and no user to save files for.
-/// The wiki tools are implemented in Rust but their schemas, like `run_python`'s, are supplied by
-/// the frontend — so a scheduled job could never use the wiki at all. These are the read/write
-/// subset a job needs. `wiki_delete` and `wiki_patch` are deliberately absent: an unattended job
-/// should be able to record what it did, not restructure or remove pages.
-pub fn wiki_schemas_for_jobs() -> Vec<serde_json::Value> {
-    vec![
-        schema("wiki_list", "List all pages in the persistent wiki.", vec![], vec![]),
-        schema("wiki_search", "Search wiki pages for a keyword or phrase. Search before writing a \
-                new page, to avoid creating a duplicate.",
-            vec![("query","string","Keyword or phrase to search for.")], vec!["query"]),
-        schema("wiki_read", "Read the full contents of a wiki page.",
-            vec![("path","string","Page path e.g. 'projects/bionic-gpt.md'. The .md extension is optional.")],
-            vec!["path"]),
-        schema("wiki_write", "Create or overwrite a wiki page with markdown content. Overwrites the \
-                whole page — to add to an existing page without losing it, use wiki_append.",
-            vec![("path","string","Page path e.g. 'tenders/2026-08-31.md'."),
-                 ("content","string","Full markdown content of the page.")],
-            vec!["path","content"]),
-        schema("wiki_append", "Append content to the end of a wiki page, keeping what is already \
-                there. Creates the page if it does not exist. Use this for ledgers and logs.",
-            vec![("path","string","Page path e.g. 'tenders/reviewed.md'."),
-                 ("content","string","Content to append.")],
-            vec!["path","content"]),
-    ]
-}
-
-pub fn run_python_schema() -> serde_json::Value {
-    schema(
-        "run_python",
-        "Execute real Python (CPython) in a secure, offline sandbox to compute, filter, aggregate \
-         and reshape data. The standard library plus numpy, pandas, matplotlib, scipy, sympy, \
-         openpyxl and beautifulsoup4 are available; there is NO network access, so do not import \
-         anything else. Use print() for output — printed text is what comes back to you. An \
-         oversized tool result is written to /work/data/<file> and can ONLY be read here, with \
-         normal Python (open(), json.load, pandas). Write files you want to keep to /work/out/.",
-        vec![("code", "string", "The Python source code to execute.")],
-        vec!["code"],
-    )
-}
-
-pub fn all_builtin_schemas() -> Vec<serde_json::Value> {
-    vec![
-        schema("list_files", "List files and folders at a path on this computer.",
-            vec![("path","string","Directory path to list. Omit or use '.' for current directory.")], vec![]),
-        schema("read_file", "Read a local file. Supports plain text, PDF, and DOCX (Word) files.",
-            vec![("path","string","Absolute file path. PDFs and DOCX files have their text extracted automatically."),
-                 ("offset","integer","Line number to start reading from (1-based, optional)."),
-                 ("limit","integer","Max lines to return (optional).")], vec!["path"]),
-        schema("write_file", "Create or overwrite a local file. Supports plain text (.txt, .md, etc.), PDF (.pdf), and Word (.docx).",
-            vec![("path","string","Absolute file path. Extension determines format: .pdf, .docx, or any text extension."),
-                 ("content","string","Text content to write.")], vec!["path","content"]),
-        schema("search_files", "Find files by name pattern (glob). Use * to match any characters.",
-            vec![("pattern","string","Glob pattern e.g. '*.txt', 'report_*'."),
-                 ("directory","string","Directory to search in (optional, default '.').")], vec!["pattern"]),
-        schema("search_in_files", "Search for text inside files. Returns matching lines.",
-            vec![("query","string","Text to search for."),
-                 ("directory","string","Directory to search in (optional)."),
-                 ("file_pattern","string","Only search files matching this glob, e.g. '*.py' (optional).")], vec!["query"]),
-        schema("get_file_info", "Get metadata for a file or directory: size, type, modification date.",
-            vec![("path","string","Path to the file or directory.")], vec!["path"]),
-        schema("list_directory_tree", "Show a recursive directory tree.",
-            vec![("path","string","Root directory path."),
-                 ("max_depth","integer","Depth limit (default 3, max 6).")], vec!["path"]),
-        schema("create_directory", "Create a new directory (and any missing parents).",
-            vec![("path","string","Directory path to create.")], vec!["path"]),
-        schema("move_file", "Move or rename a file or directory.",
-            vec![("source","string","Source path."),
-                 ("destination","string","Destination path.")], vec!["source","destination"]),
-        schema("delete_file", "Delete a file permanently.",
-            vec![("path","string","File path to delete.")], vec!["path"]),
-        schema("find_old_files", "Find files not modified in N days.",
-            vec![("directory","string","Directory to search."),
-                 ("older_than_days","integer","Return files older than this many days."),
-                 ("pattern","string","Optional filename glob filter.")], vec!["directory","older_than_days"]),
-        schema("web_search", "Search the web for current information. Use short keyword phrases (2–6 words), not full questions. Good: \"Gravesend weather forecast\". Bad: \"what is the weather tomorrow in Gravesend\". If the first search returns no results or irrelevant results, retry with a shorter or broader query before giving up.",
-            vec![("query","string","Short keyword search query, 2–6 words. Use keywords, not questions or sentences.")], vec!["query"]),
-        schema("fetch_webpage", "Fetch and read the full text content of a webpage by URL. Strips HTML tags and returns the readable text. This is the correct tool whenever the user wants to see, read, open, or show an article or page — including the full article behind a web_search result (pass that result's URL). Do NOT refuse such requests or claim you can only summarise; call this tool instead. Also use it to read any specific URL the user provides.",
-            vec![("url","string","Full URL to fetch, must start with http:// or https://")], vec!["url"]),
-        schema_no_params("get_current_datetime", "Get the current local date and time. Returns human-readable, ISO 8601, filename-safe, and Unix timestamp formats. Use this whenever you need today's date, the current time, or a timestamp for a filename."),
-        schema("compose_email", "Build a base64url-encoded RFC 2822 email ready for the Gmail API. Returns ONLY the raw base64url string — use the entire return value as the 'raw' field in gmail_sendmessage, with no modification.",
-            vec![("to","string","Recipient email address(es), comma-separated."),
-                 ("from","string","Sender email address (optional, Gmail will use the account address if omitted)."),
-                 ("subject","string","Email subject line."),
-                 ("body","string","Plain text email body."),
-                 ("reply_to_message_id","string","Message-ID to reply to, for threading (optional).")],
-            vec!["to","subject","body"]),
-        schema("generate_image", "Generate an image from a text description, OR edit an image the user attached, using the local offline image model. Use this whenever the user asks you to create, draw, generate, illustrate, paint, or make an image; and ALSO when they ask you to edit, restyle, or repaint an attached photo (e.g. 'make the building in this photo pink') — for that, pass source_image. The result is displayed inline automatically — refer to it as \"shown above\". To put a result into a slide deck or document: embed it in a create_artifact HTML slide via <img src=\"{{figure:N}}\"> (N = generation order), OR read it in run_python from the path the tool result reports (/work/data/generated_image_N.png) for python-pptx add_picture. Do NOT re-generate images to reuse them. NOTE: this edits the whole image toward the prompt (image-to-image); it is the right tool to recolour/restyle a scene or object while keeping the composition, but it is NOT pixel-exact — for precise, deterministic edits (exact colour swaps, crop, overlay text) use run_python with Pillow instead.",
-            vec![("prompt","string","A detailed description of the image to create — or, when editing, of the desired result (describe the whole scene as it should look after the edit, e.g. 'a street with the foreground building painted pink'). Be specific about subject, style, colours, and composition."),
-                 ("negative_prompt","string","Things to avoid in the image (optional)."),
-                 ("source_image","string","To EDIT an attached image instead of creating a new one: the /work/uploads/<filename> path of an image the user attached ANYWHERE in this conversation — the current message or an earlier one. Earlier attachments stay editable; do not claim a photo is no longer attached. Omit to generate from scratch. Only attached images can be used."),
-                 ("strength","number","Edit strength for source_image, 0.0–1.0 (optional, default 0.6, or 0.85 when mask_regions is set). Lower = stay closer to the original photo; higher diverges more. Ignored without source_image."),
-                 ("mask_regions","string","To change ONLY part of source_image and keep the rest of the photo pixel-identical (e.g. 'the building', 'the sky'): the region(s) to edit, as normalized (0..1) shapes separated by ';'. Each is 'rect x y w h' (top-left x,y + width,height) or 'ellipse cx cy rx ry' (centre + radii). Estimate the region from the image you can see. Example for a foreground building lower-left: 'rect 0 0.35 0.45 0.65'. If the user painted a region on the image, it's used automatically and you can omit this. Omit to edit the whole image."),
-                 ("size","integer","New images: square size in px, e.g. 512, 768, 1024. When editing (source_image): caps the longer edge; the original aspect ratio is kept (optional)."),
-                 ("steps","integer","Sampling steps — more is slower but can be higher quality; Turbo models want ~4 (optional)."),
-                 ("seed","integer","Seed for reproducibility (optional).")],
-            vec!["prompt"]),
-    ]
-}
-
-fn schema_no_params(name: &str, desc: &str) -> serde_json::Value {
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": desc,
-            "parameters": { "type": "object", "properties": {}, "required": [] }
-        }
-    })
-}
-
-fn schema(name: &str, desc: &str, params: Vec<(&str,&str,&str)>, required: Vec<&str>) -> serde_json::Value {
-    let props: serde_json::Map<String,Value> = params.iter().map(|(pname, ptype, pdesc)| {
-        (pname.to_string(), serde_json::json!({ "type": ptype, "description": pdesc }))
-    }).collect();
-    serde_json::json!({
-        "type": "function",
-        "function": {
-            "name": name,
-            "description": desc,
-            "parameters": {
-                "type": "object",
-                "properties": props,
-                "required": required
-            }
-        }
-    })
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -2591,49 +2429,5 @@ mod tests {
     fn glob_only_stars() {
         assert!(glob_matches("anything", "*"));
         assert!(glob_matches("", "*"));
-    }
-
-    /// run_python is deliberately NOT in all_builtin_schemas (the frontend supplies its own,
-    /// richer version). A job asks for it by name, so the two must agree on that name.
-    #[test]
-    fn run_python_schema_is_valid_and_not_duplicated() {
-        let s = run_python_schema();
-        assert_eq!(s["function"]["name"], "run_python");
-        assert_eq!(s["function"]["parameters"]["required"][0], "code");
-        assert!(s["function"]["parameters"]["properties"]["code"].is_object());
-        assert!(
-            !all_builtin_schemas().iter().any(|b| b["function"]["name"] == "run_python"),
-            "would be offered twice to a job"
-        );
-    }
-
-    // ── all_builtin_schemas ───────────────────────────────────────────────────
-
-    #[test]
-    fn all_builtin_schemas_returns_expected_count() {
-        let schemas = all_builtin_schemas();
-        assert_eq!(schemas.len(), 16);
-    }
-
-    #[test]
-    fn all_builtin_schemas_have_required_fields() {
-        for schema in all_builtin_schemas() {
-            let func = &schema["function"];
-            assert!(func["name"].as_str().is_some(), "Missing name in schema");
-            assert!(func["description"].as_str().is_some(), "Missing description in schema");
-            assert!(func["parameters"].is_object(), "Missing parameters in schema");
-        }
-    }
-
-    #[test]
-    fn all_builtin_schemas_names_are_valid_tool_names() {
-        for schema in all_builtin_schemas() {
-            let name = schema["function"]["name"].as_str().unwrap();
-            assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
-                "Invalid tool name: {name}");
-            assert!(!name.starts_with('_'), "Tool name starts with _: {name}");
-            assert!(!name.ends_with('_'), "Tool name ends with _: {name}");
-            assert!(name.len() <= 64, "Tool name too long: {name}");
-        }
     }
 }

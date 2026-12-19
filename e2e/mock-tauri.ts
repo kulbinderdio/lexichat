@@ -13,6 +13,7 @@ export function tauriMockInit() {
     get_jobs: [],
     get_job_runs: [],
     list_conversations: [],
+    list_builtin_tools: [],
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

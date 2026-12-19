@@ -12,6 +12,8 @@
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::tools::registry::{self, Risk};
+
 /// Permissions a scheduled job was given in advance. Jobs never prompt: nobody is there to answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct JobGrants {
@@ -65,18 +67,16 @@ pub const CAUTION_REASON: &str = "This chat has read text from outside (a web pa
 
 /// Does this tool bring text from outside into the conversation?
 pub fn reads_untrusted(name: &str, facts: &ToolFacts) -> bool {
-    matches!(name, "web_search" | "fetch_webpage")
+    registry::find(name).is_some_and(|t| t.risk == Risk::Web)
         || matches!(facts, ToolFacts::OpenApi { .. } | ToolFacts::Mcp { .. } | ToolFacts::Sparql)
 }
 
 /// The same question for a tool result found in a saved chat (no registries to ask): anything
 /// that is not one of LexiChat's own local tools counts as outside text.
 pub fn untrusted_result_name(name: &str) -> bool {
-    const LOCAL: &[&str] = &["list_files", "read_file", "write_file", "search_files", "search_in_files",
-        "get_file_info", "list_directory_tree", "create_directory", "move_file", "delete_file",
-        "find_old_files", "get_current_datetime", "compose_email", "generate_image", "run_python",
-        "create_artifact", "create_report", "find_tools", "use_skill"];
-    !(LOCAL.contains(&name) || name.starts_with("wiki_"))
+    let local = matches!(name, "find_tools" | "use_skill")
+        || registry::find(name).is_some_and(|t| t.risk != Risk::Web);
+    !local
 }
 
 /// The host of an http(s) address, lower-cased.

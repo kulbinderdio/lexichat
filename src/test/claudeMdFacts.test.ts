@@ -11,13 +11,10 @@ const root = resolve(__dirname, "..", "..");
 const read = (f: string) => readFileSync(resolve(root, f), "utf8");
 const claude = read("CLAUDE.md");
 
-/** Names in `tools::all_builtin_schemas()` — the built-ins every profile can switch on. */
+/** The registry's tools, without the wiki set. */
 function builtinToolNames(): string[] {
-  const src = read("src-tauri/src/tools.rs");
-  const body = src.match(/pub fn all_builtin_schemas\(\)[^{]*\{([\s\S]*?)\n\}/);
-  if (!body) throw new Error("all_builtin_schemas not found in tools.rs");
-  // `schema(...)` and `schema_no_params(...)` (e.g. get_current_datetime) both build one tool.
-  return [...body[1].matchAll(/schema(?:_no_params)?\("([a-z_]+)"/g)].map(m => m[1]);
+  const src = read("src-tauri/src/tools/registry.rs");
+  return [...src.matchAll(/name: "([a-z_]+)", label: .*group: Group::Builtin/g)].map(m => m[1]);
 }
 
 describe("CLAUDE.md matches the code", () => {

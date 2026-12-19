@@ -604,35 +604,11 @@ pub async fn execute_job<R: tauri::Runtime>(
         .collect();
     let use_step_tools = !step_tool_names.is_empty();
 
-    let mut all_tools: Vec<ToolSchema> = crate::tools::all_builtin_schemas()
-        .iter()
-        .filter_map(|s| serde_json::from_value::<ToolSchema>(s.clone()).ok())
-        .filter(|t| {
-            if use_step_tools { step_tool_names.contains(&t.function.name) }
-            else              { job.enabled_builtin_tools.contains(&t.function.name) }
-        })
+    let all_tools: Vec<ToolSchema> = crate::tools::registry::BUILTIN_TOOLS.iter()
+        .filter(|t| if use_step_tools { step_tool_names.contains(t.name) }
+                    else              { job.enabled_builtin_tools.iter().any(|n| n == t.name) })
+        .filter_map(|t| serde_json::from_value(t.job_schema()?).ok())
         .collect();
-
-    // `run_python` is frontend-provided (Pyodide runs in the webview), so it is not in
-    // `all_builtin_schemas` and a job could never be given it — despite dispatch having always
-    // supported it for background runs. Offer it when the job asks for it, so a scheduled job can
-    // process an offloaded result instead of judging from a truncated one.
-    let wants_python = if use_step_tools { step_tool_names.iter().any(|n| n == "run_python") }
-                       else              { job.enabled_builtin_tools.iter().any(|n| n == "run_python") };
-    if wants_python {
-        if let Ok(t) = serde_json::from_value::<ToolSchema>(crate::tools::run_python_schema()) {
-            all_tools.push(t);
-        }
-    }
-    // Same story for the wiki: implemented in Rust, but schema-less on this side.
-    for v in crate::tools::wiki_schemas_for_jobs() {
-        let Ok(t) = serde_json::from_value::<ToolSchema>(v) else { continue };
-        let wanted = if use_step_tools { step_tool_names.contains(&t.function.name) }
-                     else              { job.enabled_builtin_tools.contains(&t.function.name) };
-        if wanted && !all_tools.iter().any(|e| e.function.name == t.function.name) {
-            all_tools.push(t);
-        }
-    }
 
     // Inject current date/time
     let now_local = chrono::Local::now();
@@ -1253,9 +1229,8 @@ mod tests {
     }
 
     fn builtin_group(names: &[&str]) -> crate::ollama::ToolGroup {
-        let tools = crate::tools::all_builtin_schemas().into_iter()
-            .filter(|t| names.contains(&t["function"]["name"].as_str().unwrap_or("")))
-            .map(|t| serde_json::from_value(t).unwrap()).collect();
+        let tools = crate::tools::registry::BUILTIN_TOOLS.iter().filter(|t| names.contains(&t.name))
+            .map(|t| serde_json::from_value(t.schema()).unwrap()).collect();
         crate::ollama::ToolGroup { label: "Built-in".into(), description: "Built-in".into(), tools }
     }
 
@@ -1559,7 +1534,7 @@ mod tests {
     }
 
     /// Harness item 4: jobs deliberately get the wiki WITHOUT wiki_delete (see
-    /// `wiki_schemas_for_jobs`), but leaving the schema out only hid it — dispatch ran it by name.
+    /// `Jobs::No` in the registry), but leaving the schema out only hid it — dispatch ran it by name.
     #[tokio::test]
     async fn wiki_delete_is_refused_in_a_scheduled_job() {
         use tauri::Manager;

@@ -14,7 +14,8 @@ src/                        React/TypeScript frontend
 src-tauri/src/
   lib.rs                    Tauri command handlers, AppState, OAuth2 auth-code flow, data folder (dirs_path)
   ollama.rs                 Ollama / OpenAI-compatible chat, streaming, agent loop, tool dispatch routing
-  tools.rs                  Built-in tools, their JSON schemas, sandbox enforcement, web search/fetch
+  tools.rs                  Built-in tools: file access and its sandbox, web search/fetch
+  tools/registry.rs         Every built-in tool defined once: schema, label, risk, time limit, handler
   openapi.rs                OpenAPI 3.0 spec parsing → tool generation, HTTP execution with auth
   mcp.rs                    MCP client (protocol 2025-06-18) — stdio and HTTP transports, JSON-RPC
   jobs.rs                   Scheduled jobs: schedule logic, execute_job, the scheduler tick
@@ -117,7 +118,7 @@ On profile switch, `syncServers()`:
 
 ## Built-in tools (`tools.rs`)
 
-`all_builtin_schemas()` is the authoritative list (`CLAUDE.md` mirrors it, checked by `src/test/claudeMdFacts.test.ts`). `run_python` is provided by the frontend (Pyodide), and the wiki tools have their own switch.
+`tools::registry::BUILTIN_TOOLS` defines every built-in once: what the model reads, its label, risk level, time limit, whether it is safe to repeat, whether jobs may have it, and its handler. `list_builtin_tools` serves it to the frontend (`src/builtinTools.ts`, which also decides what a chat is sent). `dispatch_builtin` and `dispatch_tool` run the entry's handler, and `policy.rs` reads its risk: a test checks that the policy asks for exactly the tools marked `Approve`. Jobs get the same schemas, except `run_python`, whose chat text would mislead a job. The wiki tools share one switch. (`CLAUDE.md` mirrors the list, checked by `src/test/claudeMdFacts.test.ts`.)
 
 All file tools enforce the sandbox: `check_path()` canonicalizes the path and verifies it starts with an allowed directory. Images are blocked from `read_file` — users must attach them via the UI.
 

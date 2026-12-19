@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Profile, StoredMCPServer } from "./AdminPanel";
 import { fileAccessFor } from "./fileAccess";
+import { useBuiltinTools, loadBuiltinTools, jobStepTools, type BuiltinTool } from "./builtinTools";
 import { resolveParams, DEFAULT_CHAT_PARAMS } from "./ChatParamsPanel";
 import { externalize, storeSecrets } from "./secrets";
 import { save } from "@tauri-apps/plugin-dialog";
@@ -30,35 +31,17 @@ interface ToolOption {
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-const BUILTIN_TOOLS = [
-  { name: "list_files",          label: "List Files",         icon: "📁" },
-  { name: "read_file",           label: "Read File",          icon: "📄" },
-  { name: "write_file",          label: "Write File",         icon: "✏️" },
-  { name: "search_files",        label: "Search Files",       icon: "🔎" },
-  { name: "search_in_files",     label: "Search In Files",    icon: "🔍" },
-  { name: "get_file_info",       label: "Get File Info",      icon: "ℹ️" },
-  { name: "list_directory_tree", label: "Directory Tree",     icon: "🌳" },
-  { name: "create_directory",    label: "Create Directory",   icon: "📂" },
-  { name: "move_file",           label: "Move / Rename",      icon: "↕️" },
-  { name: "delete_file",         label: "Delete File",        icon: "🗑️" },
-  { name: "find_old_files",      label: "Find Old Files",     icon: "🗂️" },
-  { name: "web_search",          label: "Web Search",         icon: "🌐" },
-  { name: "fetch_webpage",       label: "Fetch Webpage",      icon: "🔗" },
-  { name: "get_current_datetime", label: "Get Date / Time",   icon: "🕐" },
-  { name: "compose_email",        label: "Compose Email",      icon: "✉️" },
-];
-
 const WEEKDAYS = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
 
 function buildToolOptions(
-  _enabledBuiltins: string[],  // kept for API compat but unused — step builder shows all tools
+  builtins: BuiltinTool[],
   specs: SpecInfoLocal[],
   mcpServers: MCPServerInfoLocal[],
 ): ToolOption[] {
   const opts: ToolOption[] = [];
   // Show every built-in tool — the step builder is explicit about which tools to call,
   // so the profile's "enabled" filter doesn't apply here.
-  for (const bt of BUILTIN_TOOLS)
+  for (const bt of builtins)
     opts.push({ name: bt.name, label: bt.label, description: bt.label, category: "builtin" });
   for (const sp of specs)
     for (const t of sp.tools)
@@ -341,7 +324,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
   // form for review. When true, save it (disabled) and run it once so the user can see the
   // real artifact before enabling the schedule. The backend never enables anything itself.
   const designJob = async (goal: string, model: string, dryRun: boolean) => {
-    const tool_catalog = BUILTIN_TOOLS.map(t => ({ name: t.name, description: t.label }));
+    const tool_catalog = jobStepTools(await loadBuiltinTools()).map(t => ({ name: t.name, description: t.label }));
     const ap = profiles.find(p => p.id === activeProfileId) ?? null;
     const res = await invoke<{ job: ScheduledJob; warnings: string[] }>("draft_job_from_goal", {
       args: {
@@ -855,6 +838,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
    *  then — without it the Save button just appears to do nothing. */
   error?: string;
 }) {
+  const builtinTools = useBuiltinTools();
   const [job, setJob] = useState<ScheduledJob>({ ...initial, model: initial.model || models[0] || "", steps: initial.steps ?? [] });
   const set = (patch: Partial<ScheduledJob>) => setJob(j => ({ ...j, ...patch }));
   const setSched = (patch: Partial<JobSchedule>) => set({ schedule: { ...job.schedule, ...patch } });
@@ -923,7 +907,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
         };
       });
 
-      setToolOptions(buildToolOptions([], specs, mcpTools));
+      setToolOptions(buildToolOptions(jobStepTools(await loadBuiltinTools()), specs, mcpTools));
     } catch { /* ignore */ }
     setToolsLoading(false);
   };
@@ -1220,7 +1204,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
                 <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "6px 10px", marginTop: 4 }}>
                   <ToolSection title="Built-in tools" defaultOpen>
                     <div className="job-tool-grid">
-                      {BUILTIN_TOOLS.filter(t => effectiveBuiltins[t.name] !== false).map(t => (
+                      {jobStepTools(builtinTools).filter(t => effectiveBuiltins[t.name] !== false).map(t => (
                         <label key={t.name} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
                           <input type="checkbox" checked={job.enabled_builtin_tools.includes(t.name)}
                             onChange={() => toggleTool(t.name)} style={{ accentColor: "var(--purple)" }} />

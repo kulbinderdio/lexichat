@@ -22,6 +22,7 @@ import { HistoryPanel, ConversationMeta } from "./HistoryPanel";
 import { WikiGraphPanel } from "./WikiGraphPanel";
 import { externalize, storeSecrets } from "./secrets";
 import { fileAccessFor } from "./fileAccess";
+import { chatTools, loadBuiltinTools, type ToolSchema } from "./builtinTools";
 import "./App.css";
 import { describeToolFailure } from "./toolOutcome";
 
@@ -100,11 +101,6 @@ export function sanitizeLoadedMessages(msgs: ChatMessage[]): ChatMessage[] {
 // of the backend apps_allowed set; gates iframe mounting).
 const approvedMcpApps = new Set<string>();
 
-interface ToolSchema {
-  type: string;
-  function: { name: string; description: string; parameters: unknown; };
-}
-
 const uid = () => Math.random().toString(36).slice(2);
 
 // Only the rules that hold no matter which tools are live. Anything naming a specific tool
@@ -122,51 +118,6 @@ const SUGGESTIONS = [
   { icon: "📊", title: "Analyse & chart data",  prompt: "Chart this data and describe the trend: Jan 120, Feb 150, Mar 300, Apr 210, May 260" },
   { icon: "🖼️", title: "Make a presentation",   prompt: "Create a 5-slide presentation introducing a local coffee shop" },
   { icon: "✍️", title: "Draft an email",        prompt: "Draft a polite follow-up email chasing an unpaid invoice" },
-];
-
-const ALL_BUILTIN_TOOLS: ToolSchema[] = [
-  { type: "function", function: { name: "list_files", description: "List files and directories at a path.", parameters: { type: "object", properties: { path: { type: "string", description: "Directory path." } }, required: [] } } },
-  { type: "function", function: { name: "read_file",  description: "Read a local file. Supports plain text, PDF, and DOCX (Word) — text is extracted automatically.", parameters: { type: "object", properties: { path: { type: "string", description: "Absolute file path." }, offset: { type: "integer", description: "Start line (optional)." }, limit: { type: "integer", description: "Max lines (optional)." } }, required: ["path"] } } },
-  { type: "function", function: { name: "get_file_info", description: "Get metadata for a file or directory: size, type, modification date.", parameters: { type: "object", properties: { path: { type: "string", description: "Absolute path to the file or directory." } }, required: ["path"] } } },
-  { type: "function", function: { name: "search_files", description: "Find files by name pattern (glob).", parameters: { type: "object", properties: { pattern: { type: "string", description: "Glob pattern e.g. '*.pdf'" }, directory: { type: "string", description: "Directory to search in." } }, required: ["pattern"] } } },
-  { type: "function", function: { name: "search_in_files", description: "Search for text inside files.", parameters: { type: "object", properties: { query: { type: "string", description: "Text to search for." }, directory: { type: "string", description: "Directory to search in." }, file_pattern: { type: "string", description: "Glob filter e.g. '*.py'" } }, required: ["query"] } } },
-  { type: "function", function: { name: "list_directory_tree", description: "Show a recursive directory tree.", parameters: { type: "object", properties: { path: { type: "string", description: "Root directory path." }, max_depth: { type: "integer", description: "Depth limit (default 3)." } }, required: ["path"] } } },
-  { type: "function", function: { name: "write_file", description: "Create or overwrite a file. Supports plain text (.txt, .md, etc.), PDF (.pdf), and Word (.docx). The extension determines the output format.", parameters: { type: "object", properties: { path: { type: "string", description: "Absolute file path. Use .pdf for PDF, .docx for Word, .txt or .md for plain text." }, content: { type: "string", description: "Text content to write." } }, required: ["path","content"] } } },
-  { type: "function", function: { name: "create_directory", description: "Create a directory.", parameters: { type: "object", properties: { path: { type: "string", description: "Directory path to create." } }, required: ["path"] } } },
-  { type: "function", function: { name: "move_file", description: "Move or rename a file.", parameters: { type: "object", properties: { source: { type: "string", description: "Source path." }, destination: { type: "string", description: "Destination path." } }, required: ["source","destination"] } } },
-  { type: "function", function: { name: "delete_file", description: "Delete a file.", parameters: { type: "object", properties: { path: { type: "string", description: "File path to delete." } }, required: ["path"] } } },
-  { type: "function", function: { name: "find_old_files", description: "Find files not modified in N days.", parameters: { type: "object", properties: { directory: { type: "string", description: "Directory to search." }, older_than_days: { type: "integer", description: "Days threshold." }, pattern: { type: "string", description: "Optional glob filter." } }, required: ["directory","older_than_days"] } } },
-  { type: "function", function: { name: "web_search", description: "Search the web for current information.", parameters: { type: "object", properties: { query: { type: "string", description: "Search query." } }, required: ["query"] } } },
-  { type: "function", function: { name: "compose_email", description: "Build a base64url-encoded RFC 2822 email ready for the Gmail API. Returns ONLY the raw base64url string — use the entire return value as the 'raw' field in gmail_sendmessage, with no modification.", parameters: { type: "object", properties: { to: { type: "string", description: "Recipient email address(es), comma-separated." }, from: { type: "string", description: "Sender email address (optional)." }, subject: { type: "string", description: "Email subject line." }, body: { type: "string", description: "Plain text email body." }, reply_to_message_id: { type: "string", description: "Message-ID to reply to, for threading (optional)." } }, required: ["to","subject","body"] } } },
-  { type: "function", function: { name: "fetch_webpage", description: "Fetch a URL. Web pages come back as readable text; DATA FILES (CSV, TSV, JSON, XML) come back raw — so to download a CSV or an export endpoint, just call this with its URL; you do NOT need browser automation and should not claim you can only summarise. If a page has an Export/Download link, find its URL in the page HTML and fetch that directly. Large results are truncated for display and saved to a file for run_python (the result gives the path). To scrape a structured listing or find a link's exact URL, set raw:true for unstripped HTML and parse it in run_python with BeautifulSoup. A cookie session persists across calls, so you can fetch a page then a link it set up.", parameters: { type: "object", properties: { url: { type: "string", description: "Full URL of the page or data file to fetch, must start with http:// or https://" }, raw: { type: "boolean", description: "Return the page's raw, unstripped HTML instead of readability text — for parsing listings/tables or finding links with run_python + BeautifulSoup. Default false." } }, required: ["url"] } } },
-  { type: "function", function: { name: "get_current_datetime", description: "Get the current local date and time. Returns human-readable, ISO 8601, filename-safe, and Unix timestamp formats. Use whenever you need today's date or a timestamp for a filename.", parameters: { type: "object", properties: {}, required: [] } } },
-  { type: "function", function: { name: "run_python", description: "Execute real Python (CPython) in a secure, offline sandbox: compute, analyse data, and create charts. Available: the standard library plus numpy, pandas, matplotlib, scipy, sympy, openpyxl, beautifulsoup4, geopandas/shapely/pyproj, python-pptx, python-docx, Pillow. These are the ONLY third-party packages and there is NO network, so importing anything else (requests, plotly, scikit-learn…) fails. print() for text output. FILES: /work/uploads/ holds the user's attachments — PDFs and Word docs are ALREADY extracted to text, so just open() them; images are real files, editable with Pillow. Save anything the user should keep to /work/out/ — the tool result reports the real disk path it was copied to, so quote THAT to the user, never /work/out (they cannot open it). Bulk data for a create_artifact page goes to /work/artifacts/<name>.json and is referenced in the HTML as {{data:<name>.json}} — never retype values into the HTML. /work/artifacts persists across messages; the rest of /work persists across calls within a turn and resets on the next message. CHARTS: build a matplotlib figure and it renders inline automatically — do not savefig unless the user wants a file, and never hand-draw ASCII or SVG. For a plain read of a document with no computation, prefer read_file. Do not read or write outside /work.", parameters: { type: "object", properties: { code: { type: "string", description: "The Python source code to execute." } }, required: ["code"] } } },
-  { type: "function", function: { name: "create_artifact", description: "Render a self-contained HTML page inline in the chat, with a Save button. Use it for polished deliverables — reports, dashboards, styled tables, simple interactive views — when markdown is not enough. Inline ALL CSS and JS; external URLs are blocked, EXCEPT Leaflet from unpkg/jsdelivr and OpenStreetMap/Mapbox tiles, so real street maps with plotted points do work. To include an image you generated this turn use <img src=\"{{figure:1}}\"> (1 = order created); for one the user attached, {{upload:1}}. For bulk data produced in run_python, write it to /work/artifacts/<name>.json and reference it as {{data:<name>.json}} — do not paste the values in. Any other image must be a data: URI. Put a short summary in chat and the rich content here — not your whole answer. To show ANY HTML you MUST call this tool; pasting raw HTML, <script> or <iframe> into a chat reply renders as source text, not a page.", parameters: { type: "object", properties: { title: { type: "string", description: "Short title for the artifact (used as the saved filename and header)." }, html: { type: "string", description: "A complete, self-contained HTML document (or fragment) with all CSS/JS inlined and no external resources." } }, required: ["title", "html"] } } },
-  { type: "function", function: { name: "create_report", description: "Build a polished, STYLED report or dossier inline in the chat from structured data. LexiChat supplies all design, fonts, tables and the data-source diagram — you provide ONLY the content as JSON, never HTML/CSS/SVG. PREFER this over create_artifact for any report, dossier, profile or briefing. Fields: title; optional eyebrow (short kicker) and lede (one-line summary); footer; and sections (an array). Each section object may contain any of: heading (string); text (a paragraph); note (a highlighted caveat/finding); stats (array of [label, value] pairs, rendered as a stat card); table ({columns:[...], rows:[[cell,...],...]}; prefix a cell string with [gov] or [off] to render it as a red/gold flag tag); provenance ({sources:[list of source/tool names], targets:[subject name(s)]}) — LexiChat draws the \"where the data came from\" diagram from it. End a report with a heading + provenance section, then a footer. For a LARGE report do NOT inline a big sections array — instead build the whole spec (title, eyebrow, lede, sections, footer) as a dict in run_python, json.dump it to /work/artifacts/report.json, and call create_report with just { data_file: \"report.json\" }; this is the RELIABLE path. Every value MUST come from a tool result — never invent data.", parameters: { type: "object", properties: { title: { type: "string", description: "Report title." }, eyebrow: { type: "string", description: "Short kicker above the title (optional)." }, lede: { type: "string", description: "One-sentence summary (optional)." }, footer: { type: "string", description: "Sources / date / disclaimer line (optional)." }, sections: { type: "array", description: "Ordered content sections (inline). Omit if using data_file.", items: { type: "object" } }, data_file: { type: "string", description: "Name of a JSON file you wrote to /work/artifacts/ in run_python holding the full report spec (title, sections, ...). Preferred for anything beyond a couple of tiny sections." } }, required: ["title", "sections"] } } },
-  { type: "function", function: { name: "generate_image", description: "Generate an image from a text description, or edit one the user attached, using the local offline image model. Use it whenever the user asks to create, draw, illustrate or paint something — and also to edit, restyle or repaint an attached photo, by passing source_image. The result displays inline automatically; refer to it as \"shown above\" and do not output a URL or markdown image. To put it in a deck or document, embed <img src=\"{{figure:N}}\"> in a create_artifact page, or read /work/data/generated_image_N.png in run_python. Do not re-generate an image to reuse it. source_image edits the WHOLE image toward the prompt — good for restyling while keeping composition, but not pixel-exact; for precise edits (exact colour swap, crop, overlay text) use run_python with Pillow instead.", parameters: { type: "object", properties: { prompt: { type: "string", description: "A detailed description of the image to create — or, when editing, of the desired end result (describe the whole scene as it should look after the edit, e.g. 'a street with the foreground building painted pink')." }, negative_prompt: { type: "string", description: "Things to avoid in the image (optional)." }, source_image: { type: "string", description: "To EDIT an attached image instead of creating a new one: the /work/uploads/<filename> path of an image the user attached ANYWHERE in this conversation — the current message or an earlier one. Earlier attachments stay editable; do not claim a photo is no longer attached. Omit to generate from scratch." }, strength: { type: "number", description: "Edit strength for source_image, 0.0–1.0 (optional, default 0.6, or 0.85 with mask_regions). Lower stays closer to the original; higher diverges more. Ignored without source_image." }, mask_regions: { type: "string", description: "To change ONLY part of source_image and keep the rest pixel-identical (e.g. 'the building', 'the sky'): region(s) as normalized (0..1) shapes separated by ';' — 'rect x y w h' or 'ellipse cx cy rx ry'. Estimate the region from the image you can see, e.g. 'rect 0 0.35 0.45 0.65'. If the user painted a region on the image it is used automatically (omit this). Omit to edit the whole image." }, size: { type: "integer", description: "New images: square size in px (512/768/1024). When editing: caps the longer edge; original aspect ratio is kept (optional)." }, steps: { type: "integer", description: "Sampling steps; Turbo models want ~4 (optional)." }, seed: { type: "integer", description: "Seed for reproducibility (optional)." } }, required: ["prompt"] } } },
-];
-
-// Built-in tools a chat gets when NO profile is active: read-only / no-side-effect only. Mutating
-// file tools, email, code execution, and all registered OpenAPI/MCP/SPARQL integrations require an
-// explicit profile. (Product decision — the no-profile default must not expose everything.)
-// create_artifact is included: it only renders self-contained HTML in a sandboxed frame (no disk,
-// network, or app access; the Save button is user-initiated), so a no-profile chat can still show an
-// inline report/deck/dashboard instead of silently falling back to a file-only result.
-const SAFE_DEFAULT_BUILTINS = new Set([
-  "read_file", "list_files", "search_files", "search_in_files", "get_file_info",
-  "list_directory_tree", "web_search", "fetch_webpage", "get_current_datetime",
-  "create_artifact", "create_report",
-]);
-
-const WIKI_TOOLS: ToolSchema[] = [
-  { type: "function", function: { name: "wiki_list", description: "List all pages in the persistent wiki.", parameters: { type: "object", properties: {}, required: [] } } },
-  { type: "function", function: { name: "wiki_search", description: "Search wiki pages for a keyword or phrase. Always search before writing to avoid duplicates.", parameters: { type: "object", properties: { query: { type: "string", description: "Keyword or phrase to search for." } }, required: ["query"] } } },
-  { type: "function", function: { name: "wiki_read", description: "Read the full contents of a wiki page.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path e.g. 'people/alice.md' or 'projects'. .md extension optional." } }, required: ["path"] } } },
-  { type: "function", function: { name: "wiki_write", description: "Create or overwrite a wiki page with markdown content. Search first to avoid duplicates.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path e.g. 'people/alice.md'." }, content: { type: "string", description: "Full markdown content." } }, required: ["path", "content"] } } },
-  { type: "function", function: { name: "wiki_patch", description: "Update part of a wiki page by replacing the first occurrence of a specific string.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path." }, find: { type: "string", description: "Exact text to find." }, replace: { type: "string", description: "Replacement text." } }, required: ["path", "find", "replace"] } } },
-  { type: "function", function: { name: "wiki_delete", description: "Permanently delete a wiki page.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path to delete." } }, required: ["path"] } } },
-  { type: "function", function: { name: "wiki_append", description: "Append content to a wiki page without overwriting it. Use this for log.md entries. Creates the page if it doesn't exist.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path e.g. 'log.md'." }, content: { type: "string", description: "Content to append." } }, required: ["path", "content"] } } },
-  { type: "function", function: { name: "wiki_lint", description: "Run a health check on the wiki: finds empty pages, pages missing from index.md, broken index links, and log.md freshness. Call this periodically.", parameters: { type: "object", properties: {}, required: [] } } },
 ];
 
 const WIKI_SYSTEM_PROMPT_BLOCK = `
@@ -3075,31 +3026,20 @@ export default function App() {
 
     // Profile overrides global settings; chatParams toggles can further restrict
     const effectiveEnabledTools = activeProfile?.enabledTools ?? settings.enabledTools;
-    // run_python (code execution) is gated by a GLOBAL master switch — a security
-    // capability that defaults off. Once the master is on it behaves like any other
-    // tool: enabled unless a profile explicitly opts out.
+    // Which tools the chat gets: see `chatTools`. run_python and generate_image also need their
+    // GLOBAL switch, off by default: one runs code, the other needs a local model set up.
     const runPythonMaster = settings.enabledTools.run_python === true;
-    // generate_image is likewise gated by a GLOBAL master switch (it needs a local sd.cpp binary +
-    // model configured), defaulting off. Once on, it behaves like any other tool per profile.
-    const imageGenMaster = settings.enabledTools.generate_image === true;
-    const enabledTools = ALL_BUILTIN_TOOLS.filter(t => {
-      const name = t.function.name;
-      if (!activeProfile) {
-        // No active profile → conservative read-only default. Exception: run_python is allowed
-        // when its global master switch is explicitly on (an opt-in security capability, still
-        // gated by the per-run permission prompt) — so code execution doesn't need a profile.
-        if (name === "run_python") return runPythonMaster;
-        if (name === "generate_image") return imageGenMaster;
-        return SAFE_DEFAULT_BUILTINS.has(name) && settings.enabledTools[name] !== false;
-      }
-      if (name === "run_python") return runPythonMaster && effectiveEnabledTools.run_python !== false;
-      if (name === "generate_image") return imageGenMaster && effectiveEnabledTools.generate_image !== false;
-      return effectiveEnabledTools[name] !== false;
-    });
     // Wiki memory: the active profile can override the global default; an unset profile
     // (undefined) inherits it.
     const wikiEnabled = (activeProfile?.wikiEnabled ?? settings.wikiEnabled) === true;
-    if (wikiEnabled) enabledTools.push(...WIKI_TOOLS);
+    let enabledTools: ToolSchema[];
+    try {
+      enabledTools = chatTools(await loadBuiltinTools(), settings.enabledTools,
+        activeProfile ? effectiveEnabledTools : null, wikiEnabled);
+    } catch (err) {
+      setMessages(prev => [...prev, { id: uid(), role: "error", text: String(err) }]);
+      return;
+    }
 
     // Split attachments into images (sent via Ollama images field) and other files (appended as paths)
     const imagePaths = attachedFiles.filter(isImage);

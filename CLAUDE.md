@@ -55,10 +55,11 @@ draft release (publish with `gh release edit vX.Y.Z --draft=false`), so never ta
 
 ## Key facts
 
-Built-in tools: `list_files`, `read_file`, `write_file`, `search_files`, `search_in_files`, `get_file_info`, `list_directory_tree`, `create_directory`, `move_file`, `delete_file`, `find_old_files`, `web_search`, `fetch_webpage`, `get_current_datetime`, `compose_email`, `generate_image`
+Built-in tools: `list_files`, `read_file`, `get_file_info`, `search_files`, `search_in_files`, `list_directory_tree`, `write_file`, `create_directory`, `move_file`, `delete_file`, `find_old_files`, `web_search`, `compose_email`, `fetch_webpage`, `get_current_datetime`, `run_python`, `create_artifact`, `create_report`, `generate_image`
 
-- That list is `tools::all_builtin_schemas()`. `run_python` (Pyodide, in the webview) and the
-  `wiki_*` tools are separate; checked by `src/test/claudeMdFacts.test.ts`.
+- Each is one entry in `tools::registry::BUILTIN_TOOLS` (schema, label, risk, timeout, handler), as
+  are the `wiki_*` tools. The chat, the panels (`src/builtinTools.ts`), jobs, the dispatcher and the
+  approval policy all read it: never list tools anywhere else. `claudeMdFacts.test.ts` checks this list.
 - The agent loop (`ollama::agent_loop`) runs 12 steps by default (`default_max_steps`; 0 = no
   limit), with turn-level tool-call and wall-clock budgets on top.
 - `agent_loop(setup, run, mode, app)`: `AgentSetup` (model, tools, limits; `AgentSetup::basic`

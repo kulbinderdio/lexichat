@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { buildExportEnvelope, parseImport, mergeImport, type SkillBundle } from "./profileIO";
 import { fileAccessFor } from "./fileAccess";
+import { useBuiltinTools, switchable, globallyOn } from "./builtinTools";
 import { ChatParams, DEFAULT_CHAT_PARAMS, ChatParamsDefaults, AdvancedParamsContent } from "./ChatParamsPanel";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -703,33 +704,6 @@ type Tab = "profiles" | "tools" | "images" | "skills" | "models" | "openapi" | "
 /** A loaded skill, from the `get_skills` command. */
 export interface SkillInfo { id: string; name: string; description: string; category?: string; requires?: string[]; body?: string; builtin?: boolean; resources?: string[]; }
 
-const BUILTIN_TOOLS = [
-  { name: "list_files",          label: "List Files",           icon: "📁" },
-  { name: "read_file",           label: "Read File",            icon: "📄" },
-  { name: "write_file",          label: "Write File",           icon: "✏️" },
-  { name: "search_files",        label: "Search Files",         icon: "🔎" },
-  { name: "search_in_files",     label: "Search In Files",      icon: "🔍" },
-  { name: "get_file_info",       label: "Get File Info",        icon: "ℹ️" },
-  { name: "list_directory_tree", label: "Directory Tree",       icon: "🌳" },
-  { name: "create_directory",    label: "Create Directory",     icon: "📂" },
-  { name: "move_file",           label: "Move / Rename File",   icon: "↕️" },
-  { name: "delete_file",         label: "Delete File",          icon: "🗑️" },
-  { name: "find_old_files",      label: "Find Old Files",       icon: "🗂️" },
-  { name: "web_search",          label: "Web Search",           icon: "🌐" },
-  { name: "fetch_webpage",       label: "Fetch Web Page",       icon: "🔗" },
-  { name: "compose_email",       label: "Compose Email",        icon: "✉️" },
-  { name: "create_artifact",     label: "Rich HTML Page",       icon: "🖼️" },
-  { name: "create_report",       label: "Styled Report",        icon: "📄" },
-  { name: "get_current_datetime", label: "Get Date / Time",      icon: "🕐" },
-  { name: "run_python",          label: "Run Python (Code Sandbox)", icon: "🐍" },
-  { name: "generate_image",      label: "Generate Images (offline)", icon: "🎨" },
-];
-
-// Tools that are opt-in: disabled unless the user explicitly turns them on.
-const OPT_IN_TOOLS = new Set(["run_python", "generate_image"]);
-const toolEnabled = (enabled: Record<string, boolean>, name: string): boolean =>
-  OPT_IN_TOOLS.has(name) ? enabled[name] === true : enabled[name] !== false;
-
 // Starting point for a new profile, and what the "Reset to default" button restores. Kept to
 // rules that hold whatever the profile enables: tool-specific guidance is appended at send time
 // (toolGuidanceSuffix in App.tsx), gated on the tool actually being on, so a profile prompt that
@@ -850,6 +824,7 @@ function AuthConfigForm({ auth, onChange }: { auth: AuthConfig; onChange: (a: Au
 // ── Profiles tab ──────────────────────────────────────────────────────────────
 
 function ProfilesTab({ settings, onChange }: { settings: AppSettings; onChange: (s: AppSettings) => void }) {
+  const builtinTools = switchable(useBuiltinTools());
   const [selectedId, setSelectedId] = useState<string | null>(
     settings.profiles[0]?.id ?? null
   );
@@ -1074,7 +1049,7 @@ function ProfilesTab({ settings, onChange }: { settings: AppSettings; onChange: 
             <div className="field field-sep" style={{ marginBottom: 14 }}>
               <label>Enabled Tools</label>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 4 }}>
-                {BUILTIN_TOOLS.filter(t => selected!.enabledTools[t.name] !== false).map(t => (
+                {builtinTools.filter(t => selected!.enabledTools[t.name] !== false).map(t => (
                   <span key={t.name} style={{
                     fontSize: 10, padding: "2px 7px", borderRadius: 10,
                     background: "var(--purple-bg)", border: "1px solid var(--purple-border)", color: "var(--purple)"
@@ -1202,7 +1177,7 @@ function ProfilesTab({ settings, onChange }: { settings: AppSettings; onChange: 
             <div className="field field-sep" style={{ marginBottom: 12 }}>
               <label>Tools</label>
               <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
-                {BUILTIN_TOOLS.map(t => (
+                {builtinTools.map(t => (
                   <label key={t.name} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 12 }}>
                     <input type="checkbox"
                       checked={d.enabledTools[t.name] !== false}
@@ -1545,7 +1520,8 @@ function ContextVarsEditor({ vars, onChange }: { vars: ContextVar[]; onChange: (
 
 // ── Tools tab ─────────────────────────────────────────────────────────────────
 
-function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s: AppSettings) => void }) {
+export function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s: AppSettings) => void }) {
+  const builtinTools = switchable(useBuiltinTools());
   const setToolEnabled = (name: string, val: boolean) =>
     onChange({ ...settings, enabledTools: { ...settings.enabledTools, [name]: val } });
   const setMaxTools = (v: number) => onChange({ ...settings, maxTools: v });
@@ -1560,11 +1536,11 @@ function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s:
           <span className="admin-section-icon">⚡</span>
           <span className="admin-section-title">BUILT-IN</span>
         </div>
-        {BUILTIN_TOOLS.map(t => (
+        {builtinTools.map(t => (
           <label key={t.name} className="admin-row" style={{ cursor: "pointer" }}>
             <input
               type="checkbox"
-              checked={toolEnabled(settings.enabledTools, t.name)}
+              checked={globallyOn(t, settings.enabledTools)}
               onChange={e => setToolEnabled(t.name, e.target.checked)}
               className="admin-checkbox"
             />
@@ -1581,7 +1557,7 @@ function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s:
             </div>
           </label>
         ))}
-        {toolEnabled(settings.enabledTools, "fetch_webpage") && (
+        {settings.enabledTools.fetch_webpage !== false && (
           <label className="admin-row" style={{ cursor: "pointer" }}>
             <input
               type="checkbox"
@@ -1597,7 +1573,7 @@ function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s:
             </div>
           </label>
         )}
-        {toolEnabled(settings.enabledTools, "run_python") && (
+        {settings.enabledTools.run_python === true && (
           <label className="admin-row" style={{ cursor: "pointer" }}>
             <input
               type="checkbox"

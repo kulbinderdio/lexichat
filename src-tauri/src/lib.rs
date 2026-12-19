@@ -1862,11 +1862,11 @@ fn get_spec_tools(specs: Vec<serde_json::Value>) -> Vec<SpecInfo> {
     }).collect()
 }
 
-// ── Built-in tool schemas ─────────────────────────────────────────────────────
+// ── Built-in tools ─────────────────────────────────────────────────────
 
 #[tauri::command]
-fn get_builtin_schemas() -> Vec<serde_json::Value> {
-    tools::all_builtin_schemas()
+fn list_builtin_tools() -> Vec<tools::registry::BuiltinToolInfo> {
+    tools::registry::infos()
 }
 
 // ── OpenAPI commands ──────────────────────────────────────────────────────────
@@ -3016,7 +3016,7 @@ pub fn run() {
             reset_conversation,
             stop_generation,
             send_message,
-            get_builtin_schemas,
+            list_builtin_tools,
             get_spec_tools,
             register_openapi_spec,
             remove_openapi_spec,

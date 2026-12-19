@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::openapi::RegisteredSpec;
 use crate::sparql::RegisteredSparqlEndpoint;
 use crate::mcp::MCPConnection;
+use crate::tools::registry::Handler;
 
 // ── Wire types ────────────────────────────────────────────────────────────────
 
@@ -3246,8 +3247,10 @@ async fn dispatch_tool<R: tauri::Runtime>(
         return refusal;
     }
 
+    let handler = crate::tools::registry::find(name).map(|t| t.handler);
+
     // 0. Code-execution sandbox — gated behind a per-session permission prompt.
-    if name == "run_python" {
+    if matches!(handler, Some(Handler::RunPython)) {
         // A job's script is waited for with a timeout; a chat's ends on Stop.
         let unattended = matches!(asker, crate::policy::Asker::Job(_));
         return dispatch_run_python(args, allowed_dirs, sandbox_paths, unattended, python_reset, run, app).await;
@@ -3255,7 +3258,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
 
     // 0b. Model-authored HTML artifact — stashed for the agent loop to render inline (sandboxed
     // iframe + Save). No file/tool access; display only. Skipped in silent (job) runs.
-    if name == "create_artifact" {
+    if matches!(handler, Some(Handler::CreateArtifact)) {
         let title = args.get("title").and_then(|t| t.as_str()).unwrap_or("Artifact").to_string();
         let html = args.get("html").and_then(|h| h.as_str()).unwrap_or("").to_string();
         if html.trim().is_empty() {
@@ -3273,7 +3276,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
     // 0b2. Structured report — the model supplies compact JSON (title + sections); LexiChat builds
     // the .lexi-report HTML deterministically (frontend injects the house-style + fonts). Tiny model
     // output, so it never stalls generating a big page. Flows through as a normal artifact.
-    if name == "create_report" {
+    if matches!(handler, Some(Handler::CreateReport)) {
         let title = args.get("title").and_then(|t| t.as_str()).unwrap_or("Report").to_string();
         // The frontend builds the styled HTML (it can resolve a data_file to a /work/artifacts file
         // the model wrote in run_python). Pass the report spec through as JSON behind a sentinel.
@@ -3289,7 +3292,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
     // 0c. Local image generation — shell out to stable-diffusion.cpp (offline, no cloud). The PNG
     // is pushed as a data: URL onto pending_tool_images so the agent loop renders it inline, exactly
     // like a Mapbox static map. Skipped-display in silent (job) runs, which have no UI.
-    if name == "generate_image" {
+    if matches!(handler, Some(Handler::GenerateImage)) {
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
         let prompt = args.get("prompt").and_then(|p| p.as_str()).unwrap_or("").trim().to_string();
         if prompt.is_empty() {
@@ -3396,7 +3399,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
     // wiki_search needs the Ollama backend to embed, and dispatch_builtin has no handle on it.
     // Intercept here (same shape as generate_image above) rather than threading a backend
     // through every dispatch_builtin call site.
-    if name == "wiki_search" {
+    if matches!(handler, Some(Handler::WikiSearch)) {
         let backend = app
             .try_state::<crate::AppState>()
             .map(|s| s.backend.lock().unwrap().clone());
@@ -3406,14 +3409,8 @@ async fn dispatch_tool<R: tauri::Runtime>(
         };
     }
 
-    // 1. Try built-in tools first
-    let builtin_names = ["read_file","write_file","list_files","search_files",
-        "search_in_files","get_file_info","list_directory_tree","create_directory",
-        "move_file","delete_file","find_old_files","web_search","fetch_webpage","compose_email",
-        "get_current_datetime",
-        "wiki_list","wiki_search","wiki_read","wiki_write","wiki_patch","wiki_delete",
-        "wiki_append","wiki_lint"];
-    if builtin_names.contains(&name) {
+    // 1. Every other built-in
+    if handler.is_some() {
         // File tools may also touch the user's attached files (`sandbox_paths`), not just the
         // configured sandbox dirs — so "read/summarise this attached PDF" works even when the
         // file lives outside a sandbox folder. `check_path` still rejects anything else.
@@ -3577,7 +3574,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
         }
     }
 
-    format!("Unknown tool: {name}")
+    crate::tools::registry::unknown_tool(name)
 }
 
 /// Handle a `run_python` call: enforce the per-session execution permission, then run the code in
@@ -3707,13 +3704,14 @@ async fn dispatch_run_python<R: tauri::Runtime>(
     // Background jobs manage their own lifecycle and must NOT obey the interactive stop flag
     // (which may be stale from a previous chat) — they just wait with a hard timeout.
     let mut rx = rx;
+    let limit = crate::tools::registry::limit_of("run_python");
     let py: Option<PyResult> = if unattended {
-        tokio::time::timeout(std::time::Duration::from_secs(300), &mut rx).await.ok().and_then(|r| r.ok())
+        tokio::time::timeout(limit, &mut rx).await.ok().and_then(|r| r.ok())
     } else {
         // This run's cancel token. If a newer run supersedes this one, it sets THIS token true, so
         // a slow run_python aborts rather than outliving its chat.
         let cancel = run.cancel.clone();
-        let deadline = tokio::time::sleep(std::time::Duration::from_secs(300));
+        let deadline = tokio::time::sleep(limit);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
@@ -3987,9 +3985,8 @@ mod tests {
     }
 
     fn builtin_schema(name: &str) -> ToolSchema {
-        crate::tools::all_builtin_schemas().into_iter()
-            .find(|s| s["function"]["name"] == name)
-            .and_then(|s| serde_json::from_value::<ToolSchema>(s).ok())
+        crate::tools::registry::find(name)
+            .and_then(|t| serde_json::from_value::<ToolSchema>(t.schema()).ok())
             .unwrap_or_else(|| panic!("no built-in {name}"))
     }
 
@@ -4092,9 +4089,7 @@ mod tests {
         let app = test_rig::mock_app_with_state();
         let state = app.state::<crate::AppState>();
         let groups = vec![ToolGroup { label: BUILTIN_GROUP.into(), description: "Tools".into(),
-            tools: tools.iter().map(|n| if *n == "run_python" {
-                serde_json::from_value(crate::tools::run_python_schema()).unwrap()
-            } else { builtin_schema(n) }).collect() }];
+            tools: tools.iter().map(|n| builtin_schema(n)).collect() }];
         let conversation = user_says("Please help.");
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
         let done = std::sync::atomic::AtomicBool::new(false);
@@ -4953,10 +4948,7 @@ mod tests {
             test_rig::ollama_text("The total is 42 pounds."),
         ]).await;
         let app = test_rig::mock_app_with_state();
-        let read_file = crate::tools::all_builtin_schemas().into_iter()
-            .find(|s| s["function"]["name"] == "read_file")
-            .and_then(|s| serde_json::from_value::<ToolSchema>(s).ok())
-            .unwrap();
+        let read_file = builtin_schema("read_file");
         let groups = vec![ToolGroup { label: "Files".into(), description: "Files".into(), tools: vec![read_file] }];
         let conversation = crate::run::RunContext::with_messages(vec![WireMessage {
             role: "user".into(), content: Some("What is the total on the attached invoice?".into()),
