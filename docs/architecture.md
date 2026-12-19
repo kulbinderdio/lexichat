@@ -16,6 +16,7 @@ src-tauri/src/
   ollama.rs                 Ollama / OpenAI-compatible chat, streaming, agent loop, tool dispatch routing
   tools.rs                  Built-in tools: file access and its sandbox, web search/fetch
   prompt.rs                 Every system prompt, chat and job, built from named sections
+  journal.rs                A replayable record of every run
   tools/registry.rs         Every built-in tool defined once: schema, label, risk, time limit, handler
   openapi.rs                OpenAPI 3.0 spec parsing → tool generation, HTTP execution with auth
   mcp.rs                    MCP client (protocol 2025-06-18) — stdio and HTTP transports, JSON-RPC
@@ -111,10 +112,19 @@ On profile switch, `syncServers()`:
 - A job may opt in to `run_python` with `allow_code_exec`; otherwise code execution is refused, because a background job cannot answer the interactive approval.
 - Likewise a job may opt in to risky changes with `allow_changes` (deletes, overwrites, moves, API writes, untrusted MCP tools); without it they are refused at once with the reason, never parked waiting for an answer.
 
+## Run journals (`journal.rs`)
+
+Every chat reply and job run appends one JSON line per event (start, step, request summary, reply, call, approval, result, end) to its own file in `journals/<chat id>/` or `journals/job-<id>/`. On by default; the switch is the file `journals-off` in the data folder, read in Rust because jobs run before the window loads.
+
+- Secrets come out before a line is written (`scrub`): every value the keychain gave this session, connector keys, fields named like a secret, and text shaped like a key. Images are left out.
+- Journals go with their chat, job or cleared run history, after 14 days, or oldest first past 200 MB.
+- `journal::replay` runs a journal through today's `agent_loop`. Model replies, tool results, approvals and the clock come from the file; guards, limits, nudges and selection are worked out afresh and compared. Nothing is contacted. To look into a bug: `LEXICHAT_REPLAY=/path/to/run.jsonl cargo test --lib replay_a_file -- --ignored --nocapture`.
+- Anything new the loop takes from outside must go through `run.journal`, or replay will reach for the real thing. `ask_model` is the way to call the model from the loop.
+
 ## State persistence
 
 - All settings live in `localStorage` via `saveSettings()` / `loadSettings()` in `App.tsx`. Tool definitions (OpenAPI specs, MCP servers, SPARQL endpoints) live once in the global `toolRegistry`; profiles reference them by ID, not by copy.
-- The data folder is `lib.rs dirs_path()`: `<data_local_dir>/lexichat` (on macOS `~/Library/Application Support/lexichat`). It holds `allowed_dirs.json`, `scheduled_jobs.json`, `job_runs.json`, `conversations/`, `skills/`, `wiki-index.json`. The wiki is `<data_local_dir>/lexichat/wiki`; usage and image-gen files are under `dirs::data_dir()` (the same folder except on Windows). Under `cargo test` all of these are temporary folders (`test_rig`).
+- The data folder is `lib.rs dirs_path()`: `<data_local_dir>/lexichat` (on macOS `~/Library/Application Support/lexichat`). It holds `allowed_dirs.json`, `scheduled_jobs.json`, `job_runs.json`, `conversations/`, `journals/`, `skills/`, `wiki-index.json`. The wiki is `<data_local_dir>/lexichat/wiki`; usage and image-gen files are under `dirs::data_dir()` (the same folder except on Windows). Under `cargo test` all of these are temporary folders (`test_rig`).
 - OAuth2 tokens are stored in the `AuthConfig` within the profile in localStorage.
 - Saved files are crash-safe (`store.rs`). `write_atomic` writes `<name>.tmp`, flushes it to disk, keeps the previous version as `<name>.bak` (history index, jobs, run log) and renames into place; conversation files and the wiki index are atomic without a backup. `load_json` treats a missing file as a first run, moves a damaged one aside as `<name>.damaged-<time>`, loads the backup instead and queues a notice the chat shows (`take_storage_notices`, read when the history list loads). `store::lock(path)` is held across each load-change-save on the history index, the jobs file and the run log, so the scheduler and "Run now" can't drop each other's run records.
 

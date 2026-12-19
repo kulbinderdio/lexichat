@@ -72,6 +72,8 @@ Built-in tools: `list_files`, `read_file`, `get_file_info`, `search_files`, `sea
 - Every system prompt is built in `prompt.rs` from named sections with token budgets; the loop and
   the frontend add nothing. After a deliberate wording change, refresh the saved copies with
   `UPDATE_PROMPTS=1 cargo test --lib standard_prompts` and read the diff.
+- Each run is journalled (`journal.rs`) and can be replayed offline; see `docs/architecture.md`. In the
+  agent loop, call the model through `ask_model` and note new outside inputs on `run.journal`.
 - Tool results are labelled failed/ok by `ollama::classify_tool_result` (kinds shown via
   `src/toolOutcome.ts`); approval prompts go through `ollama::seek_approval` and
   `attention::prompt_waiting` (Dock badge, tray icon, notification).

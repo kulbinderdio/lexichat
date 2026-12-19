@@ -445,6 +445,10 @@ pub fn clear_runs(job_id: Option<&str>) -> anyhow::Result<()> {
         None => runs.clear(),
     }
     crate::store::write_atomic(&runs_path(), serde_json::to_string_pretty(&runs)?.as_bytes(), true)?;
+    match job_id {
+        Some(id) => crate::journal::delete_for(&crate::journal::job_owner(id)),
+        None => crate::journal::delete_for_jobs(),
+    }
     Ok(())
 }
 
@@ -586,6 +590,8 @@ pub async fn execute_job<R: tauri::Runtime>(
         name: None,
         images: None,
     }]);
+
+    run.journal.record_to(&crate::journal::job_owner(&job.id));
 
     // Resolve backend: a per-job host override is treated as an Ollama URL (legacy config);
     // otherwise inherit the active AppState backend (which may be an OpenAI-compatible endpoint).

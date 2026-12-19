@@ -18,6 +18,7 @@ mod secrets;
 mod net;
 mod store;
 mod run;
+mod journal;
 mod prompt;
 mod attention;
 #[cfg(test)]
@@ -485,6 +486,11 @@ fn save_active_conversation(
     Ok(meta)
 }
 
+/// The current chat's id, minted now if the chat has not been saved yet.
+fn conversation_id(state: &AppState) -> String {
+    state.active_conversation_id.lock().unwrap().get_or_insert_with(history::new_id).clone()
+}
+
 /// Working files for a chat — offloaded tool results (`data`) and `/work/artifacts` payloads
 /// (`artifacts`) — kept under the conversation so they last exactly as long as it does.
 ///
@@ -496,11 +502,7 @@ fn save_active_conversation(
 /// Mints the conversation id when the chat has not been saved yet, so the very first turn already
 /// has a home; `save_active_conversation` reuses whatever id is set.
 pub fn conversation_files_dir(state: &AppState, sub: &str) -> Option<std::path::PathBuf> {
-    let mut active = state.active_conversation_id.lock().unwrap();
-    let id = match active.as_ref() {
-        Some(id) => id.clone(),
-        None => { let id = history::new_id(); *active = Some(id.clone()); id }
-    };
+    let id = conversation_id(state);
     let dir = dirs_path().join("conversations").join(format!("{id}-files")).join(sub);
     std::fs::create_dir_all(&dir).ok().map(|_| dir)
 }
@@ -604,7 +606,8 @@ fn delete_conversation(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     history::delete_one(&args.id).map_err(|e| e.to_string())?;
-    // The chat's working files go with it.
+    // The chat's journals and working files go with it.
+    journal::delete_for(&args.id);
     let _ = std::fs::remove_dir_all(dirs_path().join("conversations").join(format!("{}-files", args.id)));
     let mut active = state.active_conversation_id.lock().unwrap();
     if active.as_deref() == Some(args.id.as_str()) {
@@ -800,6 +803,7 @@ async fn chat_turn<R: tauri::Runtime>(
     // its token count (the stream parser sums into it; record_turn_usage reads it when the turn
     // ends). A job running meanwhile has its own.
     let run = run::RunContext::new(state.chat(), cancel);
+    run.journal.record_to(&conversation_id(state));
     state.runs.register(&run);
     *state.chat_run.lock().unwrap() = Some(run.clone());
 
@@ -2685,6 +2689,7 @@ fn delete_job(id: String, state: State<'_, AppState>, app: AppHandle) -> Result<
     stored.retain(|j| j.id != id);
     let r = jobs::save_jobs(&stored).map_err(|e| e.to_string());
     drop(stored);
+    if r.is_ok() { journal::delete_for(&journal::job_owner(&id)); }
     update_tray_tooltip(&app);
     r
 }
@@ -2716,6 +2721,26 @@ fn get_job_runs(job_id: Option<String>) -> Vec<jobs::JobRun> {
 #[tauri::command]
 fn clear_job_runs(job_id: Option<String>) -> Result<(), String> {
     jobs::clear_runs(job_id.as_deref()).map_err(|e| e.to_string())
+}
+
+// ── Run journals (harness item 20) ────────────────────────────────────────────
+
+#[tauri::command]
+fn journal_status() -> journal::Status { journal::status() }
+
+#[derive(Deserialize)]
+struct JournalEnabledArgs { enabled: bool }
+
+#[tauri::command]
+fn set_journal_enabled(args: JournalEnabledArgs) -> Result<journal::Status, String> {
+    journal::set_enabled(args.enabled).map_err(|e| e.to_string())?;
+    Ok(journal::status())
+}
+
+#[tauri::command]
+fn delete_journals() -> Result<journal::Status, String> {
+    journal::delete_all().map_err(|e| e.to_string())?;
+    Ok(journal::status())
 }
 
 // ── Tray ──────────────────────────────────────────────────────────────────────
@@ -3016,6 +3041,7 @@ pub fn run() {
             // Drop working files whose conversation is gone (deleted outside the app, or a first
             // turn that was never saved).
             prune_orphan_conversation_files();
+            journal::prune(std::time::SystemTime::now());
             jobs::spawn_scheduler(app.handle().clone());
             setup_tray(app)?;
 
@@ -3114,6 +3140,9 @@ pub fn run() {
             run_job_now,
             get_job_runs,
             clear_job_runs,
+            journal_status,
+            set_journal_enabled,
+            delete_journals,
             take_storage_notices,
             list_conversations,
             save_active_conversation,

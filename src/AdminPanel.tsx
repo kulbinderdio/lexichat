@@ -1516,6 +1516,42 @@ function ContextVarsEditor({ vars, onChange }: { vars: ContextVar[]; onChange: (
 
 // ── Tools tab ─────────────────────────────────────────────────────────────────
 
+interface JournalStatus { enabled: boolean; runs: number; bytes: number; keep_days: number }
+
+/** Run journals (harness item 20). The switch lives in Rust, not in `settings`: scheduled jobs
+ *  run before this window has loaded, and must not record when it is off. */
+export function RunJournalSetting() {
+  const [status, setStatus] = useState<JournalStatus | null>(null);
+  const [error, setError] = useState("");
+  const run = (command: string, args?: Record<string, unknown>) =>
+    invoke<JournalStatus>(command, args).then(s => { setStatus(s ?? null); setError(""); }, e => setError(String(e)));
+  useEffect(() => { void run("journal_status"); }, []);
+  const deleteAll = () => {
+    if (confirm("Delete all run journals? Your chats and job results are kept. This can't be undone.")) void run("delete_journals");
+  };
+  const size = status ? (status.bytes < 1e6 ? `${Math.ceil(status.bytes / 1e3)} KB` : `${(status.bytes / 1e6).toFixed(1)} MB`) : "";
+  return (
+    <div className="admin-row">
+      <label style={{ display: "contents", cursor: "pointer" }}>
+        <input type="checkbox" className="admin-checkbox" checked={status?.enabled === true} disabled={!status}
+          onChange={e => void run("set_journal_enabled", { args: { enabled: e.target.checked } })} />
+        <span className="tool-icon">📓</span>
+        <div className="admin-row-text">
+          <span className="admin-row-title">Keep a journal of each run</span>
+          <span className="admin-row-sub">
+            Records what the model said, the tools it called and their results, so a problem can be looked into later.
+            Journals stay on this computer, with keys and tokens removed, for {status?.keep_days ?? 14} days. Deleting a chat or
+            job deletes its journals. Changes apply from the next run.
+            {status && status.runs > 0 && ` Now: ${status.runs} ${status.runs === 1 ? "run" : "runs"}, ${size}.`}
+          </span>
+          {error && <span className="admin-row-sub" role="alert" style={{ color: "#ef4444" }}>{error}</span>}
+        </div>
+      </label>
+      {status && status.runs > 0 && <button className="btn" onClick={deleteAll}>Delete all</button>}
+    </div>
+  );
+}
+
 export function ToolsTab({ settings, onChange }: { settings: AppSettings; onChange: (s: AppSettings) => void }) {
   const builtinTools = switchable(useBuiltinTools());
   const setToolEnabled = (name: string, val: boolean) =>
@@ -1638,6 +1674,7 @@ export function ToolsTab({ settings, onChange }: { settings: AppSettings; onChan
             <span className="admin-row-sub">The Debug panel always shows how big each step's context is and what it is made of. Turn this on to also capture the text itself — every system prompt, tool schema and message exactly as sent. Off by default: a long tool-heavy turn holds tens of MB in memory, and everything the run touched (API responses, file contents) appears on screen.</span>
           </div>
         </label>
+        <RunJournalSetting />
       </section>
 
       <section className="admin-section">

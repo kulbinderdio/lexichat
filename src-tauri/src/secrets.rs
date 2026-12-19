@@ -240,6 +240,9 @@ fn unavailable(reason: &str) -> String {
              next time.")
 }
 
+/// Every secret value used or entered since the app started, so a record can leave them out.
+pub fn known_values() -> Vec<String> { vault().session.lock().unwrap().values().cloned().collect() }
+
 /// The value behind `v`, or `v` itself if it is not a reference (a key typed this session and
 /// not yet saved). Never asks the user; see [`resolve_or_ask`].
 pub fn resolve(v: &str) -> Result<String, String> {

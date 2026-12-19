@@ -14,6 +14,7 @@ export function tauriMockInit() {
     get_job_runs: [],
     list_conversations: [],
     list_builtin_tools: [],
+    journal_status: { enabled: true, runs: 0, bytes: 0, keep_days: 14 },
   };
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

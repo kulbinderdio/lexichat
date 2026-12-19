@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::tools::registry::{self, Risk};
 
 /// Permissions a scheduled job was given in advance. Jobs never prompt: nobody is there to answer.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JobGrants {
     /// May run `run_python` (the job's "allow code execution" switch).
     pub code_exec: bool,

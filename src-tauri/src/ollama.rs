@@ -850,8 +850,45 @@ pub fn classify_tool_result(name: &str, text: &str) -> ToolOutcome {
 }
 
 /// Why `stream_chat` cut a response short.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum StreamCut { Deadline, Repetition, Cancelled }
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamCut { Deadline, Repetition, Cancelled }
+
+/// Ask the model for one reply within a run, and note it in the run's journal (harness item 20).
+/// When a journal is being replayed, the reply comes from it instead.
+#[allow(clippy::too_many_arguments)]
+async fn ask_model<R: tauri::Runtime>(
+    backend: &Backend, model: &str, messages: &[WireMessage], tools: &[ToolSchema],
+    options: Option<&ChatOptions>, keep_alive: Option<&str>, app: &AppHandle<R>, show_progress: bool,
+    run: &crate::run::RunContext, deadline: std::time::Instant,
+    // How many messages were shortened to fit, and whether this is the forced final answer.
+    trimmed: usize, final_answer: bool,
+) -> anyhow::Result<(String, Vec<WireToolCall>, Option<StreamCut>)> {
+    use crate::journal::Event;
+    let journal = run.journal.is_on();
+    if journal {
+        run.journal.note(Event::Request {
+            final_answer, trimmed, messages: messages.len(), tokens: wire_tokens(messages, tools),
+            tools: tools.iter().map(|t| t.function.name.clone()).collect(),
+        });
+    }
+    let before = run.tokens();
+    let reply = match run.journal.reply(&run.cancel) {
+        Some(recorded) => recorded,
+        None => stream_chat(backend, model, messages, tools, options, keep_alive, app, show_progress,
+                            Some(run.cancel.as_ref()), Some(&run.tokens), Some(deadline)).await,
+    };
+    if journal {
+        let after = run.tokens();
+        let (text, calls, cut, error) = match &reply {
+            Ok((text, calls, cut)) => (text.clone(), calls.clone(), *cut, None),
+            Err(e) => (String::new(), vec![], None, Some(e.to_string())),
+        };
+        run.journal.note(Event::Reply { text, calls, cut, error,
+            tokens_in: after.0.saturating_sub(before.0), tokens_out: after.1.saturating_sub(before.1) });
+    }
+    reply
+}
 
 async fn stream_chat<R: tauri::Runtime>(
     backend: &Backend,
@@ -1508,14 +1545,14 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     backend: &Backend,
     model: &str,
     system_prompt: &str,
-    conversation: &Mutex<Vec<WireMessage>>,
     options: Option<&ChatOptions>,
     keep_alive: Option<&str>,
     app: &AppHandle<R>,
-    cancel: &std::sync::atomic::AtomicBool,
-    tokens: Option<&std::sync::Mutex<(u64, u64)>>,
+    run: &crate::run::RunContext,
     turn_deadline: std::time::Instant,
 ) -> bool {
+    let conversation: &Mutex<Vec<WireMessage>> = &run.conversation;
+    let cancel = run.cancel.as_ref();
     {
         let mut conv = conversation.lock().unwrap();
         conv.push(WireMessage {
@@ -1542,13 +1579,14 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     // No tools this turn — we want prose, not another tool call.
     let no_tools: Vec<ToolSchema> = Vec::new();
     // The same trimming as a normal step: by now the run is at its longest.
+    let mut trimmed = 0;
     if let Some(o) = options {
-        if let Some(ctx) = o.num_ctx { fit_wire_to_context(&mut wire, &no_tools, ctx, o.num_predict); }
+        if let Some(ctx) = o.num_ctx { trimmed = fit_wire_to_context(&mut wire, &no_tools, ctx, o.num_predict); }
     }
     let deadline = turn_deadline.max(std::time::Instant::now()
         + std::time::Duration::from_secs(FINAL_ANSWER_GRACE_SECS));
-    let text = match stream_chat(backend, model, &wire, &no_tools, options, keep_alive, app, /*show_progress*/ true,
-                                 Some(cancel), tokens, Some(deadline)).await {
+    let text = match ask_model(backend, model, &wire, &no_tools, options, keep_alive, app, /*show_progress*/ true,
+                               run, deadline, trimmed, /*final_answer*/ true).await {
         Ok((text, _, _)) => text,
         Err(_) => String::new(),
     };
@@ -2174,7 +2212,20 @@ impl<'a> AgentSetup<'a> {
     }
 }
 
+/// Run the agent: the loop itself is `run_loop`; this records how it was started and how it ended.
 pub async fn agent_loop<R: tauri::Runtime>(
+    setup: AgentSetup<'_>, run: &crate::run::RunContext, mode: crate::run::RunMode, app: &AppHandle<R>,
+) -> anyhow::Result<RunOutcome> {
+    crate::journal::record_start(&setup, run, mode).await;
+    let result = run_loop(setup, run, mode, app).await;
+    run.journal.note(crate::journal::Event::End { outcome: match &result {
+        Ok(outcome) => outcome.clone(),
+        Err(e) => RunOutcome::Failed { error: e.to_string() },
+    } });
+    result
+}
+
+async fn run_loop<R: tauri::Runtime>(
     setup: AgentSetup<'_>,
     // This run's own state: its conversation, cancel token, token count and what its tool calls
     // left to show (harness item 17).
@@ -2193,6 +2244,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     let cancel = run.cancel.clone();
     let shows_progress = mode.shows_progress();
     use std::sync::atomic::Ordering;
+    use crate::journal::{By, Event};
     let run_start = std::time::Instant::now();
     // Unique id for this agent-loop invocation — stamped on every debug event so the trace groups
     // steps into the right run and closes the right run, even if two runs overlap.
@@ -2311,6 +2363,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
     let stopped = || cancel.load(Ordering::SeqCst);
     for step in 0..max_steps.saturating_add(VERIFY_EXTRA_STEPS) {
         if step >= max_steps && !verified { break; }
+        run.journal.stop_point(&cancel);
         // Stop requested — end the run cleanly before doing any more work.
         if cancel.load(Ordering::SeqCst) {
             if shows_progress {
@@ -2325,11 +2378,12 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // local model can't burn 10-60 minutes. Mirrors the severity-based force-answer path below.
         // The verification pass (once started) gets a small reserved allowance on top of the normal
         // caps, so a run that already spent its budget can still afford to re-read and confirm.
-        if let Some(limit) = budget.spent(verified, run_start.elapsed().as_secs()) {
+        let elapsed = run.journal.step(step, run_start.elapsed().as_secs());
+        if let Some(limit) = budget.spent(verified, elapsed) {
             if shows_progress {
                 if !streamed_text {
-                    ensure_final_answer(backend, model, system_prompt, conversation,
-                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
+                    ensure_final_answer(backend, model, system_prompt,
+                        options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
                 }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
@@ -2371,7 +2425,12 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 // Legacy LLM pre-flight (jobs): 1–2 non-streaming calls narrow the tool set.
                 if shows_progress { let _ = app.emit("agent-status", serde_json::json!({ "phase": "Selecting tools…" })); }
                 let context = { let conv = conversation.lock().unwrap(); build_discovery_context(&conv) };
-                let mut selected = select_tools_for_step(backend, model, &context, tool_groups, cap).await;
+                let mut selected = match run.journal.selected() {
+                    Some(names) => names.iter().filter_map(|n| tool_groups.iter().flat_map(|g| &g.tools)
+                        .find(|t| &t.function.name == n).cloned()).collect(),
+                    None => select_tools_for_step(backend, model, &context, tool_groups, cap).await,
+                };
+                run.journal.note(Event::Selected { tools: selected.iter().map(|t| t.function.name.clone()).collect() });
                 for name in &last_used {
                     if !selected.iter().any(|t| &t.function.name == name)
                         && !v.iter().any(|t| &t.function.name == name) {
@@ -2424,9 +2483,11 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // Keep the wire under num_ctx so the backend never truncates the system prompt / user task
         // out from under a long tool-heavy run. Non-destructive: only shrinks this step's copy, the
         // stored conversation keeps the full history.
+        let mut trimmed = 0;
         if let Some(o) = options.as_ref() {
             if let Some(ctx) = o.num_ctx {
                 let elided = fit_wire_to_context(&mut wire, &tools, ctx, o.num_predict);
+                trimmed = elided;
                 if elided > 0 && shows_progress {
                     let _ = app.emit("debug-context-trim",
                         serde_json::json!({ "step": step, "elided": elided }));
@@ -2494,8 +2555,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // persistent failure (or any other error) ends the run.
         let mut attempt = 0usize;
         let (full_text, tool_calls, stream_cut) = loop {
-            match stream_chat(backend, model, &wire, &tools, options.as_ref(), keep_alive.as_deref(), app, shows_progress, Some(cancel.as_ref()), Some(&run.tokens),
-                              Some(run_start + std::time::Duration::from_secs(TURN_WALL_BUDGET_SECS))).await {
+            match ask_model(backend, model, &wire, &tools, options.as_ref(), keep_alive.as_deref(), app, shows_progress,
+                            run, turn_deadline, trimmed, /*final_answer*/ false).await {
                 Ok(v) => break v,
                 Err(e) if attempt < MALFORMED_TOOL_CALL_RETRIES
                     && is_malformed_tool_call_error(&e.to_string()) =>
@@ -2652,8 +2713,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 // it never produced; give an honest message instead.
                 if !streamed_text {
                     if any_tool_ran {
-                        ensure_final_answer(backend, model, system_prompt, conversation,
-                            options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
+                        ensure_final_answer(backend, model, system_prompt,
+                            options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
                     } else {
                         let _ = app.emit("agent-token", TokenEvent { delta: EMPTY_RUN_MESSAGE.into() });
                     }
@@ -2694,8 +2755,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
             // Ignored the nudge and repeated again — force a written answer and end the run.
             if shows_progress {
                 if !streamed_text {
-                    ensure_final_answer(backend, model, system_prompt, conversation,
-                        options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
+                    ensure_final_answer(backend, model, system_prompt,
+                        options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
                 }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
@@ -2708,16 +2769,27 @@ pub async fn agent_loop<R: tauri::Runtime>(
         for call in &tool_calls {
             // Stop may have been pressed while the step was still streaming, before this loop
             // began. Don't start another outbound call — remaining ones are closed out below.
+            run.journal.stop_point(&cancel);
             if cancel.load(Ordering::SeqCst) { break; }
             let name = &call.function.name;
             let args = &call.function.arguments;
             let pretty_args = serde_json::to_string_pretty(args).unwrap_or_default();
             // Counted before any guard refuses it (see `TurnBudget::count_call`).
             budget.count_call();
+            run.journal.note(Event::Call { name: name.clone(), args: args.clone(), from_code: false });
+            let note_result = |by: By, failed: bool, text: &str| {
+                let shown = run.outputs.lock().unwrap();
+                run.journal.note(Event::Result { name: name.clone(), by, failed, text: text.into(), from_code: false,
+                    artifact: shown.artifact.is_some(),
+                    // An MCP app counts as an image: the loop treats them alike, and only a live
+                    // app can be approved.
+                    images: shown.images.len() + usize::from(shown.tool_ui.is_some()) });
+            };
 
             // A refused call is not run: the model reads the guard's note as the call's result.
             // The meta-tools' answers are reported the same way.
-            let refuse = |r: Refusal| {
+            let refuse = |r: Refusal, by: By| {
+                note_result(by, by == By::Guard, &r.note);
                 if shows_progress {
                     if r.shown == Shown::CallAndResult {
                         let _ = app.emit("agent-tool-call", ToolCallEvent { name: name.clone(), args: pretty_args.clone() });
@@ -2734,15 +2806,15 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 });
             };
 
-            if let Some(r) = guards.check(GUARDS_BEFORE_META_TOOLS, name, args) { refuse(r); continue; }
+            if let Some(r) = guards.check(GUARDS_BEFORE_META_TOOLS, name, args) { refuse(r, By::Guard); continue; }
 
             // The meta-tools answer from the run itself (see `answer_meta_tool`).
             if let Some(result) = answer_meta_tool(name, args, tool_groups, &skills, &mut loaded_tools, &guards.withdrawn, shows_progress) {
-                refuse(Refusal { note: result, shown: Shown::CallAndResult });
+                refuse(Refusal { note: result, shown: Shown::CallAndResult }, By::Meta);
                 continue;
             }
 
-            if let Some(r) = guards.check(GUARDS_AFTER_META_TOOLS, name, args) { refuse(r); continue; }
+            if let Some(r) = guards.check(GUARDS_AFTER_META_TOOLS, name, args) { refuse(r, By::Guard); continue; }
 
             if shows_progress {
                 let _ = app.emit("agent-tool-call", ToolCallEvent {
@@ -2756,7 +2828,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let python_reset = name == "run_python" && !python_started;
             if name == "run_python" { python_started = true; }
             // Route: builtin → openapi → sparql → mcp
-            let effect = cache_effect(name, &openapi_specs, &sparql_endpoints);
+            let effect = run.journal.cache_effect(name)
+                .unwrap_or_else(|| cache_effect(name, &openapi_specs, &sparql_endpoints));
             let cache_key = (effect == CacheEffect::Read).then(|| read_cache_key(name, args));
             let cached = cache_key.as_ref().and_then(|k| read_cache.get(k)).cloned();
             let cache_hit = cached.is_some();
@@ -2774,17 +2847,25 @@ pub async fn agent_loop<R: tauri::Runtime>(
                 // Raced against Stop (harness item 12): Stop used to wait for the call to return.
                 // Dropping the call is safe — MCP replies are read by a background task, and an
                 // HTTP request is simply abandoned.
-                (None, None) => tokio::select! {
-                    r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, shows_progress, python_reset, asker, run, app) => r,
-                    _ = stop_pressed(&cancel) => String::new(),
+                (None, None) => match run.journal.tool_result(name, run) {
+                    Some(recorded) => recorded,
+                    None => tokio::select! {
+                        r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, shows_progress, python_reset, asker, run, app) => r,
+                        _ = stop_pressed(&cancel) => String::new(),
+                    },
                 },
             };
             if cancel.load(Ordering::SeqCst) {
+                run.journal.note(Event::Stopped { name: name.clone() });
                 // Stop: leave this call unrecorded; the step closes every unanswered call with a
                 // "cancelled" result below, and the next step returns Cancelled.
                 break;
             }
             let outcome = classify_tool_result(name, &result);
+            if run.journal.is_on() {
+                let by = if local_error { By::BadArguments } else if cache_hit { By::Cache } else { By::Tool };
+                note_result(by, outcome.failed, &result);
+            }
             // A call refused for want of permission (a job without the grant, or no one to ask)
             // means the run could not do what it set out to.
             if refused.is_none() && result.starts_with("Refused:") {
@@ -2954,8 +3035,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
         // The model ran out of steps still working — force it to write up what it has
         // so the user gets the report rather than a blank window.
         if !streamed_text {
-            ensure_final_answer(backend, model, system_prompt, conversation,
-                options.as_ref(), keep_alive.as_deref(), app, cancel.as_ref(), Some(&run.tokens), turn_deadline).await;
+            ensure_final_answer(backend, model, system_prompt,
+                options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
         }
         if stopped() {
             let _ = app.emit("agent-done", DoneEvent { error: None });
@@ -2986,11 +3067,16 @@ pub async fn call_one_tool<R: tauri::Runtime>(
     run: &crate::run::RunContext,
     app: &AppHandle<R>,
 ) -> String {
+    use crate::journal::{By, Event};
     let web: crate::tools::WebOptions = web.into();
-    dispatch_tool(name, args, openapi_specs, sparql_endpoints, mcp_connections,
+    run.journal.note(Event::Call { name: name.into(), args: args.clone(), from_code: true });
+    let result = dispatch_tool(name, args, openapi_specs, sparql_endpoints, mcp_connections,
         allowed_dirs, sandbox_paths, web, /*shows_progress*/ false, /*python_reset*/ true,
         // Called from a chat's script: the user is there to answer.
-        crate::policy::Asker::User, run, app).await
+        crate::policy::Asker::User, run, app).await;
+    run.journal.note(Event::Result { name: name.into(), by: By::Tool, text: result.clone(), from_code: true,
+        failed: classify_tool_result(name, &result).failed, artifact: false, images: 0 });
+    result
 }
 
 /// Order-independent hash of a step's tool calls (name + arguments), used to detect a model that
@@ -3009,7 +3095,7 @@ fn tool_call_signature(calls: &[WireToolCall]) -> u64 {
 
 /// How a tool call relates to the per-run read cache (see `agent_loop`).
 #[derive(Debug, PartialEq)]
-enum CacheEffect {
+pub enum CacheEffect {
     /// Side-effect-free remote read (OpenAPI GET, SPARQL query): result may be reused this run.
     Read,
     /// Remote write (OpenAPI POST/PUT/PATCH/DELETE): may change what earlier reads returned.
@@ -3018,7 +3104,7 @@ enum CacheEffect {
     None,
 }
 
-fn cache_effect(name: &str, openapi_specs: &[RegisteredSpec], sparql_endpoints: &[RegisteredSparqlEndpoint]) -> CacheEffect {
+pub fn cache_effect(name: &str, openapi_specs: &[RegisteredSpec], sparql_endpoints: &[RegisteredSparqlEndpoint]) -> CacheEffect {
     if let Some(tool) = openapi_specs.iter().flat_map(|s| s.tools.iter()).find(|t| t.name == name) {
         return if tool.method == "GET" { CacheEffect::Read } else { CacheEffect::Write };
     }
@@ -3070,7 +3156,7 @@ fn approval_unanswered(name: &str) -> String {
         wanted to do and ask them to approve it.")
 }
 
-/// Ask whether this call may run (harness item 5). `Ok` to go ahead; `Err` is the tool result the
+/// Ask whether this call may run (harness item 5). `Ok` to go ahead, saying why; `Err` is the tool result the
 /// model sees instead. The facts come from the real registries and arguments, never from the
 /// model's description of what it is doing.
 async fn seek_approval<R: tauri::Runtime>(
@@ -3082,7 +3168,7 @@ async fn seek_approval<R: tauri::Runtime>(
     allow_list: &[String],
     asker: crate::policy::Asker,
     app: &AppHandle<R>,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     use crate::policy::{decide_with, reads_untrusted, Asker, Caution, Decision, ToolFacts};
     let facts = if let Some((spec, t)) = openapi_specs.iter()
         .find_map(|s| s.tools.iter().find(|t| t.name == name).map(|t| (s, t)))
@@ -3126,7 +3212,7 @@ async fn seek_approval<R: tauri::Runtime>(
     if let (Asker::User, Some(st), true) = (asker, &state_opt, reads_untrusted(name, &facts)) {
         st.chat_tainted.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    let Decision::Ask(mut request) = decision else { return Ok(()) };
+    let Decision::Ask(mut request) = decision else { return Ok("no approval needed") };
 
     match asker {
         // Jobs never prompt — nobody is there, so a wait could only end in a refusal. They carry
@@ -3134,7 +3220,7 @@ async fn seek_approval<R: tauri::Runtime>(
         Asker::Job(grants) => {
             let (granted, switch) = if name == "run_python" { (grants.code_exec, "allow code execution") }
                                     else { (grants.changes, "allow changes without asking") };
-            if granted { return Ok(()); }
+            if granted { return Ok("granted to the job in advance"); }
             return Err(format!(
                 "Refused: {name} ({}) needs approval, and a scheduled job cannot ask for it. To let \
                  this job do it, switch on the job's '{switch}' setting.", request.title.trim_end_matches('?')));
@@ -3145,8 +3231,8 @@ async fn seek_approval<R: tauri::Runtime>(
         return Err(format!("Refused: {name} needs the user's approval, and no one can be asked."));
     };
     // The "Run every Python script without asking" setting.
-    if name == "run_python" && *state.code_exec_unlocked.lock().unwrap() { return Ok(()); }
-    if state.session_approvals.lock().unwrap().contains(&request.key) { return Ok(()); }
+    if name == "run_python" && *state.code_exec_unlocked.lock().unwrap() { return Ok("scripts run without asking"); }
+    if state.session_approvals.lock().unwrap().contains(&request.key) { return Ok("allowed earlier this session"); }
 
     let id = state.approval_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     request.id = id;
@@ -3176,14 +3262,14 @@ async fn seek_approval<R: tauri::Runtime>(
         let _ = app.emit("agent-permission-closed", serde_json::json!({ "id": id }));
     }
     match answer {
-        Some(crate::ApprovalAnswer::Once) => Ok(()),
+        Some(crate::ApprovalAnswer::Once) => Ok("the user allowed it once"),
         Some(crate::ApprovalAnswer::Session) => {
             state.session_approvals.lock().unwrap().insert(key);
-            Ok(())
+            Ok("the user allowed it for the session")
         }
         Some(crate::ApprovalAnswer::Host) => {
             if let Some(h) = host { state.run_allowed_hosts.lock().unwrap().insert(h); }
-            Ok(())
+            Ok("the user allowed this site for the run")
         }
         Some(crate::ApprovalAnswer::Deny) => Err(format!("The user did not approve {name}, so it was not done. Do not try it again \
                 another way; tell the user what you wanted to do and let them decide.")),
@@ -3219,11 +3305,11 @@ async fn dispatch_tool<R: tauri::Runtime>(
     let web: crate::tools::WebOptions = web.into();
     // Approval first, for every tool and every caller — the agent loop and code mode's
     // call_tool both arrive here, so a delete from inside an approved script still asks.
-    if let Err(refusal) = seek_approval(name, args, openapi_specs, sparql_endpoints, mcp_connections,
-        &crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false), asker, app).await
-    {
-        return refusal;
-    }
+    let verdict = seek_approval(name, args, openapi_specs, sparql_endpoints, mcp_connections,
+        &crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false), asker, app).await;
+    run.journal.note(crate::journal::Event::Policy { name: name.into(), allowed: verdict.is_ok(),
+        decision: match &verdict { Ok(why) => why.to_string(), Err(refusal) => refusal.clone() } });
+    if let Err(refusal) = verdict { return refusal; }
 
     let handler = crate::tools::registry::find(name).map(|t| t.handler);
 

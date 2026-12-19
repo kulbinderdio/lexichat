@@ -36,6 +36,7 @@ dirs = "6.0.0"
 pdf-extract = "0.12"
 base64 = "0.22"
 url = { version = "2", features = ["serde"] }
+regex = "1"  # journals: take out text shaped like a key
 zip = "2"
 printpdf = "0.6"
 chrono = { version = "0.4", features = ["serde"] }
