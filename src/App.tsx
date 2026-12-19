@@ -103,16 +103,6 @@ const approvedMcpApps = new Set<string>();
 
 const uid = () => Math.random().toString(36).slice(2);
 
-// Only the rules that hold no matter which tools are live. Anything naming a specific tool
-// belongs in `toolGuidanceSuffix` below, which is gated on that tool actually being enabled —
-// otherwise the prompt instructs the model to call tools it has not been given, which is how
-// "call list_files right away" survived into profiles with file tools switched off.
-const BASE_SYSTEM_PROMPT = `You are Lexi, a personal AI assistant running locally for a single authorised user.
-Be proactive — use the tools you have immediately rather than asking the user for paths or clarification.
-- ALWAYS write a helpful text response after using tools: summarise what you found, list the results, or answer the question directly. Never leave the chat blank after a tool call.
-- If asked about your own tools, capabilities, or what you can do, answer from your own knowledge — do not call a tool to find out.
-- Work only from the tools actually available to you in this turn. If a request needs one you do not have, say so plainly rather than guessing or inventing the result.`;
-
 const SUGGESTIONS = [
   { icon: "🔍", title: "Search the web",        prompt: "What are the latest developments in AI?" },
   { icon: "📊", title: "Analyse & chart data",  prompt: "Chart this data and describe the trend: Jan 120, Feb 150, Mar 300, Apr 210, May 260" },
@@ -120,37 +110,6 @@ const SUGGESTIONS = [
   { icon: "✍️", title: "Draft an email",        prompt: "Draft a polite follow-up email chasing an unpaid invoice" },
 ];
 
-const WIKI_SYSTEM_PROMPT_BLOCK = `
-
-You have access to a persistent personal wiki that stores knowledge across conversations. This is your long-term memory — treat it as your source of truth about the user.
-
-Wiki tools: wiki_list, wiki_search, wiki_read, wiki_write, wiki_patch, wiki_delete, wiki_append, wiki_lint.
-
-MANDATORY retrieval rules — follow these before answering:
-- For ANY question involving dates, plans, events, anniversaries, birthdays, or "what's coming up": call wiki_search with the relevant keywords (e.g. "birthday", "july", "anniversary") BEFORE answering. Never guess from context alone.
-- For ANY question involving a person's name, project, preference, or past conversation: call wiki_search with their name or the topic BEFORE answering.
-- When the wiki is non-empty (index.md exists), call wiki_read("index.md") at the start of a new conversation to orient yourself.
-- If wiki_search returns results, read the relevant pages with wiki_read before composing your answer.
-
-Storage rules:
-- After learning any durable fact (name, date, preference, project, goal), store it immediately without being asked.
-- Always wiki_search before writing to avoid duplicates — update existing pages with wiki_patch rather than creating a new page.
-- Use clear structured markdown with ## headings.
-- Paths are relative like "people/alice.md" or "events/birthdays.md" — no leading slash. .md is optional.
-- Keep index.md current: after creating or significantly updating a page, update index.md with a one-line entry for that page.
-
-Logging (log.md):
-- After any wiki_write or wiki_patch, also call wiki_append("log.md", "## [YYYY-MM-DD] action | detail") to record what changed and why.
-- Use today's date in ISO format. Keep log entries to one short sentence.
-
-Ingest workflow — when the user shares a large block of information to remember:
-1. wiki_search for each key topic to avoid overwriting existing knowledge.
-2. wiki_write or wiki_patch the relevant pages.
-3. Update index.md.
-4. Append a log entry summarising what was ingested.
-
-Maintenance:
-- Call wiki_lint occasionally (e.g. at the start of a session after reading index.md) to surface empty pages, missing index entries, or broken links, then fix any issues found.`;
 
 // ── Built-in OpenAPI specs ────────────────────────────────────────────────────
 
@@ -3117,13 +3076,8 @@ export default function App() {
     setThinkingAt(Date.now());
 
     try {
-      const allowedDirs = await invoke<string[]>("get_allowed_dirs").catch(() => [] as string[]);
-      const basePrompt = activeProfile?.systemPrompt ?? BASE_SYSTEM_PROMPT;
-
-      // Build dynamic suffix describing any registered external tools
       const registry = settings.toolRegistry;
-      // With no active profile, no integrations are enabled, so the prompt must not advertise them
-      // (otherwise the model would try to call tools the backend doesn't have).
+      // With no active profile, no integrations are enabled.
       const ctxOpenAPI = activeProfile
         ? registry.openapiSpecs.filter(s => activeProfile.enabledOpenapiSpecIds.includes(s.id) && s.enabled !== false)
         : [];
@@ -3133,45 +3087,7 @@ export default function App() {
       const ctxSparql = activeProfile
         ? registry.sparqlEndpoints.filter(s => (activeProfile.enabledSparqlEndpointIds ?? []).includes(s.id) && s.enabled !== false)
         : [];
-      const externalParts: string[] = [];
-      if (ctxOpenAPI.length > 0)
-        externalParts.push(`OpenAPI services you can call: ${ctxOpenAPI.map(s => s.title).join(", ")}.`);
-      if (ctxSparql.length > 0) {
-        const sparqlList = ctxSparql.map(s =>
-          s.usage_hint?.trim() ? `${s.title} (best for: ${s.usage_hint.trim()})` : s.title
-        ).join("; ");
-        externalParts.push(`Connected SPARQL / linked-data endpoints — ${sparqlList}. To use one, call its "…_query" tool with a SPARQL query (call its "…_schema" tool first if unsure of the vocabulary). These return authoritative structured data — prefer them over web_search when the question matches their topic.`);
-      }
-      if (ctxMCP.length > 0)
-        externalParts.push(`MCP servers connected: ${ctxMCP.map(s => s.name).join(", ")}.`);
-      const externalSuffix = externalParts.length > 0
-        ? `\nTOOL ROUTING: connected data tools are available — strongly prefer them over web_search whenever the user's request matches their topic, and only fall back to web_search for general open-web information they do not cover. When the user's question is about a topic a connected tool covers (e.g. crime/safety, house prices/property, planning, deprivation/demographics, health/care ratings), call the tool(s) that match WHAT THE USER ACTUALLY ASKED and answer from their real returned data — do not answer a data question from general knowledge, and do not substitute a map or geocode for the data. But stay on topic: only call the tools relevant to the question — do NOT pull in unrelated data tools just because they exist, and if a tool keeps failing, stop and answer with what you have rather than retrying it many times. ${externalParts.join(" ")}`
-        : "";
-
       const resolved = resolveParams(chatParams);
-      // Tool-specific guidance, each part gated on that tool family actually being live this
-      // turn. Appended for every profile — a custom profile prompt shouldn't have to restate
-      // these, and shouldn't be able to promise a tool the model wasn't given.
-      const hasTool = (n: string) => enabledTools.some(t => t.function.name === n);
-      const fileToolsLive = ["list_files", "read_file", "list_directory_tree", "search_files"].some(hasTool);
-      const webToolsLive  = ["web_search", "fetch_webpage"].some(hasTool);
-      const toolGuidanceSuffix = [
-        fileToolsLive
-          ? "\n\nLOCAL FILES: when asked about files or folders on this computer, call the file tools straight away using any path the user gave. Always use full absolute paths — never '.' or '~'."
-          : "",
-        webToolsLive
-          ? "\n\nWEB: use web_search for current events, weather or live data, and fetch_webpage to read a specific URL (including one from a web_search result). Fetching a public page for this authorised user is permitted — do not decline on copyright grounds or claim you can only summarise."
-          : "",
-        hasTool("read_file")
-          ? "\n\nATTACHED IMAGES: never call read_file on an image file — attached images are already provided to you visually, so describe what you see. If the user refers to an image and none is attached, ask them to attach it with the paperclip button."
-          : "",
-        externalParts.length > 0
-          ? "\n\nTOOL ROUTING: external API tools (OpenAPI / MCP) are only for requests that name that service or the data it holds. Anything about files on this computer uses the local file tools."
-          : "",
-      ].join("");
-
-      const effectiveBase = resolved.systemPromptOverride ?? basePrompt;
-
       // Latency-aware defaults for a LIGHTWEIGHT profile — one with no connected data tools
       // (OpenAPI/SPARQL/MCP), no code-mode, and run_python off. Such a profile does short,
       // conversational turns that can't accumulate large tool results, so two costly defaults are
@@ -3181,61 +3097,13 @@ export default function App() {
       // the user left them unset; an explicit per-profile reasoning/num_ctx/Extended-context choice
       // always wins. The turn-budget caps (web-tool cap 4, global cap 15) bound any accumulation a
       // light profile's web tools could still cause, keeping the smaller context safe.
-      const lightweightProfile = externalParts.length === 0
+      const lightweightProfile = ctxOpenAPI.length + ctxSparql.length + ctxMCP.length === 0
         && !(activeProfile?.allowCodeTools || forceAllowCodeToolsRef.current)
         && !runPythonMaster;
       const effectiveThink = resolved.think ?? (lightweightProfile ? false : null);
       const effectiveNumCtx = (lightweightProfile && chatParams.numCtx === undefined && chatParams.contextSize === "short")
         ? 16384
         : resolved.numCtx;
-
-      // Build context vars block from the active profile
-      const contextVars = activeProfile?.contextVars?.filter(v => v.name.trim() && v.value.trim()) ?? [];
-      const contextVarsSuffix = contextVars.length > 0
-        ? `\n\nUser context (treat these as facts about the user — use them automatically when relevant, do not repeat them unless asked):\n${contextVars.map(v => `- ${v.name}: ${v.value}`).join("\n")}`
-        : "";
-
-      const wikiSuffix = wikiEnabled ? WIKI_SYSTEM_PROMPT_BLOCK : "";
-
-      // Never emit remote image URLs — the CSP blocks them so they render as nothing; tool/chart
-      // images are already shown inline. (The model kept appending mapbox/OSM image URLs.)
-      const outputRulesSuffix = "\n\nOUTPUT RULES: NEVER write a markdown image or link pointing at a remote http(s):// image URL (a map, chart, tile, etc.) — remote images are blocked and will NOT display. Any map, chart, or image produced by a tool or by run_python is ALREADY shown inline in the chat; just refer to it as \"shown above\". Do not paste image/tile URLs into your answer.";
-
-      // When image generation is enabled, tell the model it CAN make images (so it uses the tool
-      // instead of refusing). enabledTools is the already-filtered per-profile list.
-      const imageRulesSuffix = enabledTools.some(t => t.function.name === "generate_image")
-        ? "\n\nIMAGE GENERATION: you CAN create images. When the user asks you to create, draw, generate, illustrate, paint, or make an image, picture, logo, or artwork, call the generate_image tool with a detailed prompt. The result renders inline automatically — refer to it as \"shown above\". Never claim you are unable to generate or display images.\n\nPHOTOREALISTIC IMAGES: when the user wants a PHOTO or a realistic/photorealistic image of a person, place, object or scene, write a rich PHOTOGRAPHIC prompt — describe the subject in detail and add camera/lighting cues such as \"photograph, photorealistic, 85mm, natural lighting, detailed skin texture, sharp focus, high detail, realistic\" — AND pass a negative_prompt that excludes non-photographic styles, e.g. \"illustration, cartoon, drawing, painting, sketch, 3d render, cgi, anime, plastic, doll, deformed, extra fingers, low quality, blurry\". For a NON-photographic style the user asked for (cartoon, logo, watercolour, pixel art, etc.), prompt for THAT style explicitly and do NOT add the photographic terms."
-        : "";
-
-      // The model has no clock — give it today's date so "latest/recent/this month" queries work
-      // without needing a tool call, and warn that some data sources lag.
-      const now = new Date();
-      const dateSuffix = `\n\nTODAY'S DATE is ${now.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" })} (${now.toISOString().slice(0, 10)}). Use this whenever the user asks for the "latest", "recent", "current", "this month/year", "today", etc. — you already know today's date and do not need a tool for it. Be aware some data sources lag behind today (e.g. UK police street-crime data is usually 1–2 months old), so the "latest available" data may be for an earlier month than the current one — request the most recent month the source actually offers.`;
-
-      // Anti-hallucination for statistics: small tool tables (e.g. a single district's census
-      // religion breakdown, ~10 rows) stay inline, so the model tends to hand-map the categories
-      // and eyeball the percentages — which is where the wrong figures came from. When run_python
-      // and data tools are both available, require the arithmetic to be done in code from the tool's
-      // own JSON. Only add it when there's actually numeric data work to do.
-      const figuresRulesSuffix = (runPythonMaster && externalParts.length > 0)
-        ? "\n\nEXACT FIGURES: when a data tool returns numbers (counts, populations, census tables, prices) and you need totals, percentages or a breakdown from them, compute them in run_python — load the tool's JSON, use the category/label fields it returns verbatim (never rename or re-map categories yourself), find the 'Total' row and divide by it for percentages, then report those computed values. Do NOT mentally calculate or round percentages, and never supply a figure from prior knowledge: any number not present in THIS turn's tool output must be reported as \"No data available\", not estimated."
-        : "";
-
-      // Street maps with plotted data points: a create_artifact Leaflet + OpenStreetMap map renders
-      // real streets AND the markers; geopandas has no street basemap (points on blank). The #1
-      // failure is the model plotting placeholder/made-up coordinates instead of the real ones.
-      const mapRulesSuffix = runPythonMaster
-        ? "\n\nSTREET MAPS WITH DATA POINTS: to show points on a street map (crime locations, incidents, places), create an INTERACTIVE map with create_artifact using Leaflet + OpenStreetMap tiles (the artifact may load OSM tiles and the Leaflet library) and plot the points as markers. CRITICAL: use the REAL lat/lng from the tool result for EVERY point — NEVER placeholder, example, sample, or made-up coordinates. First extract the exact points in run_python from the actual API response and WRITE them to /work/artifacts/points.json (print only a count and a first/last sanity check, never the whole array); then in the map's script write `const points = {{data:points.json}};` — LexiChat splices the exact file in. NEVER retype coordinates into the HTML: it takes minutes and drops points. For a ROUTE, write one entry per leg and draw each leg as its own coloured polyline so no leg is missing, and call fitBounds ONCE over all legs at the end (not inside the loop). COORDINATE ORDER IS CRITICAL: Leaflet takes [lat, lng] — latitude FIRST. Store points that way and pass them straight through (never [c[1], c[0]]); TfL lineString data is already [lat, lng], so do NOT convert it to GeoJSON [lng, lat]. Sanity-check in run_python before writing the file — for the UK every point needs -11 < lng < 3 and 49 < lat < 61. Use L.circleMarker rather than L.marker (the default marker icon is a remote PNG the artifact sandbox blocks on Windows/Linux). For the start/end markers take the first and last COORDINATE, not the first/last leg index: `const start = legs[0].pts[0], end = legs[legs.length-1].pts.slice(-1)[0];` — indexing pts by the leg number yields a bare number and Leaflet then throws, which kills the rest of the script and leaves the map blank. Do NOT use geopandas/matplotlib for a street map — it has no basemap and renders points on a blank background (use it only for boundary/choropleth plots). Build the whole map in ONE create_artifact call. CRITICAL: the map HTML must be passed to the create_artifact TOOL — never write HTML, a <script>, or an <iframe> into your chat message (HTML in your reply shows as raw source, NOT a rendered map), and the artifact HTML holds the Leaflet map DIRECTLY (do not wrap it in an inner <iframe>)."
-        : "";
-
-      // Code-mode: when the profile allows code to call tools, tell the model about the Python API.
-      const codeToolsSuffix = (activeProfile?.allowCodeTools || forceAllowCodeToolsRef.current)
-        ? "\n\nCODE-MODE TOOLS: inside run_python you can call registered tools directly. ALWAYS call `tools = await list_tools()` FIRST to get the EXACT tool names and their `parameters` schema — never guess a tool name or a group label. Each entry is {name, description, parameters}. Then `data = await call_tool(\"exact_tool_name\", {\"arg\": \"value\"})` runs one and returns a dict/list (parsed JSON) or string; build the args from the tool's parameters schema. Both are async — you MUST `await` them. Prefer this for multi-source work: fetch with call_tool, then compute/aggregate/plot with pandas/numpy/matplotlib in the same script, instead of many separate tool-call steps."
-        : "";
-
-      const systemPrompt = allowedDirs.length > 0
-        ? `${effectiveBase}${toolGuidanceSuffix}${externalSuffix}${contextVarsSuffix}${wikiSuffix}${codeToolsSuffix}${figuresRulesSuffix}${mapRulesSuffix}${outputRulesSuffix}${imageRulesSuffix}${dateSuffix}\nThe user's configured folders are: ${allowedDirs.join(", ")}. Rules for file operations:\n- When reading or listing files without a specified path, use these folders immediately — do not ask for clarification.\n- When writing or saving a file without a specified path, save it to ${allowedDirs[0]} with a sensible filename derived from the content (e.g. sikhism_article.pdf). Never call write_file without a full absolute path.`
-        : `${effectiveBase}${toolGuidanceSuffix}${externalSuffix}${contextVarsSuffix}${wikiSuffix}${codeToolsSuffix}${figuresRulesSuffix}${mapRulesSuffix}${outputRulesSuffix}${imageRulesSuffix}${dateSuffix}`;
 
       // MCP servers this profile may use. With no active profile, none are enabled (conservative
       // default) — a profile must opt in. The backend filters strictly by this list.
@@ -3259,7 +3127,9 @@ export default function App() {
         args: {
           model: selectedModel,
           message: fullText,
-          system_prompt: systemPrompt,
+          // Only what Rust can't know: it builds the prompt around these (src-tauri/src/prompt.rs).
+          system_prompt: resolved.systemPromptOverride ?? activeProfile?.systemPrompt ?? null,
+          context_vars: activeProfile?.contextVars ?? [],
           base_url: targetServer?.baseUrl ?? null,
           provider: targetServer?.provider ?? null,
           api_key: targetServer?.apiKey ?? null,

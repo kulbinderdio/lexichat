@@ -706,9 +706,9 @@ export interface SkillInfo { id: string; name: string; description: string; cate
 
 // Starting point for a new profile, and what the "Reset to default" button restores. Kept to
 // rules that hold whatever the profile enables: tool-specific guidance is appended at send time
-// (toolGuidanceSuffix in App.tsx), gated on the tool actually being on, so a profile prompt that
+// (src-tauri/src/prompt.rs), gated on the tool actually being on, so a profile prompt that
 // names tools would only risk promising ones this profile doesn't have.
-const DEFAULT_SYSTEM_PROMPT = `You are Lexi, a personal AI assistant running locally for a single authorised user.
+export const DEFAULT_SYSTEM_PROMPT = `You are Lexi, a personal AI assistant running locally for a single authorised user.
 Be proactive — use the tools you have immediately rather than asking the user for paths or clarification.
 - ALWAYS write a helpful text response after using tools: summarise what you found, list the results, or answer the question directly. Never leave the chat blank after a tool call.
 - If asked about your own tools, capabilities, or what you can do, answer from your own knowledge — do not call a tool to find out.

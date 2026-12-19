@@ -610,13 +610,6 @@ pub async fn execute_job<R: tauri::Runtime>(
         .filter_map(|t| serde_json::from_value(t.job_schema()?).ok())
         .collect();
 
-    // Inject current date/time
-    let now_local = chrono::Local::now();
-    let date_prefix = format!(
-        "Current date and time: {} ({})\n\n",
-        now_local.format("%A, %d %B %Y at %H:%M"),
-        now_local.format("%Y-%m-%d_%H-%M")
-    );
     // Resolve allowed dirs early so we can inject them into the system prompt
     let allowed_dirs_for_prompt: Vec<String> = if let Some(ref ctx) = job.profile_context {
         ctx.allowed_dirs.clone()
@@ -624,34 +617,12 @@ pub async fn execute_job<R: tauri::Runtime>(
         state.allowed_dirs.lock().unwrap().clone()
     };
 
-    let base_prompt = job.system_prompt.clone().unwrap_or_else(|| {
-        if !job.steps.is_empty() {
-            "You are a fully autonomous automated job executor. There is no human present — do not ask for confirmation, permission, or input at any point.\n\
-             Rules:\n\
-             - Execute ALL steps in order, one after another, without stopping or waiting.\n\
-             - NEVER ask for confirmation. NEVER say 'please confirm' or 'shall I continue'. Just continue.\n\
-             - After each step output: checkmark Step N complete: [one line summary] — then immediately proceed to the next step.\n\
-             - When a tool returns a value you must pass to the next step, copy it EXACTLY as returned — no paraphrasing or modification.\n\
-             - If a step fails, output: X Step N failed: [reason] — then continue with the remaining steps.\n\
-             - Keep going until all steps are done.".into()
-        } else {
-            "You are a helpful assistant. Complete the user's request thoroughly.".into()
-        }
+    let base_prompt = job.system_prompt.as_deref().unwrap_or(
+        if job.steps.is_empty() { crate::prompt::JOB_BASE } else { crate::prompt::JOB_STEPS_BASE });
+    let system_prompt = crate::prompt::build(&crate::prompt::PromptInputs {
+        folders: allowed_dirs_for_prompt,
+        ..crate::prompt::PromptInputs::new(crate::prompt::Kind::Job, base_prompt)
     });
-
-    let dirs_note = if !allowed_dirs_for_prompt.is_empty() {
-        format!(
-            "\n\nYou have access to these folders on the user's computer: {}. \
-             Always use full absolute paths when accessing files. Never use '.' or '~'.",
-            allowed_dirs_for_prompt.join(", ")
-        )
-    } else {
-        String::new()
-    };
-
-    let system_prompt = format!(
-        "{date_prefix}{base_prompt}{dirs_note}\n\nIMPORTANT: Always finish with a written summary or report of what you found or did. Never end on a tool call alone — always produce a final text response."
-    );
 
     // Harness item 10: every job has a context size (its own, else its profile's, else 32768). It
     // goes to the model, and the agent loop trims old tool results to fit it — without one, the

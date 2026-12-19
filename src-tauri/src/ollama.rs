@@ -1116,6 +1116,11 @@ fn offload_tool_result(result: String, tool_name: &str, limit: usize, dir: &std:
 /// At or below this many discoverable tools, send them all — the selection pre-flight
 /// isn't worth its latency. Above it, narrow to the ones relevant to the current step.
 pub const SELECTION_THRESHOLD: usize = 25;
+
+/// Whether there are too many tools to send them all, so a chat loads them through `find_tools`.
+pub fn discovery_needed(groups: &[ToolGroup]) -> bool {
+    groups.iter().map(|g| g.tools.len()).sum::<usize>() > SELECTION_THRESHOLD
+}
 /// Default upper bound on how many tools reach the model when a caller gives no cap.
 pub const DEFAULT_TOOL_CAP: usize = 40;
 /// Label of the built-in tool group (files/web/code) — always kept directly available in
@@ -2116,6 +2121,7 @@ fn prepare_workspace<R: tauri::Runtime>(app: &AppHandle<R>, run: &crate::run::Ru
 pub struct AgentSetup<'a> {
     pub backend: &'a Backend,
     pub model: &'a str,
+    /// The whole system prompt, from `prompt::build`: the loop adds nothing to it.
     pub system_prompt: &'a str,
     /// Tools sent every step, never filtered (e.g. the wiki workflow).
     pub always_tools: &'a [ToolSchema],
@@ -2284,35 +2290,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
         .chain(["find_tools".to_string(), "use_skill".to_string()])
         .collect(), web_tool_cap);
     // Discovery mode is only meaningful once there are more tools than we'd send wholesale.
-    let discover_active = discover_tools && discoverable_total > SELECTION_THRESHOLD;
-    // In discovery mode the model must be told specialized tools are loaded on demand.
-    let sys_prompt_effective = if discover_active {
-        format!("{system_prompt}\n\nTOOL DISCOVERY: You have built-in tools (files, web search, \
-            fetch, date/time, email, code) plus a `find_tools` tool. Specialized tools (external \
-            APIs, SPARQL/linked-data endpoints, MCP servers) are NOT loaded yet — nor is image \
-            generation, so call find_tools(\"generate an image\") before trying to create a picture. When the task \
-            needs one, FIRST call find_tools with a short description of what you need; the matching \
-            tools become callable on your next step. Never guess a specialized tool's name before \
-            loading it with find_tools. IMPORTANT: for any question about specific data, facts, \
-            figures, statistics, records, or a domain your connected tools might cover, call \
-            find_tools FIRST — do NOT jump straight to web_search. web_search is a fallback only for \
-            general open-web information the connected tools don't cover; prefer authoritative \
-            connected tools whenever the topic could match one.")
-    } else {
-        system_prompt.to_string()
-    };
-    // Skills preamble: only the one-line descriptions (cheap); the model pulls a full recipe with
-    // use_skill on demand. Appended after any discovery preamble.
-    let sys_prompt_effective = if skills.is_empty() {
-        sys_prompt_effective
-    } else {
-        let list = skills.iter()
-            .map(|s| format!("- {}: {}", s.name, s.description))
-            .collect::<Vec<_>>().join("\n");
-        format!("{sys_prompt_effective}\n\nAVAILABLE SKILLS — when the user's request is one of \
-            these, FIRST call use_skill(\"<name>\") to load its full instructions, then follow \
-            them:\n{list}")
-    };
+    let discover_active = discover_tools && discovery_needed(tool_groups);
     // How the run ends (harness item 9). A response cut short (Stop, the time limit, the model
     // repeating itself) and a call refused for want of permission are remembered, so a run that
     // then "finishes" isn't reported as a clean completion.
@@ -2433,7 +2411,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let conv = conversation.lock().unwrap();
             let mut w = vec![WireMessage {
                 role: "system".into(),
-                content: Some(sys_prompt_effective.clone()),
+                content: Some(system_prompt.to_string()),
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,

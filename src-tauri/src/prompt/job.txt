@@ -1,0 +1,7 @@
+Current date and time: Monday, 05 January 2026 at 09:30 (2026-01-05_09-30)
+
+You are a helpful assistant. Complete the user's request thoroughly.
+
+You have access to these folders on the user's computer: /Users/me/Documents, /Users/me/Reports. Always use full absolute paths when accessing files. Never use '.' or '~'.
+
+IMPORTANT: Always finish with a written summary or report of what you found or did. Never end on a tool call alone — always produce a final text response.

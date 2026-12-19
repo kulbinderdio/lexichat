@@ -18,6 +18,7 @@ mod secrets;
 mod net;
 mod store;
 mod run;
+mod prompt;
 mod attention;
 #[cfg(test)]
 mod test_rig;
@@ -665,7 +666,12 @@ fn set_conversation_folder(args: SetFolderArgs) -> Result<(), String> {
 pub struct SendMessageArgs {
     pub model: String,
     pub message: String,
-    pub system_prompt: String,
+    /// The profile's own prompt; absent = the default. `prompt::build` adds the rest.
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    /// Facts about the user, from the profile.
+    #[serde(default)]
+    pub context_vars: Vec<prompt::ContextVar>,
     pub tools: Vec<ollama::ToolSchema>,
     // Backend routing: which server this model belongs to. Absent → the active default backend.
     #[serde(default)]
@@ -1019,6 +1025,26 @@ async fn chat_turn<R: tauri::Runtime>(
         None
     };
 
+    let system_prompt = {
+        let connections = state.mcp_connections.lock().await;
+        let mut mcp: Vec<String> = connections.iter()
+            .filter(|(id, _)| args.enabled_mcp_server_ids.contains(*id))
+            .map(|(_, c)| c.config.name.clone()).collect();
+        mcp.sort(); // a map has no fixed order, and a changed prompt loses the model's cache
+        prompt::build(&prompt::PromptInputs {
+            tools: args.tools.iter().map(|t| t.function.name.as_str()).collect(),
+            openapi: specs_snapshot.iter().map(|s| s.title.clone()).collect(),
+            mcp,
+            sparql: sparql_snapshot.iter().map(|s| (s.title.clone(), s.usage_hint.clone())).collect(),
+            context_vars: &args.context_vars,
+            code_tools: args.allow_code_tools,
+            discover: ollama::discovery_needed(&tool_groups),
+            skills: skills_snapshot.iter().map(|s| (s.name.clone(), s.description.clone())).collect(),
+            folders: state.allowed_dirs.lock().unwrap().clone(),
+            ..prompt::PromptInputs::new(prompt::Kind::Chat, args.system_prompt.as_deref().unwrap_or(prompt::DEFAULT_BASE))
+        })
+    };
+
     ollama::agent_loop(
         ollama::AgentSetup {
             always_tools: &always_tools,
@@ -1049,7 +1075,7 @@ async fn chat_turn<R: tauri::Runtime>(
             web_tool_cap: args.web_tool_cap.unwrap_or(0), // 0 → default web-tool cap
             discover_tools: true, // interactive chat uses find_tools discovery for large tool sets
             skills: skills_snapshot,
-            ..ollama::AgentSetup::basic(&backend, &args.model, &args.system_prompt, &state.mcp_connections)
+            ..ollama::AgentSetup::basic(&backend, &args.model, &system_prompt, &state.mcp_connections)
         },
         &run, crate::run::RunMode::Chat, &app, // a chat: progress is shown, and the user answers approval prompts
     )
