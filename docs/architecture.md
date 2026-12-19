@@ -42,7 +42,7 @@ src-tauri/src/
 - Before the loop: `prepare_workspace` (working folders, and every path `run_python` may reach).
 - Top of each step: Stop, then `TurnBudget::spent` (total tool calls, wall clock, calls after an artifact).
 - After the model asks for tools: `RepeatedCalls::record` (the same tool-call set again, in a row or apart: nudge, then force an answer).
-- Before each call: `GUARDS_BEFORE_META_TOOLS` (`not_given_to_this_run`), then `answer_meta_tool` (`find_tools`, `use_skill`), then `GUARDS_AFTER_META_TOOLS` (`duplicate_artifact`, `repeated_python_code`, `tool_called_too_often`). A guard returns a `Refusal`: the note the model reads instead of a result, and what the chat shows. Each guard's comment records the failure it was added for.
+- Before each call: `GUARDS_BEFORE_META_TOOLS` (`not_given_to_this_run`), then `answer_meta_tool` (`find_tools`, `use_skill`), then `GUARDS_AFTER_META_TOOLS` (`duplicate_artifact`, `repeated_python_code`, `tool_called_too_often`). A guard returns a `Refusal`: the note the model reads instead of a result, and what the chat shows. Each guard's comment records the failure it was added for. A tool over its cap, or whose server refused two connections (`note_unreachable`), is *withdrawn*: no longer offered to the model or returned by `find_tools` for the rest of the turn.
 
 ## Tool name sanitization & prefixing
 

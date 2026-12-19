@@ -1170,6 +1170,19 @@ pub fn use_skill_schema() -> ToolSchema {
     })).expect("static use_skill schema is valid")
 }
 
+/// How well a tool matches `find_tools` search terms; a hit in the name counts most. Word endings
+/// are ignored, so "geocoding" finds `search_and_geocode_tool`.
+fn match_score(terms: &[String], t: &ToolSchema) -> i32 {
+    let name = t.function.name.to_lowercase();
+    let desc = t.function.description.to_lowercase();
+    terms.iter().map(|term| {
+        let stem = ["ing", "es", "s", "e"].iter()
+            .find_map(|end| term.strip_suffix(end).filter(|r| r.len() >= 4))
+            .unwrap_or(term);
+        3 * i32::from(name.contains(stem)) + i32::from(desc.contains(stem))
+    }).sum()
+}
+
 /// Deterministic keyword retrieval over the *external* tool groups (built-ins are always present,
 /// so they're excluded). Scores each tool on term hits in its name (weighted), description, and
 /// group label; returns the top `limit` as (name, one-line description). Empty query → a catalog
@@ -1192,10 +1205,16 @@ pub fn search_tools(query: &str, groups: &[ToolGroup], limit: usize) -> Vec<(Str
     // Whole-group match: when a query term hits a group's LABEL (i.e. the user named the server/
     // API, e.g. "excalidraw"), load that group's ENTIRE toolset so the right variant — including
     // an inline MCP-App tool that wouldn't keyword-match "histogram" — is available to pick.
+    // Words most labels share ("… API", "… Data") name no server, so they don't count; whole-group
+    // loading on "API" pushed out the tools that did match. Best matches come first within the
+    // group: in server order, a 30-tool server's geocoder fell past the 25-tool limit below.
+    const GENERIC: &[&str] = &["api", "apis", "data", "mcp", "search", "server", "service", "services", "tool", "tools", "the", "and", "for"];
     for g in &external {
         let label = g.label.to_lowercase();
-        if terms.iter().any(|term| label.contains(term.as_str())) {
-            for t in &g.tools {
+        if terms.iter().any(|term| !GENERIC.contains(&term.as_str()) && label.contains(term.as_str())) {
+            let mut tools: Vec<&ToolSchema> = g.tools.iter().collect();
+            tools.sort_by_key(|t| std::cmp::Reverse(match_score(&terms, t)));
+            for t in tools {
                 if seen.insert(t.function.name.clone()) { out.push(describe(t)); }
             }
         }
@@ -1206,13 +1225,7 @@ pub fn search_tools(query: &str, groups: &[ToolGroup], limit: usize) -> Vec<(Str
     for g in &external {
         for t in &g.tools {
             if seen.contains(&t.function.name) { continue; }
-            let name = t.function.name.to_lowercase();
-            let desc = t.function.description.to_lowercase();
-            let mut score = 0;
-            for term in &terms {
-                if name.contains(term.as_str()) { score += 3; }   // name hit weighted highest
-                if desc.contains(term.as_str()) { score += 1; }
-            }
+            let score = match_score(&terms, t);
             if score > 0 { scored.push((score, t)); }
         }
     }
@@ -1770,6 +1783,12 @@ struct CallGuards {
     // that because the args differ. Past the cap, further calls are refused, not executed.
     tool_name_counts: HashMap<String, usize>,
     web_tool_cap: usize,
+    // Tools no longer offered this run: over their cap, or their server is down. Being told "STOP
+    // calling it" was not enough while the schema was still on offer — observed: four more calls
+    // after the refusal, each costing a ~30 s step.
+    withdrawn: std::collections::HashSet<String>,
+    // Times each tool could not connect to its server this run (see `note_unreachable`).
+    unreachable_counts: HashMap<String, usize>,
 }
 
 const TOOL_NAME_CALL_CAP: usize = 8;
@@ -1792,6 +1811,8 @@ impl CallGuards {
             emitted_artifact_titles: Vec::new(),
             ran_python_code: std::collections::HashSet::new(),
             tool_name_counts: HashMap::new(),
+            withdrawn: std::collections::HashSet::new(),
+            unreachable_counts: HashMap::new(),
         }
     }
 
@@ -1866,10 +1887,25 @@ impl CallGuards {
             _ => TOOL_NAME_CALL_CAP,
         };
         if n <= cap { return None; }
+        self.withdrawn.insert(name.to_string());
         let note = format!("[You have called '{name}' {n} times this turn without \
             resolving the request. STOP calling it — answer using the results you \
             already have, or take a clearly different approach.]");
         Some(Refusal { note, shown: Shown::ResultOnly })
+    }
+
+    /// After a call fails: if its server could not be connected to twice, withdraw the tool and
+    /// return a note to add to the result. The web tools reach a different site on each call, so
+    /// one dead site says nothing about the next.
+    fn note_unreachable(&mut self, name: &str, error_kind: Option<&str>, result: &str) -> Option<String> {
+        if error_kind != Some("network") || !result.contains("tcp connect error")
+            || matches!(name, "web_search" | "fetch_webpage" | "run_python") { return None; }
+        let c = self.unreachable_counts.entry(name.to_string()).or_insert(0);
+        *c += 1;
+        if *c < 2 { return None; }
+        self.withdrawn.insert(name.to_string());
+        Some(format!("\n[The server behind '{name}' is not running, so this tool has been withdrawn for \
+            this turn. Use a different tool, and tell the user this service is down.]"))
     }
 }
 
@@ -1960,13 +1996,15 @@ fn touch(lru: &mut Vec<String>, name: &str) {
 /// what the model can call or read, and run nothing. `None` for any other tool. A step of
 /// `agent_loop` (harness item 17).
 fn answer_meta_tool(name: &str, args: &serde_json::Value, tool_groups: &[ToolGroup],
-    skills: &[crate::skills::RegisteredSkill], loaded_tools: &mut Vec<String>, shows_progress: bool) -> Option<String> {
+    skills: &[crate::skills::RegisteredSkill], loaded_tools: &mut Vec<String>,
+    withdrawn: &std::collections::HashSet<String>, shows_progress: bool) -> Option<String> {
     // Discovery meta-tool: load specialized tools matching the query so they become
     // callable next step. Handled here (not dispatch_tool) because it mutates the per-run
     // loaded set. No-op if discovery mode isn't active.
     if name == "find_tools" {
         let query = args.get("query").and_then(|q| q.as_str()).unwrap_or("");
-        let found = search_tools(query, tool_groups, 12);
+        let mut found = search_tools(query, tool_groups, 12);
+        found.retain(|(n, _)| !withdrawn.contains(n));
         for (nm, _) in &found { touch(loaded_tools, nm); }
         return Some(if found.is_empty() {
             format!("No tools matched \"{query}\". Try broader or different keywords, or \
@@ -2368,6 +2406,8 @@ pub async fn agent_loop<R: tauri::Runtime>(
             }
             v
         };
+        // Tools over their cap, or whose server is down (see `CallGuards::withdrawn`).
+        tools.retain(|t| !guards.withdrawn.contains(&t.function.name));
         // Skills are always loadable when present (independent of tool discovery/selection).
         if !disable_tools && !skills.is_empty() {
             tools.push(use_skill_schema());
@@ -2718,7 +2758,7 @@ pub async fn agent_loop<R: tauri::Runtime>(
             if let Some(r) = guards.check(GUARDS_BEFORE_META_TOOLS, name, args) { refuse(r); continue; }
 
             // The meta-tools answer from the run itself (see `answer_meta_tool`).
-            if let Some(result) = answer_meta_tool(name, args, tool_groups, &skills, &mut loaded_tools, shows_progress) {
+            if let Some(result) = answer_meta_tool(name, args, tool_groups, &skills, &mut loaded_tools, &guards.withdrawn, shows_progress) {
                 refuse(Refusal { note: result, shown: Shown::CallAndResult });
                 continue;
             }
@@ -2814,6 +2854,10 @@ pub async fn agent_loop<R: tauri::Runtime>(
             let result = if cache_hit {
                 format!("{result}\n[Identical call already made this turn — this is that result, reused, not re-fetched. Use it; don't call again with the same arguments.]")
             } else { result };
+            let result = match guards.note_unreachable(name, outcome.error_kind, &result) {
+                Some(note) => result + &note,
+                None => result,
+            };
 
             // An MCP-App UI payload, inline images, and/or a model-authored artifact may have been
             // stashed by dispatch_tool.
@@ -3956,6 +4000,47 @@ mod tests {
         }])
     }
 
+    /// A chat kept calling a search API whose server was not running. After two refused
+    /// connections the tool leaves the schemas the model is sent.
+    #[tokio::test]
+    async fn a_tool_whose_server_is_down_stops_being_offered() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        // A port nothing listens on: bound, then released.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let base_url = format!("http://127.0.0.1:{port}");
+        let doc = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Lookup", "version": "1" },
+            "paths": { "/find": { "get": { "operationId": "find", "parameters": [
+                { "name": "q", "in": "query", "schema": { "type": "string" } }] } } } }).to_string();
+        let tools = crate::openapi::parse_spec("Lookup", &base_url, &doc).unwrap();
+        let name = tools[0].name.clone();
+        let groups = vec![ToolGroup { label: "Lookup".into(), description: "Find things".into(),
+            tools: vec![serde_json::from_value(tools[0].schema.clone()).unwrap()] }];
+        let spec = crate::openapi::RegisteredSpec { id: "lookup".into(), title: "Lookup".into(), base_url,
+            auth: Default::default(), tools, response_exclude: vec![] };
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call(&name, serde_json::json!({ "q": "one" })),
+            test_rig::ollama_tool_call(&name, serde_json::json!({ "q": "two" })),
+            test_rig::ollama_text("The lookup service is down."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let conversation = user_says("Find it.");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        let r = agent_loop(
+            AgentSetup { tool_groups: &groups, openapi_specs: vec![spec], max_steps: 5,
+                ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp) },
+            &conversation, crate::run::RunMode::Chat, app.handle(),
+        ).await;
+        assert!(r.is_ok(), "{r:?}");
+        let offered: Vec<bool> = model.received_requests().await.unwrap().iter().map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == name.as_str()))
+        }).collect();
+        assert_eq!(offered, [true, true, false]);
+        assert!(conversation.lock().unwrap().iter().any(|m| m.role == "tool"
+            && m.content.as_deref().unwrap_or("").contains("has been withdrawn")));
+    }
+
     /// Harness item 4: switching a tool off used to only hide it. dispatch_tool ran any built-in
     /// by name, so a guessed or injected delete_file worked in a chat that was only given read_file.
     #[tokio::test]
@@ -5014,6 +5099,45 @@ mod tests {
         assert!(hits.iter().any(|(n, _)| n == "excalidraw_create_link"), "{hits:?}");
     }
 
+    /// A 30-tool map server used to be cut to its first 25 tools in server order, losing the
+    /// geocoder, and "API" in the query loaded every group with "API" in its name.
+    #[test]
+    fn search_tools_puts_the_best_match_first_and_ignores_generic_words() {
+        let mut names: Vec<String> = (0..30).map(|i| format!("mapbox_shape_{i}")).collect();
+        names.push("mapbox_search_and_geocode_tool".into());
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let groups = vec![group("Web Search API", &["web_search_searchweb"]), group("MapBox (MCP)", &names)];
+        let hits = search_tools("MapBox geocoding", &groups, 12);
+        assert_eq!(hits[0].0, "mapbox_search_and_geocode_tool", "{hits:?}");
+        assert_eq!(hits.len(), 25);
+        let hits = search_tools("OS Places API, geocoding", &groups, 12);
+        assert_eq!(hits.len(), 1, "\"API\" names no server: {hits:?}");
+        assert_eq!(hits[0].0, "mapbox_search_and_geocode_tool");
+    }
+
+    #[test]
+    fn a_capped_or_unreachable_tool_is_withdrawn() {
+        let none = serde_json::json!({});
+        let mut g = CallGuards::new(Default::default(), 3);
+        for _ in 0..TOOL_NAME_CALL_CAP { assert!(g.tool_called_too_often("near", &none).is_none()); }
+        assert!(!g.withdrawn.contains("near"));
+        assert!(g.tool_called_too_often("near", &none).is_some());
+        assert!(g.withdrawn.contains("near"));
+
+        let down = "Error (network): caused by: tcp connect error: Connection refused";
+        assert!(g.note_unreachable("lookup", Some("network"), down).is_none(), "one retry is allowed");
+        assert!(g.note_unreachable("lookup", None, down).is_none(), "a success quoting the words");
+        assert!(g.note_unreachable("lookup", Some("network"), down).unwrap().contains("not running"));
+        assert!(g.withdrawn.contains("lookup"));
+        for _ in 0..3 { assert!(g.note_unreachable("fetch_webpage", Some("network"), down).is_none()); }
+
+        // find_tools does not hand a withdrawn tool back.
+        let groups = vec![group("Places", &["lookup", "lookup_postcode"])];
+        let found = answer_meta_tool("find_tools", &serde_json::json!({ "query": "lookup" }), &groups, &[],
+            &mut Vec::new(), &g.withdrawn, false).unwrap();
+        assert!(found.contains("lookup_postcode") && !found.contains("- lookup:"), "{found}");
+    }
+
     /// When the candidate set fits under the cap, selection returns everything and makes no
     /// LLM call (the host here is unreachable, so a call would error the test).
     #[tokio::test]
@@ -5612,12 +5736,12 @@ mod tests {
         })).unwrap();
         let skills = [skill];
         let mut loaded = Vec::new();
-        let got = answer_meta_tool("use_skill", &serde_json::json!({ "name": "slide DECK" }), &[], &skills, &mut loaded, true)
+        let got = answer_meta_tool("use_skill", &serde_json::json!({ "name": "slide DECK" }), &[], &skills, &mut loaded, &Default::default(), true)
             .expect("a meta-tool");
         assert!(got.starts_with("SKILL: Slide deck\n\nUse python-pptx."), "{got}");
-        let got = answer_meta_tool("use_skill", &serde_json::json!({ "name": "nope" }), &[], &skills, &mut loaded, true).unwrap();
+        let got = answer_meta_tool("use_skill", &serde_json::json!({ "name": "nope" }), &[], &skills, &mut loaded, &Default::default(), true).unwrap();
         assert_eq!(got, "No skill named \"nope\". Available skills: Slide deck.");
-        assert!(answer_meta_tool("read_file", &serde_json::json!({}), &[], &skills, &mut loaded, true).is_none(),
+        assert!(answer_meta_tool("read_file", &serde_json::json!({}), &[], &skills, &mut loaded, &Default::default(), true).is_none(),
             "any other tool is left to the guards and dispatch");
     }
 
