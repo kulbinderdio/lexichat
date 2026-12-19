@@ -18,7 +18,7 @@ use std::sync::Mutex;
 
 pub const REF_PREFIX: &str = "keychain:";
 #[cfg(not(test))]
-const SERVICE: &str = "LexiChat";
+const SERVICE: &str = if cfg!(debug_assertions) { "LexiChat Dev" } else { "LexiChat" };
 
 pub fn is_ref(v: &str) -> bool { v.starts_with(REF_PREFIX) }
 
@@ -64,6 +64,56 @@ impl SecretStore for OsKeychain {
     }
     fn delete(&self, account: &str) -> Result<(), StoreError> {
         Self::entry(account)?.delete_credential().map_err(Self::map)
+    }
+}
+
+/// The development build's keychain: every key in one entry, apart from the installed app's.
+///
+/// It used to share the installed app's entries. Both builds use the same names, so starting the
+/// dev app replaced working keys with whatever its own, older settings held. And macOS sees each
+/// rebuild as a new app and asks for the keychain password per entry, about twenty times; with
+/// one entry, read once, it asks once.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+struct OneEntry<S> {
+    inner: S,
+    /// Read on first use. A refusal is kept too, so it is not asked again this session.
+    read: Mutex<Option<Result<BTreeMap<String, String>, StoreError>>>,
+}
+
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+impl<S: SecretStore> OneEntry<S> {
+    const ACCOUNT: &'static str = "all keys";
+
+    fn new(inner: S) -> Self { Self { inner, read: Mutex::new(None) } }
+
+    /// Run `f` on the keys, writing them back if it changed them.
+    fn with<T>(&self, f: impl FnOnce(&mut BTreeMap<String, String>) -> T) -> Result<T, StoreError> {
+        let mut read = self.read.lock().unwrap();
+        let keys = read.get_or_insert_with(|| match self.inner.get(Self::ACCOUNT) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| StoreError::Unavailable(e.to_string())),
+            Err(StoreError::Missing) => Ok(BTreeMap::new()),
+            Err(e) => Err(e),
+        }).as_mut().map_err(|e| e.clone())?;
+        let mut next = keys.clone();
+        let out = f(&mut next);
+        if next != *keys {
+            let json = serde_json::to_string(&next).map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            self.inner.set(Self::ACCOUNT, &json)?;
+            *keys = next;
+        }
+        Ok(out)
+    }
+}
+
+impl<S: SecretStore> SecretStore for OneEntry<S> {
+    fn set(&self, account: &str, value: &str) -> Result<(), StoreError> {
+        self.with(|k| { k.insert(account.into(), value.into()); })
+    }
+    fn get(&self, account: &str) -> Result<String, StoreError> {
+        self.with(|k| k.get(account).cloned())?.ok_or(StoreError::Missing)
+    }
+    fn delete(&self, account: &str) -> Result<(), StoreError> {
+        self.with(|k| { k.remove(account); })
     }
 }
 
@@ -113,7 +163,12 @@ impl Vault {
 }
 
 #[cfg(not(test))]
-static VAULT: std::sync::LazyLock<Vault> = std::sync::LazyLock::new(|| Vault::new(Box::new(OsKeychain)));
+static VAULT: std::sync::LazyLock<Vault> = std::sync::LazyLock::new(|| {
+    #[cfg(debug_assertions)]
+    return Vault::new(Box::new(OneEntry::new(OsKeychain)));
+    #[cfg(not(debug_assertions))]
+    Vault::new(Box::new(OsKeychain))
+});
 
 #[cfg(test)]
 thread_local! {
@@ -287,6 +342,46 @@ pub fn externalize(v: &mut serde_json::Value, prefix: &str) -> BTreeMap<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts what reaches the keychain: on macOS each read can be a password prompt.
+    #[derive(Default)]
+    struct Counted { store: FakeStore, gets: std::sync::atomic::AtomicUsize, sets: std::sync::atomic::AtomicUsize }
+    impl SecretStore for &'static Counted {
+        fn set(&self, a: &str, v: &str) -> Result<(), StoreError> {
+            self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst); self.store.set(a, v)
+        }
+        fn get(&self, a: &str) -> Result<String, StoreError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst); self.store.get(a)
+        }
+        fn delete(&self, a: &str) -> Result<(), StoreError> { self.store.delete(a) }
+    }
+
+    #[test]
+    fn the_dev_keychain_is_one_entry_read_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let kc: &'static Counted = Box::leak(Box::default());
+        let dev = OneEntry::new(kc);
+        assert_eq!(dev.get("a"), Err(StoreError::Missing));
+        dev.set("a", "1").unwrap();
+        dev.set("b", "2").unwrap();
+        assert_eq!(dev.get("b").as_deref(), Ok("2"));
+        assert_eq!(kc.gets.load(SeqCst), 1);
+        assert_eq!(kc.store.values.lock().unwrap().keys().collect::<Vec<_>>(), ["all keys"]);
+
+        // The next start reads it back, and saving the same keys again writes nothing.
+        let dev = OneEntry::new(kc);
+        dev.set("a", "1").unwrap();
+        dev.set("b", "2").unwrap();
+        assert_eq!((kc.gets.load(SeqCst), kc.sets.load(SeqCst)), (2, 2));
+        dev.delete("a").unwrap();
+        assert_eq!(dev.get("a"), Err(StoreError::Missing));
+
+        // Refused once: reported every time, asked only once.
+        kc.store.locked.store(true, SeqCst);
+        let dev = OneEntry::new(kc);
+        for _ in 0..3 { assert!(matches!(dev.get("b"), Err(StoreError::Unavailable(_)))); }
+        assert_eq!(kc.gets.load(SeqCst), 3);
+    }
 
     #[test]
     fn plain_values_pass_through_and_references_resolve() {

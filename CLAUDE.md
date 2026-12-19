@@ -46,6 +46,8 @@ draft release (publish with `gh release edit vX.Y.Z --draft=false`), so never ta
   load-bearing — without it every artifact script silently fails. It is safe only because `src/`
   never renders raw HTML (no `dangerouslySetInnerHTML`, no `innerHTML =`). Adding raw-HTML
   rendering opens an XSS-to-IPC path. Read `docs/csp-and-artifacts.md` before touching either.
+- **Keys:** a dev build keeps its keys in its own keychain entry ("LexiChat Dev"), never the installed
+  app's. It still shares the data folder (chats, jobs, wiki) with the installed app.
 - **Keep the agent loop's guards** and the comments explaining them; each records a real failure.
   They live in `ollama.rs`: `CallGuards` (per-call, two ordered lists), `TurnBudget`, `RepeatedCalls`.
 - **Lint baselines** (`eslint.config.js`, `[lints]` in `src-tauri/Cargo.toml`) list rules that

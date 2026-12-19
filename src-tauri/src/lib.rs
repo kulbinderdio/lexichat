@@ -2518,7 +2518,9 @@ struct StoreSecretsArgs {
 }
 
 /// Save secrets the webview has just taken out of its settings into the keychain.
-#[tauri::command]
+// Off the main thread: macOS may stop to ask for the keychain password, and on the main thread
+// that left the whole window blank until it was answered.
+#[tauri::command(async)]
 fn store_secrets(args: StoreSecretsArgs) -> secrets::StoreOutcome {
     secrets::store_all(&args.secrets)
 }
@@ -2982,7 +2984,9 @@ pub fn run() {
             build_menu(app)?;
             install_secret_asker(app.handle().clone());
             // Move any plain-text secrets out of saved jobs, once (harness item 7).
-            jobs::move_job_secrets_to_keychain();
+            // Not in a development build: it shares the jobs file with the installed app but not
+            // its keychain, so the installed app could not read what was moved.
+            if !cfg!(debug_assertions) { jobs::move_job_secrets_to_keychain(); }
             // Drop working files whose conversation is gone (deleted outside the app, or a first
             // turn that was never saved).
             prune_orphan_conversation_files();
