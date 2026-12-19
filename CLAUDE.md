@@ -18,19 +18,26 @@ npm run lint            # ESLint + Clippy (-D warnings) only
 npm run test            # Vitest       npm run test:rust   # cargo test
 npm run test:e2e        # Playwright (first run: npx playwright install chromium)
 
+# One test
+cd src-tauri && cargo test --lib <name_substring>      # e.g. cargo test --lib duplicate_artifact
+npx vitest run src/test/toolFailure.test.tsx
+npx playwright test e2e/app.spec.ts -g "approval"
+
 # Release builds — see BUILDING.md (signing, notarization, Linux deps)
 npm run tauri build -- --target universal-apple-darwin   # macOS (needs both apple targets)
 npm run tauri build                                       # Windows / Linux
 ```
 
 `npm run check` must pass before committing. A pushed `v*` tag runs it in CI and then builds a
-draft release, so never tag unless asked.
+draft release (publish with `gh release edit vX.Y.Z --draft=false`), so never tag unless asked.
 
 ## Hard rules
 
 - **Tests never touch real data or the internet.** Under `cargo test`, `dirs_path()`, the wiki,
   usage and image-gen folders are temporary, and web tools point at a closed local port. Use
-  `src-tauri/src/test_rig.rs`: `TempDataDir`, `WebAt::local`, `scripted_ollama`, `mock_app_with_state`.
+  `src-tauri/src/test_rig.rs`: `TempDataDir`, `WebAt::local`, `scripted_ollama`, `mock_app_with_state`,
+  `stand_in_user` (answers approval prompts). Notifications are recorded, never shown
+  (`attention::take_notified`).
 - **Tauri IPC:** every command takes one `args` struct — `invoke("command_name", { args: { snake_case_fields } })`.
 - **Tool names** are `[a-z0-9_]`, no leading/trailing `_`, max 64 chars. Built-ins have no prefix;
   OpenAPI and MCP tools are prefixed with their sanitized service/server name
@@ -40,10 +47,11 @@ draft release, so never tag unless asked.
   never renders raw HTML (no `dangerouslySetInnerHTML`, no `innerHTML =`). Adding raw-HTML
   rendering opens an XSS-to-IPC path. Read `docs/csp-and-artifacts.md` before touching either.
 - **Keep the agent loop's guards** and the comments explaining them; each records a real failure.
+  They live in `ollama.rs`: `CallGuards` (per-call, two ordered lists), `TurnBudget`, `RepeatedCalls`.
 - **Lint baselines** (`eslint.config.js`, `[lints]` in `src-tauri/Cargo.toml`) list rules that
   already failed. Fix and remove entries; never add new ones to silence fresh code.
-- **Version bumps** touch five files (`package.json`, `src-tauri/Cargo.toml`, the `lexichat` entry
-  only in `Cargo.lock`, `src/App.tsx` ×2, `website/index.html`).
+- **Version bumps** touch six files (`package.json`, `package-lock.json` ×2, `src-tauri/Cargo.toml`,
+  the `lexichat` entry only in `Cargo.lock`, `src/App.tsx` ×2, `website/index.html`).
 
 ## Key facts
 
@@ -53,6 +61,14 @@ Built-in tools: `list_files`, `read_file`, `write_file`, `search_files`, `search
   `wiki_*` tools are separate; checked by `src/test/claudeMdFacts.test.ts`.
 - The agent loop (`ollama::agent_loop`) runs 12 steps by default (`default_max_steps`; 0 = no
   limit), with turn-level tool-call and wall-clock budgets on top.
+- `agent_loop(setup, run, mode, app)`: `AgentSetup` (model, tools, limits; `AgentSetup::basic`
+  gives defaults), `run::RunContext` (one run's conversation handle, cancel token, pending
+  images/artifacts/email draft, tokens, code-mode access) and `run::RunMode` (`Chat` or
+  `Job(grants)`). Anything a run produces belongs on its `RunContext`, never on `AppState`:
+  chats and jobs run at the same time. Chats go through `lib::chat_turn`, jobs `jobs::execute_job`.
+- Tool results are labelled failed/ok by `ollama::classify_tool_result` (kinds shown via
+  `src/toolOutcome.ts`); approval prompts go through `ollama::seek_approval` and
+  `attention::prompt_waiting` (Dock badge, tray icon, notification).
 - The MCP client speaks MCP `2025-06-18` (stdio and HTTP, JSON or SSE responses).
 - Tools live once in a global registry (`settings.toolRegistry`); profiles hold enabled IDs.
   On profile switch `syncServers()` pushes only the active profile's enabled subset to Rust.
