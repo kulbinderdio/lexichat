@@ -1367,7 +1367,7 @@ export function McpAppFrame({ ui, toolName, onSend }: { ui: ToolUi; toolName: st
             post({ jsonrpc: "2.0", id, result: {
               protocolVersion: "2026-01-26",
               hostCapabilities: {},
-              hostInfo: { name: "LexiChat", version: "2.8.2" },
+              hostInfo: { name: "LexiChat", version: "2.8.3" },
               hostContext: {
                 toolInfo: {
                   id: "1",
@@ -3909,7 +3909,7 @@ export default function App() {
               Runs entirely on-device via Ollama. Reads files, searches the web,
               calls APIs, and keeps your data private.
             </p>
-            <div className="about-version">Version 2.8.2</div>
+            <div className="about-version">Version 2.8.3</div>
 
             <div className="about-support">
               <div className="about-support-label">Support the project</div>
@@ -3943,31 +3943,42 @@ export default function App() {
         </div>
       )}
 
-      {permissionRequest && (
+      {permissionRequest && (() => {
+        // Let long addresses, paths and emails wrap after a separator rather than mid-word.
+        const breakable = (v: string) => v.replace(/([/.?&=_@-])/g, "$1\u0000").split("\u0000").map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>);
+        // Plain-English details read as prose; JSON payloads as code; names, paths and addresses
+        // as monospace that wraps at sensible points. "Why" is shown as a note, not a table row.
+        const PROSE = new Set(["Why", "Size", "Replaces"]);
+        const rows = permissionRequest.details.filter(d => d.label !== "Why");
+        const why = permissionRequest.details.find(d => d.label === "Why");
+        return (
         <div className="modal-overlay">
-          <div className="about-modal" role="dialog" aria-label="Approve action" onClick={e => e.stopPropagation()}
-            style={{ maxWidth: 560, textAlign: "left" }}>
-            <h2 className="about-name" style={{ fontSize: 18 }}>{permissionRequest.title}</h2>
-            <p className="about-desc" style={{ fontSize: 12 }}>
-              Taken from the actual request, not the assistant's description of it.
-              {permissionRequests.length > 1 && ` ${permissionRequests.length - 1} more waiting.`}
-            </p>
-            <dl className="permission-details" style={{ display: "grid", gridTemplateColumns: "max-content 1fr", gap: "4px 12px", fontSize: 12, margin: "8px 0" }}>
-              {permissionRequest.details.map((d, i) => (
-                <Fragment key={i}>
-                  <dt style={{ opacity: 0.7 }}>{d.label}</dt>
-                  <dd style={{ margin: 0, fontFamily: "var(--mono, monospace)", whiteSpace: "pre-wrap", wordBreak: "break-all", maxHeight: 200, overflow: "auto" }}>{d.value}</dd>
-                </Fragment>
-              ))}
+          <div className="approval-modal" role="dialog" aria-label="Approve action" onClick={e => e.stopPropagation()}>
+            <div className="approval-head">
+              <h2 className="approval-title">{permissionRequest.title}</h2>
+              <p className="approval-sub">
+                Taken from the actual request, not the assistant's description of it.
+                {permissionRequests.length > 1 && ` ${permissionRequests.length - 1} more waiting.`}
+              </p>
+            </div>
+            <dl className="approval-details">
+              {rows.map((d, i) => {
+                const isJson = /^[[{]/.test(d.value.trim()) && d.value.includes("\n");
+                return (
+                  <Fragment key={i}>
+                    <dt>{d.label}</dt>
+                    <dd className={isJson ? "approval-code" : PROSE.has(d.label) ? "approval-prose" : "approval-mono"}>
+                      {isJson || PROSE.has(d.label) ? d.value : breakable(d.value)}
+                    </dd>
+                  </Fragment>
+                );
+              })}
             </dl>
             {permissionRequest.code != null && (
-              <pre style={{
-                background: "var(--code-bg, #1e1e1e)", color: "var(--code-fg, #e0e0e0)",
-                padding: 12, borderRadius: 6, maxHeight: 280, overflow: "auto",
-                fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-word",
-              }}>{permissionRequest.code}</pre>
+              <pre className="approval-code approval-script">{permissionRequest.code}</pre>
             )}
-            <div style={{ display: "flex", gap: 8, marginTop: 12, justifyContent: "flex-end" }}>
+            {why && <p className="approval-why">{why.value}</p>}
+            <div className="approval-actions">
               <button className="btn" onClick={() => answerPermission(permissionRequest.id, "deny")}>Deny</button>
               {permissionRequest.host ? (
                 <button className="btn" title="Let the assistant open pages on this site without asking, for the rest of this reply"
@@ -3980,21 +3991,23 @@ export default function App() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {!permissionRequest && secretAsks[0] && (
         <div className="modal-overlay">
-          <div className="about-modal" role="dialog" aria-label="Enter key" onClick={e => e.stopPropagation()}
-            style={{ maxWidth: 480, textAlign: "left" }}>
-            <h2 className="about-name" style={{ fontSize: 18 }}>Enter the key for {secretAsks[0].label}</h2>
-            <p className="about-desc" style={{ fontSize: 12 }}>{secretAsks[0].reason}</p>
-            <p className="about-desc" style={{ fontSize: 12 }}>
-              It will be kept in memory until LexiChat quits, and never written to disk.
-            </p>
+          <div className="approval-modal" role="dialog" aria-label="Enter key" onClick={e => e.stopPropagation()}>
+            <div className="approval-head">
+              <h2 className="approval-title">Enter the key for {secretAsks[0].label}</h2>
+              <p className="approval-sub">{secretAsks[0].reason}</p>
+              <p className="approval-sub">
+                It will be kept in memory until LexiChat quits, and never written to disk.
+              </p>
+            </div>
             <input className="admin-input" type="password" autoFocus value={secretInput}
               onChange={e => setSecretInput(e.target.value)}
               onKeyDown={e => { if (e.key === "Enter" && secretInput) answerSecret(secretAsks[0].id, secretInput); }} />
-            <div style={{ display: "flex", gap: 8, marginTop: 12, justifyContent: "flex-end" }}>
+            <div className="approval-actions">
               <button className="btn" onClick={() => answerSecret(secretAsks[0].id, null)}>Cancel</button>
               <button className="btn primary" disabled={!secretInput}
                 onClick={() => answerSecret(secretAsks[0].id, secretInput)}>Use for this session</button>

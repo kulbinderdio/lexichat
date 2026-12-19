@@ -1485,6 +1485,75 @@ html, body, #root { height: 100%; overflow: hidden; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 /* ── About modal ────────────────────────────────────────────────────────────── */
+/* Approval prompt (tool calls that need the user's OK). Wider than the About card and left-aligned:
+   it shows a table of what will actually be sent. */
+.approval-modal {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  width: min(540px, calc(100vw - 48px));
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  padding: 22px 24px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  text-align: left;
+  box-shadow: 0 20px 60px rgba(0,0,0,0.35);
+}
+.approval-head { display: flex; flex-direction: column; gap: 4px; }
+.approval-title { font-size: 17px; font-weight: 700; letter-spacing: -0.2px; margin: 0; }
+.approval-sub { font-size: 12px; color: var(--text-secondary); line-height: 1.5; margin: 0; }
+.approval-details {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 8px 14px;
+  margin: 0;
+  padding: 12px 14px;
+  background: var(--surface2);
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  font-size: 12.5px;
+}
+.approval-details dt { color: var(--text-secondary); line-height: 1.5; }
+.approval-details dd { margin: 0; min-width: 0; line-height: 1.5; }
+.approval-mono {
+  font-family: var(--mono, ui-monospace, "SF Mono", Menlo, monospace);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.approval-prose { overflow-wrap: break-word; }
+.approval-code {
+  font-family: var(--mono, ui-monospace, "SF Mono", Menlo, monospace);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--surface);
+  border: 1px solid var(--border-light);
+  border-radius: 6px;
+  padding: 8px 10px;
+  max-height: 220px;
+  overflow: auto;
+}
+.approval-script { margin: 0; max-height: 280px; }
+.approval-why {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: rgba(245, 158, 11, 0.10);
+  border: 1px solid rgba(245, 158, 11, 0.30);
+}
+.approval-actions .btn { padding: 7px 14px; font-size: 13px; }
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
 .about-modal {
   background: var(--surface);
   border: 1px solid var(--border);
