@@ -7,11 +7,11 @@ import { fileAccessFor } from "./fileAccess";
 import { useBuiltinTools, loadBuiltinTools, jobStepTools, type BuiltinTool } from "./builtinTools";
 import { resolveParams, DEFAULT_CHAT_PARAMS } from "./ChatParamsPanel";
 import { externalize, storeSecrets } from "./secrets";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ScheduledJob, JobRun, JobSchedule, TraceStep, JobStep } from "./jobTypes";
-import { describeOutcome, OUTCOME_COLOURS, jobContextSize, type FinishCondition } from "./jobTypes";
+import { describeOutcome, OUTCOME_COLOURS, jobContextSize, type AllowedAction, type FinishCondition } from "./jobTypes";
 import { dayKey, keyToDate, prevOccurrence, expectedDays, cellState,
          type CellState } from "./runCalendar";
 
@@ -27,6 +27,10 @@ interface MCPServerInfoLocal {
 interface ToolOption {
   name: string; label: string; description: string;
   category: "builtin" | "openapi" | "mcp"; service?: string;
+  /** The API or MCP server it belongs to. */
+  sourceId?: string;
+  /** "POST /send", for an API request that would ask in a chat. MCP tools may ask, so count too. */
+  asks?: string;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -36,6 +40,7 @@ const WEEKDAYS = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday",
 function buildToolOptions(
   builtins: BuiltinTool[],
   specs: SpecInfoLocal[],
+  readOnlyPaths: Map<string, string[]>,
   mcpServers: MCPServerInfoLocal[],
 ): ToolOption[] {
   const opts: ToolOption[] = [];
@@ -45,10 +50,11 @@ function buildToolOptions(
     opts.push({ name: bt.name, label: bt.label, description: bt.label, category: "builtin" });
   for (const sp of specs)
     for (const t of sp.tools)
-      opts.push({ name: t.name, label: t.name, description: t.description, category: "openapi", service: sp.title });
+      opts.push({ name: t.name, label: t.name, description: t.description, category: "openapi", service: sp.title, sourceId: sp.id,
+        asks: t.method === "GET" || (t.method === "POST" && readOnlyPaths.get(sp.id)?.includes(t.path)) ? undefined : `${t.method} ${t.path}` });
   for (const srv of mcpServers)
     for (const t of srv.tools)
-      opts.push({ name: t.name, label: t.name, description: t.description, category: "mcp", service: srv.name });
+      opts.push({ name: t.name, label: t.name, description: t.description, category: "mcp", service: srv.name, sourceId: srv.id, asks: "MCP tool" });
   return opts;
 }
 
@@ -171,8 +177,90 @@ function blankJob(profile: Profile | null = null): ScheduledJob {
     catch_up: true,
     allow_code_exec: false,
     allow_changes: false,
+    allowed_actions: [],
     finish_conditions: [],
   };
+}
+
+/** What a job may do that a chat would ask about first. A job can't ask, so it is settled here.
+ *  Shown for every job: the switches used to sit in the free-form tool list, out of reach of jobs
+ *  made of steps. */
+export function JobPermissions({ job, set, usesPython, options }: {
+  job: ScheduledJob; set: (patch: Partial<ScheduledJob>) => void; usesPython: boolean;
+  options: { name: string; service?: string; asks?: string }[];
+}) {
+  const allowed = job.allowed_actions ?? [];
+  const change = (v: AllowedAction[]) => set({ allowed_actions: v });
+  const picked = allowed.flatMap(a => (a.kind === "tool" ? [a.tool] : []));
+  // A picked tool the job no longer has stays listed, so it can be taken back.
+  const tools = [...options, ...picked.filter(n => !options.some(o => o.name === n)).map(name => ({ name, service: undefined, asks: "not among this job's tools now" }))];
+  const files = allowed.flatMap(a => (a.kind === "overwrite" ? [a.path] : []));
+  const addFile = async () => {
+    const path = await open({ title: "File this job may overwrite", multiple: false });
+    if (typeof path === "string" && !files.includes(path)) change([...allowed, { kind: "overwrite", path }]);
+  };
+  const note = { display: "block", fontSize: 10, color: "var(--text-tertiary)" } as const;
+  // `.field label` is a heading style (small capitals); these are sentences and exact tool names.
+  const row = { display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, cursor: "pointer",
+    textTransform: "none", letterSpacing: "normal", fontWeight: 400, color: "var(--text-primary)" } as const;
+  const box = { accentColor: "var(--purple)", marginTop: 2 } as const;
+  return (
+    <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px", marginTop: 4, display: "flex", flexDirection: "column", gap: 8 }}>
+      {usesPython && (
+        <label style={row}>
+          <input type="checkbox" checked={job.allow_code_exec === true} style={box}
+            onChange={e => set({ allow_code_exec: e.target.checked })} />
+          <span>
+            Allow this job to run code
+            <span style={note}>
+              Needed for run_python: the job runs Python written by the model with nobody watching.
+            </span>
+          </span>
+        </label>
+      )}
+      <label style={row}>
+        <input type="checkbox" checked={job.allow_changes === true} style={box}
+          onChange={e => set({ allow_changes: e.target.checked })} />
+        <span>
+          Allow changes without asking
+          <span style={note}>
+            Everything a chat would ask about first: deleting, overwriting and moving files, and every
+            request or tool that can change something. Off: only what you pick below.
+          </span>
+        </span>
+      </label>
+      {!job.allow_changes && (
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 8 }}>
+          <div style={{ fontSize: 12 }}>
+            Allow only these
+            <span style={note}>The job still decides what to send, and to whom. Everything else is refused.</span>
+          </div>
+          {tools.length > 0 && (
+            <div style={{ maxHeight: 180, overflowY: "auto", marginTop: 6, display: "flex", flexDirection: "column", gap: 4 }}>
+              {tools.map(t => (
+                <label key={t.name} style={row}>
+                  <input type="checkbox" checked={picked.includes(t.name)} style={box}
+                    onChange={e => change(e.target.checked ? [...allowed, { kind: "tool", tool: t.name }]
+                      : allowed.filter(a => !(a.kind === "tool" && a.tool === t.name)))} />
+                  <span><span style={{ fontFamily: "monospace", fontSize: 11 }}>{t.name}</span>
+                    <span style={note}>{[t.service, t.asks].filter(Boolean).join(" · ")}</span></span>
+                </label>
+              ))}
+            </div>
+          )}
+          {files.map(f => (
+            <div key={f} style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, marginTop: 6 }}>
+              <span style={{ flexShrink: 0 }}>Overwrite:</span>
+              <span style={{ flex: 1, fontFamily: "monospace", fontSize: 11, overflowWrap: "anywhere" }}>{f}</span>
+              <button className="btn" aria-label={`Remove ${f}`} title="Remove"
+                onClick={() => change(allowed.filter(a => !(a.kind === "overwrite" && a.path === f)))}>✕</button>
+            </div>
+          ))}
+          <button className="btn" style={{ marginTop: 6 }} onClick={addFile}>+ File it may overwrite</button>
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** Edit a job's finish conditions (harness item 16): what must be true when a run ends. */
@@ -907,7 +995,8 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
         };
       });
 
-      setToolOptions(buildToolOptions(jobStepTools(await loadBuiltinTools()), specs, mcpTools));
+      setToolOptions(buildToolOptions(jobStepTools(await loadBuiltinTools()), specs,
+        new Map(allSpecs.map(s => [s.id, s.read_only_paths ?? []])), mcpTools));
     } catch { /* ignore */ }
     setToolsLoading(false);
   };
@@ -984,7 +1073,8 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
 
   // Open when there is something to see — including finish conditions the designer suggested,
   // which the user should confirm before saving.
-  const [advancedOpen, setAdvancedOpen] = useState(!!job.output_file || (job.finish_conditions?.length ?? 0) > 0);
+  const [advancedOpen, setAdvancedOpen] = useState(!!job.output_file || (job.finish_conditions?.length ?? 0) > 0
+    || (job.allowed_actions?.length ?? 0) > 0);
 
   // In steps mode, derive the tool list from the steps themselves
   const stepsToolNames = promptMode === "steps"
@@ -1212,40 +1302,6 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
                         </label>
                       ))}
                     </div>
-                    {/* Only meaningful once run_python is on: without this the tool is offered to
-                        the job and then refused on every call, which reads as a broken job. */}
-                    {job.enabled_builtin_tools.includes("run_python") && (
-                      <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12,
-                                      cursor: "pointer", marginTop: 8, paddingTop: 8,
-                                      borderTop: "1px solid var(--border)" }}>
-                        <input type="checkbox" checked={job.allow_code_exec === true}
-                          onChange={e => set({ allow_code_exec: e.target.checked })}
-                          style={{ accentColor: "var(--purple)", marginTop: 2 }} />
-                        <span>
-                          Allow this job to run code
-                          <span style={{ display: "block", fontSize: 10, color: "var(--text-tertiary)" }}>
-                            Required for run_python in a scheduled job — nobody is there to answer the
-                            approval prompt. The job runs model-written Python unattended; the
-                            permission applies to this job only.
-                          </span>
-                        </span>
-                      </label>
-                    )}
-                    <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12,
-                                    cursor: "pointer", marginTop: 8, paddingTop: 8,
-                                    borderTop: "1px solid var(--border)" }}>
-                      <input type="checkbox" checked={job.allow_changes === true}
-                        onChange={e => set({ allow_changes: e.target.checked })}
-                        style={{ accentColor: "var(--purple)", marginTop: 2 }} />
-                      <span>
-                        Allow changes without asking
-                        <span style={{ display: "block", fontSize: 10, color: "var(--text-tertiary)" }}>
-                          In a chat, deleting, overwriting or moving files, API writes and tools on
-                          untrusted MCP servers ask you first. A scheduled job can't ask, so without
-                          this it is refused them. Applies to this job only.
-                        </span>
-                      </span>
-                    </label>
                     <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12,
                                     marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--border)" }}>
                       <span style={{ flex: 1 }}>
@@ -1291,6 +1347,14 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
               )}
             </div>
 
+
+            <div className="field" style={{ margin: 0 }}>
+              <label>Permissions</label>
+              <JobPermissions job={job} set={set}
+                usesPython={stepsToolNames ? stepsToolNames.includes("run_python") : job.enabled_builtin_tools.includes("run_python")}
+                options={toolOptions.filter(t => t.asks && (stepsToolNames ? stepsToolNames.includes(t.name)
+                  : (t.category === "openapi" ? selSpecIds : selMcpIds).includes(t.sourceId!) && !disabledMcp.includes(t.name)))} />
+            </div>
 
             {/* Output file */}
             <div className="field" style={{ margin: 0 }}>

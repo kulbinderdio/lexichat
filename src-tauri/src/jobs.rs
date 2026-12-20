@@ -67,6 +67,9 @@ pub struct ScheduledJob {
     /// answer an approval prompt, so without this such calls are refused (harness item 5).
     #[serde(default)]
     pub allow_changes: bool,
+    /// Without that switch: the particular requests and files this job may act on.
+    #[serde(default)]
+    pub allowed_actions: Vec<crate::policy::Allowed>,
     /// Context size for this job's model (harness item 10). None: the profile's value at save
     /// time, else 32768. Sent to the model and used to trim old tool results, so a long job keeps
     /// its system prompt instead of having the server cut it.
@@ -567,6 +570,11 @@ fn job_tool_groups(tools: Vec<crate::ollama::ToolSchema>) -> Vec<crate::ollama::
     }
 }
 
+/// What the job was given in advance.
+fn grants_of(job: &ScheduledJob) -> crate::policy::JobGrants {
+    crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes, allowed: job.allowed_actions.clone() }
+}
+
 pub async fn execute_job<R: tauri::Runtime>(
     job: &ScheduledJob,
     state: &crate::AppState,
@@ -720,7 +728,7 @@ pub async fn execute_job<R: tauri::Runtime>(
                 skills: Vec::new(), // interactive only
                 ..crate::ollama::AgentSetup::basic(&backend, &job.model, &system_prompt, &temp_mcp)
             },
-            &run, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), app,
+            &run, crate::run::RunMode::Job(grants_of(job)), app,
         ).await;
         // temp_mcp drops here → MCPConnections drop → kill_on_drop kills stdio processes
         r
@@ -758,7 +766,7 @@ pub async fn execute_job<R: tauri::Runtime>(
                 skills: Vec::new(), // interactive only
                 ..crate::ollama::AgentSetup::basic(&backend, &job.model, &system_prompt, &state.mcp_connections)
             },
-            &run, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: job.allow_code_exec, changes: job.allow_changes }), app,
+            &run, crate::run::RunMode::Job(grants_of(job)), app,
         ).await
     };
 
@@ -1017,6 +1025,7 @@ mod tests {
             catch_up: true,
             allow_code_exec: false,
             allow_changes: false,
+            allowed_actions: vec![],
             num_ctx: None, finish_conditions: vec![],
         }
     }
@@ -1249,6 +1258,48 @@ mod tests {
             let got: Vec<String> = api.received_requests().await.unwrap().iter().map(|r| r.url.path().to_string()).collect();
             assert_eq!(got, sent);
         }
+    }
+
+    /// The BBC News job: it may post its message and rewrite its history file, and nothing else.
+    #[tokio::test]
+    async fn a_job_posts_and_overwrites_only_what_it_was_allowed() {
+        use crate::policy::Allowed;
+        use tauri::Manager;
+        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+        let _data = crate::test_rig::TempDataDir::new();
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        for f in ["history.txt", "ledger.csv"] { std::fs::write(base.join(f), "old").unwrap(); }
+        let at = |f: &str| base.join(f).to_string_lossy().to_string();
+        let api = MockServer::start().await;
+        Mock::given(method("POST")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true }))).mount(&api).await;
+        let op = |id: &str| serde_json::json!({ "post": { "operationId": id, "requestBody": { "content": { "application/json": {
+            "schema": { "type": "object", "properties": { "text": { "type": "string" } } } } } } } });
+
+        use crate::test_rig::{ollama_text, ollama_tool_call as call};
+        let model = crate::test_rig::scripted_ollama(vec![
+            call("telegram_sendmessage", serde_json::json!({ "text": "News" })),
+            call("telegram_deletechat", serde_json::json!({ "text": "x" })),
+            call("write_file", serde_json::json!({ "path": at("history.txt"), "content": "new" })),
+            call("write_file", serde_json::json!({ "path": at("ledger.csv"), "content": "new" })),
+            ollama_text(REPORT)]).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let mut job = test_job("BBC News");
+        job.enabled_builtin_tools = vec!["write_file".into()];
+        job.allowed_actions = vec![Allowed::Tool { tool: "telegram_sendmessage".into() }, Allowed::Overwrite { path: at("history.txt") }];
+        let mut ctx = profile_context(vec![base.to_string_lossy().to_string()]);
+        ctx.openapi_specs = vec![super::JobOpenAPISpec { id: "t".into(), title: "Telegram".into(), base_url: api.uri(),
+            spec_json: serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Telegram", "version": "1" },
+                "paths": { "/sendMessage": op("sendmessage"), "/deleteChat": op("deletechat") } }).to_string(),
+            auth: Default::default(), response_exclude: vec![], read_only_paths: vec![] }];
+        job.profile_context = Some(ctx);
+        let _ = app.state::<crate::AppState>();
+        run_job_on(&app, &model.uri(), job).await;
+
+        let sent: Vec<String> = api.received_requests().await.unwrap().iter().map(|r| r.url.path().to_string()).collect();
+        assert_eq!(sent, ["/sendMessage"]);
+        assert_eq!(std::fs::read_to_string(base.join("history.txt")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(base.join("ledger.csv")).unwrap(), "old");
     }
 
     // ── Separate state for each run (harness item 17) ─────────────────────────
@@ -1633,7 +1684,7 @@ mod tests {
 
         assert!(file.exists(), "refused without advance permission");
         assert!(state.pending_approvals.lock().unwrap().is_empty());
-        assert!(run.trace.iter().any(|t| format!("{t:?}").contains("allow changes without asking")),
+        assert!(run.trace.iter().any(|t| format!("{t:?}").contains("Allow changes without asking")),
             "the refusal says how to grant it: {:?}", run.trace);
     }
 

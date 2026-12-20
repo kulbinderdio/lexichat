@@ -15,21 +15,48 @@ use serde_json::Value;
 use crate::tools::registry::{self, Risk};
 
 /// Permissions a scheduled job was given in advance. Jobs never prompt: nobody is there to answer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JobGrants {
     /// May run `run_python` (the job's "allow code execution" switch).
     pub code_exec: bool,
     /// May delete, overwrite, move, and make API / MCP writes (the job's "allow changes" switch).
     pub changes: bool,
+    /// Without `changes`: the particular actions the user picked for this job.
+    #[serde(default)]
+    pub allowed: Vec<Allowed>,
+}
+
+/// One action a job may take without the "allow changes" switch.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Allowed {
+    /// Call this API operation or MCP tool. Never a built-in tool: "any file" is not one action.
+    Tool { tool: String },
+    /// Overwrite this one file.
+    Overwrite { path: String },
+}
+
+impl JobGrants {
+    /// May the job make this call, which would ask in a chat?
+    pub fn allow(&self, name: &str, args: &Value, facts: &ToolFacts) -> bool {
+        if name == "run_python" { return self.code_exec; }
+        self.changes || self.allowed.iter().any(|a| match a {
+            Allowed::Tool { tool } => tool == name && matches!(facts, ToolFacts::OpenApi { .. } | ToolFacts::Mcp { .. }),
+            // Compared as the real files they are, so neither `..` nor a link reaches another one.
+            Allowed::Overwrite { path } => name == "write_file"
+                && args.get("path").and_then(|p| p.as_str()).and_then(|p| std::fs::canonicalize(p).ok())
+                    .is_some_and(|asked| std::fs::canonicalize(path).is_ok_and(|ok| ok == asked)),
+        })
+    }
 }
 
 /// A bare bool is the code-execution grant alone — what callers passed before `changes` existed.
 impl From<bool> for JobGrants {
-    fn from(code_exec: bool) -> Self { Self { code_exec, changes: false } }
+    fn from(code_exec: bool) -> Self { Self { code_exec, ..Self::default() } }
 }
 
 /// Who would answer a prompt for this call.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Asker {
     /// A chat (including code run from a chat): the user can be asked.
     User,
@@ -348,6 +375,32 @@ mod tests {
         assert!(matches!(decide("delete_file", &p(&existing), &ToolFacts::Builtin, &list), Decision::Ask(_)));
         let get = ToolFacts::OpenApi { method: "get".into(), url: "https://x/y".into(), read_only: false };
         assert!(matches!(decide("api_list", &json!({}), &get, &list), Decision::Allow));
+    }
+
+    #[test]
+    fn a_job_may_take_only_the_actions_picked_for_it() {
+        let (_t, base, _) = folder();
+        for f in ["history.txt", "ledger.csv"] { std::fs::write(base.join(f), "x").unwrap(); }
+        std::fs::create_dir(base.join("sub")).unwrap();
+        let at = |f: &str| json!({ "path": base.join(f).to_string_lossy() });
+        let api = ToolFacts::OpenApi { method: "POST".into(), url: "https://x/send".into(), read_only: false };
+        let job = JobGrants { allowed: vec![Allowed::Tool { tool: "telegram_send".into() }, Allowed::Tool { tool: "delete_file".into() },
+            Allowed::Overwrite { path: base.join("history.txt").to_string_lossy().into() }], ..Default::default() };
+        assert!(job.allow("telegram_send", &json!({}), &api));
+        assert!(!job.allow("telegram_delete", &json!({}), &api), "another request");
+        assert!(!job.allow("delete_file", &at("history.txt"), &ToolFacts::Builtin), "a built-in tool can't be picked");
+        assert!(job.allow("write_file", &at("history.txt"), &ToolFacts::Builtin));
+        assert!(job.allow("write_file", &at("sub/../history.txt"), &ToolFacts::Builtin), "the same file");
+        assert!(!job.allow("write_file", &at("ledger.csv"), &ToolFacts::Builtin), "another file");
+        assert!(!job.allow("move_file", &at("history.txt"), &ToolFacts::Builtin), "another action on it");
+        assert!(!job.allow("run_python", &json!({}), &ToolFacts::Builtin), "code has its own switch");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("ledger.csv"), base.join("link.txt")).unwrap();
+            assert!(!job.allow("write_file", &at("link.txt"), &ToolFacts::Builtin), "a link to another file");
+        }
+        // Journals and jobs written before the list existed still load.
+        assert_eq!(serde_json::from_str::<JobGrants>(r#"{"code_exec":true,"changes":false}"#).unwrap(), JobGrants::from(true));
     }
 
     #[test]

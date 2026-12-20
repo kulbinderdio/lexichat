@@ -452,7 +452,7 @@ fn notes<'a>(tools: impl IntoIterator<Item = &'a ToolSchema>) -> Vec<ToolNote> {
 }
 
 /// Record how a run was set up.
-pub async fn record_start(setup: &AgentSetup<'_>, run: &RunContext, mode: RunMode) {
+pub async fn record_start(setup: &AgentSetup<'_>, run: &RunContext, mode: &RunMode) {
     if !run.journal.is_on() { return; }
     let mut secrets: Vec<String> = setup.backend.api_key.iter().cloned().collect();
     secrets.extend(setup.openapi_specs.iter().flat_map(|s| secrets_in(&s.auth)));
@@ -464,7 +464,7 @@ pub async fn record_start(setup: &AgentSetup<'_>, run: &RunContext, mode: RunMod
         .chain(setup.sparql_endpoints.iter().flat_map(|e| e.tools.iter().map(|t| t.name.clone())));
     run.journal.start(Start {
         version: env!("CARGO_PKG_VERSION").into(),
-        job: match mode { RunMode::Chat => None, RunMode::Job(g) => Some(g) },
+        job: match mode { RunMode::Chat => None, RunMode::Job(g) => Some(g.clone()) },
         model: setup.model.into(),
         provider: setup.backend.kind,
         options: setup.options.clone(),

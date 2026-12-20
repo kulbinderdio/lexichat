@@ -2121,7 +2121,7 @@ struct Workspace {
 }
 
 fn prepare_workspace<R: tauri::Runtime>(app: &AppHandle<R>, run: &crate::run::RunContext,
-    mode: crate::run::RunMode, sandbox_paths: &[String], code_available: bool) -> Workspace {
+    mode: &crate::run::RunMode, sandbox_paths: &[String], code_available: bool) -> Workspace {
     // Oversized tool results are offloaded here for run_python to read. run_python is given read
     // access to this dir via dispatch_paths — including in a job, when that job may run code.
     // Interactive chats keep working files under the conversation so they survive for as long as
@@ -2234,7 +2234,7 @@ impl<'a> AgentSetup<'a> {
 pub async fn agent_loop<R: tauri::Runtime>(
     setup: AgentSetup<'_>, run: &crate::run::RunContext, mode: crate::run::RunMode, app: &AppHandle<R>,
 ) -> anyhow::Result<RunOutcome> {
-    crate::journal::record_start(&setup, run, mode).await;
+    crate::journal::record_start(&setup, run, &mode).await;
     let result = run_loop(setup, run, mode, app).await;
     run.journal.note(crate::journal::Event::End { outcome: match &result {
         Ok(outcome) => outcome.clone(),
@@ -2313,7 +2313,7 @@ async fn run_loop<R: tauri::Runtime>(
     let code_available = always_tools.iter().chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
         .any(|t| t.function.name == "run_python");
     let Workspace { results_dir, dispatch_paths } =
-        prepare_workspace(app, run, mode, &sandbox_paths, code_available);
+        prepare_workspace(app, run, &mode, &sandbox_paths, code_available);
     // Tools the model called last step — kept available next step so a multi-step chain
     // isn't broken by them dropping out of the fresh selection.
     let mut last_used: Vec<String> = Vec::new();
@@ -2868,7 +2868,7 @@ async fn run_loop<R: tauri::Runtime>(
                 (None, None) => match run.journal.tool_result(name, run) {
                     Some(recorded) => recorded,
                     None => tokio::select! {
-                        r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, shows_progress, python_reset, asker, run, app) => r,
+                        r = dispatch_tool(name, args, &openapi_specs, &sparql_endpoints, mcp_connections, &allowed_dirs, &dispatch_paths, web, shows_progress, python_reset, asker.clone(), run, app) => r,
                         _ = stop_pressed(&cancel) => String::new(),
                     },
                 },
@@ -3220,7 +3220,7 @@ async fn seek_approval<R: tauri::Runtime>(
     // before the call runs: its result is about to enter the conversation either way.) Jobs keep
     // their item-5 grants: nobody is there to ask.
     let state_opt = app.try_state::<crate::AppState>();
-    let caution = match (asker, &state_opt) {
+    let caution = match (&asker, &state_opt) {
         (Asker::User, Some(st)) => Caution {
             untrusted_read: st.chat_tainted.load(std::sync::atomic::Ordering::SeqCst),
             allowed_hosts: st.run_allowed_hosts.lock().unwrap().clone(),
@@ -3228,7 +3228,7 @@ async fn seek_approval<R: tauri::Runtime>(
         _ => Caution::default(),
     };
     let decision = decide_with(name, args, &facts, allow_list, &caution);
-    if let (Asker::User, Some(st), true) = (asker, &state_opt, reads_untrusted(name, &facts)) {
+    if let (Asker::User, Some(st), true) = (&asker, &state_opt, reads_untrusted(name, &facts)) {
         st.chat_tainted.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let Decision::Ask(mut request) = decision else { return Ok("no approval needed") };
@@ -3237,12 +3237,17 @@ async fn seek_approval<R: tauri::Runtime>(
         // Jobs never prompt — nobody is there, so a wait could only end in a refusal. They carry
         // permissions granted in advance; anything else is refused with the reason.
         Asker::Job(grants) => {
-            let (granted, switch) = if name == "run_python" { (grants.code_exec, "allow code execution") }
-                                    else { (grants.changes, "allow changes without asking") };
-            if granted { return Ok("granted to the job in advance"); }
+            if grants.allow(name, args, &facts) { return Ok("granted to the job in advance"); }
+            let how = match (name, &facts) {
+                ("run_python", _) => "switch on 'Allow this job to run code'",
+                ("write_file", _) => "add this file to the job's permissions, or switch on 'Allow changes without asking'",
+                (_, ToolFacts::OpenApi { .. } | ToolFacts::Mcp { .. }) =>
+                    "tick it in the job's permissions, or switch on 'Allow changes without asking'",
+                _ => "switch on 'Allow changes without asking'",
+            };
             return Err(format!(
                 "Refused: {name} ({}) needs approval, and a scheduled job cannot ask for it. To let \
-                 this job do it, switch on the job's '{switch}' setting.", request.title.trim_end_matches('?')));
+                 this job do it, edit the job and {how}.", request.title.trim_end_matches('?')));
         }
         Asker::User => {}
     }
@@ -3325,7 +3330,7 @@ async fn dispatch_tool<R: tauri::Runtime>(
     // Approval first, for every tool and every caller — the agent loop and code mode's
     // call_tool both arrive here, so a delete from inside an approved script still asks.
     let verdict = seek_approval(name, args, openapi_specs, sparql_endpoints, mcp_connections,
-        &crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false), asker, app).await;
+        &crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false), asker.clone(), app).await;
     run.journal.note(crate::journal::Event::Policy { name: name.into(), allowed: verdict.is_ok(),
         decision: match &verdict { Ok(why) => why.to_string(), Err(refusal) => refusal.clone() } });
     if let Err(refusal) = verdict { return refusal; }
@@ -4405,7 +4410,7 @@ mod tests {
             enable_apps: false, trusted: true, call_timeout_secs: Some(1),
         }).await.expect("stub connects");
         let mcp = tokio::sync::Mutex::new(HashMap::from([("slow".to_string(), conn)]));
-        let grants = crate::policy::Asker::Job(crate::policy::JobGrants { code_exec: false, changes: true });
+        let grants = crate::policy::Asker::Job(crate::policy::JobGrants { changes: true, ..Default::default() });
         let out = dispatch_tool("slow_hang", &serde_json::json!({}), &[], &[], &mcp, &[], &[], 10, false, false, grants,
             &crate::run::RunContext::with_messages(vec![]), app.handle()).await;
         assert!(!out.contains("reported that the tool failed"), "{out}");
@@ -4479,9 +4484,9 @@ mod tests {
         conns.insert("slow".to_string(), stub_server("Slow").await);
         conns.insert("fast".to_string(), stub_server("Fast").await);
         let mcp = tokio::sync::Mutex::new(conns);
-        let grants = crate::policy::Asker::Job(crate::policy::JobGrants { code_exec: false, changes: true });
+        let grants = crate::policy::Asker::Job(crate::policy::JobGrants { changes: true, ..Default::default() });
         let call = |name: &'static str, args: serde_json::Value| {
-            let (mcp, app) = (&mcp, &app);
+            let (mcp, app, grants) = (&mcp, &app, grants.clone());
             async move {
                 dispatch_tool(name, &args, &[], &[], mcp, &[], &[], 10, false, false, grants,
                     &crate::run::RunContext::with_messages(vec![]), app.handle()).await
@@ -4778,7 +4783,7 @@ mod tests {
             prompt: "p".into(), model: "m".into(), system_prompt: None, enabled_builtin_tools: vec![],
             output_file: None, created_at: chrono::Utc::now(), last_run_at: None, profile_id: None,
             profile_name: None, profile_context: None, steps: vec![], catch_up: true,
-            allow_code_exec: false, allow_changes: false, num_ctx: None, finish_conditions: vec![],
+            allow_code_exec: false, allow_changes: false, allowed_actions: vec![], num_ctx: None, finish_conditions: vec![],
         };
         let run = crate::jobs::run_scheduled_job(app.handle(), job).await;
         match &run.outcome {
@@ -5790,7 +5795,7 @@ mod tests {
                 ..AgentSetup::basic(&backend, "gpt-4o-mini", "You are helpful.", &mcp)
             },
             // Runs as a job (silent) granted changes in advance, so its PUT needs no prompt.
-            &conversation, crate::run::RunMode::Job(crate::policy::JobGrants { code_exec: false, changes: true }), app.handle(),
+            &conversation, crate::run::RunMode::Job(crate::policy::JobGrants { changes: true, ..Default::default() }), app.handle(),
         ).await;
         assert!(result.is_ok(), "run should complete: {result:?}");
         let convo = conversation.lock().unwrap();

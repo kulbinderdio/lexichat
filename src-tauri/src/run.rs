@@ -123,7 +123,7 @@ impl RunRegistry {
 
 /// How a chat run and a job run differ (harness item 17). Replaces a bare `silent` flag, which
 /// stood for several different things.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RunMode {
     /// A chat: someone is watching and can answer.
     Chat,
@@ -133,20 +133,20 @@ pub enum RunMode {
 
 impl RunMode {
     /// Stream tokens, tool calls and results to the chat window (and the debug panel).
-    pub fn shows_progress(self) -> bool { matches!(self, RunMode::Chat) }
+    pub fn shows_progress(&self) -> bool { matches!(self, RunMode::Chat) }
 
     /// Nobody can type "continue" or answer a prompt: a model that stops mid-task is nudged, and
     /// a slow script is waited for with a timeout rather than the chat's Stop button.
-    pub fn unattended(self) -> bool { matches!(self, RunMode::Job(_)) }
+    pub fn unattended(&self) -> bool { matches!(self, RunMode::Job(_)) }
 
     /// The run belongs to a chat with its own working-files folder (jobs use a swept temp dir).
-    pub fn has_chat_folder(self) -> bool { matches!(self, RunMode::Chat) }
+    pub fn has_chat_folder(&self) -> bool { matches!(self, RunMode::Chat) }
 
     /// Who answers approval prompts: the user, or the job's grants.
-    pub fn asker(self) -> crate::policy::Asker {
+    pub fn asker(&self) -> crate::policy::Asker {
         match self {
             RunMode::Chat => crate::policy::Asker::User,
-            RunMode::Job(grants) => crate::policy::Asker::Job(grants),
+            RunMode::Job(grants) => crate::policy::Asker::Job(grants.clone()),
         }
     }
 }

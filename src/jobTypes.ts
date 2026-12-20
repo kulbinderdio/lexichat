@@ -78,11 +78,16 @@ export interface ScheduledJob {
   /** Let this job delete, overwrite or move files and make API / MCP writes. A job can't answer
    *  the approval prompt a chat would show, so without this those calls are refused. Off by default. */
   allow_changes?: boolean;
+  /** Without `allow_changes`: the particular requests and files this job may act on. */
+  allowed_actions?: AllowedAction[];
   /** Context size for this job's model. Unset: the profile's, else 32768 (see jobContextSize). */
   num_ctx?: number | null;
   /** What must be true when the run ends; checked after the run (harness item 16). */
   finish_conditions?: FinishCondition[];
 }
+
+/** One action a job may take without asking. Mirrors `policy::Allowed`. */
+export type AllowedAction = { kind: "tool"; tool: string } | { kind: "overwrite"; path: string };
 
 /** A result a job promises (harness item 16). Mirrors `jobs::FinishCondition`. A path may hold
  *  `{date}`, the run's date as YYYY-MM-DD. */
