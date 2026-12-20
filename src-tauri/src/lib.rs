@@ -1032,6 +1032,15 @@ async fn chat_turn<R: tauri::Runtime>(
     };
 
     let system_prompt = {
+        let discover = ollama::discovery_needed(&tool_groups);
+        // With few tools the model is sent them all, so their names say enough.
+        let topics = |names: Vec<(String, String)>| -> Vec<String> {
+            if !discover { return names.into_iter().map(|(name, _)| name).collect(); }
+            prompt::with_topics(&names.into_iter().map(|(name, label)| {
+                let tools = tool_groups.iter().filter(|g| g.label == label).flat_map(|g| &g.tools);
+                (name, tools.map(|t| t.function.name.as_str()).collect())
+            }).collect::<Vec<_>>())
+        };
         let connections = state.mcp_connections.lock().await;
         let mut mcp: Vec<String> = connections.iter()
             .filter(|(id, _)| args.enabled_mcp_server_ids.contains(*id))
@@ -1039,12 +1048,12 @@ async fn chat_turn<R: tauri::Runtime>(
         mcp.sort(); // a map has no fixed order, and a changed prompt loses the model's cache
         prompt::build(&prompt::PromptInputs {
             tools: args.tools.iter().map(|t| t.function.name.as_str()).collect(),
-            openapi: specs_snapshot.iter().map(|s| s.title.clone()).collect(),
-            mcp,
+            openapi: topics(specs_snapshot.iter().map(|s| (s.title.clone(), s.title.clone())).collect()),
+            mcp: topics(mcp.into_iter().map(|n| { let label = format!("{n} (MCP)"); (n, label) }).collect()),
             sparql: sparql_snapshot.iter().map(|s| (s.title.clone(), s.usage_hint.clone())).collect(),
             context_vars: &args.context_vars,
             code_tools: args.allow_code_tools,
-            discover: ollama::discovery_needed(&tool_groups),
+            discover,
             skills: skills_snapshot.iter().map(|s| (s.name.clone(), s.description.clone())).collect(),
             folders: state.allowed_dirs.lock().unwrap().clone(),
             ..prompt::PromptInputs::new(prompt::Kind::Chat, args.system_prompt.as_deref().unwrap_or(prompt::DEFAULT_BASE))

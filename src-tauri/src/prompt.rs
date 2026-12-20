@@ -21,7 +21,7 @@ pub struct PromptInputs<'a> {
     pub base: &'a str,
     /// Names of the built-in tools the run was given: no section may promise a tool it wasn't.
     pub tools: Vec<&'a str>,
-    /// Connected OpenAPI services and MCP servers, by name.
+    /// Connected OpenAPI services and MCP servers, by name; see [`with_topics`].
     pub openapi: Vec<String>,
     pub mcp: Vec<String>,
     /// SPARQL endpoints: title, and what they are best for (may be empty).
@@ -82,7 +82,7 @@ static SECTIONS: &[Section] = &[
     Section { name: "output rules", only: CHAT, budget: 150, text: |_| OUTPUT_RULES.to_string() },
     Section { name: "images", only: CHAT, budget: 350, text: |p| when(p.has("generate_image"), IMAGES) },
     Section { name: "discovery", only: CHAT, budget: 160, text: |p| when(p.discover, DISCOVERY) },
-    Section { name: "routing", only: None, budget: 700, text: routing },
+    Section { name: "routing", only: None, budget: 1000, text: routing },
     Section { name: "skills", only: CHAT, budget: 2500, text: skills },
     Section { name: "context vars", only: CHAT, budget: 1000, text: context_vars },
     Section { name: "folders", only: None, budget: 600, text: folders },
@@ -141,6 +141,41 @@ fn routing(p: &PromptInputs) -> String {
         not substitute a map or geocode for the data. But stay on topic: only call the tools relevant to the \
         question — do NOT pull in unrelated data tools just because they exist, and if a tool keeps failing, stop and \
         answer with what you have rather than retrying it many times. {}", parts.join(" "))
+}
+
+/// About how many topics the prompt may list, shared between the connected services.
+const TOPICS: usize = 60;
+
+/// Each service with what it covers, "Office (customer, orders, stock level)", for a run that
+/// loads tools on demand. Told only that "Office" was connected, models answered a stock question
+/// with "I have no access". Taken from tool names, which LexiChat has already cleaned: a service's
+/// own descriptions are outside text and do not belong in the system prompt.
+pub fn with_topics(services: &[(String, Vec<&str>)]) -> Vec<String> {
+    let each = (TOPICS / services.len().max(1)).clamp(3, 20);
+    services.iter().map(|(name, tools)| {
+        let mut topics: Vec<String> = Vec::new();
+        for t in tools.iter().filter_map(|t| topic(name, t)) {
+            let same = |x: &String| x.trim_end_matches('s') == t.trim_end_matches('s');
+            if !topics.iter().any(same) { topics.push(t); }
+        }
+        if topics.is_empty() { return name.clone(); }
+        let more = if topics.len() > each { ", and more" } else { "" };
+        format!("{name} ({}{more})", topics[..topics.len().min(each)].join(", "))
+    }).collect()
+}
+
+/// What a tool is about: its name without the service's name and the verb. `None` when nothing
+/// readable is left, as with the long run-together names of some OpenAPI services.
+fn topic(service: &str, tool: &str) -> Option<String> {
+    const SKIP: &[&str] = &["get", "list", "find", "search", "lookup", "fetch", "read", "set", "update", "create", "delete", "add",
+        "send", "run", "check", "write", "tool", "api", "all", "by", "and", "the", "to", "for", "me", "query", "schema"];
+    const GLUED: &[&str] = &["getall", "get", "list", "search", "lookup"];
+    let prefix = crate::openapi::tool_prefix(service);
+    let own: Vec<&str> = prefix.split('_').collect();
+    let words: Vec<&str> = tool.strip_prefix(&prefix).unwrap_or(tool).split('_')
+        .map(|w| GLUED.iter().find_map(|v| w.strip_prefix(v).filter(|rest| rest.len() >= 5)).unwrap_or(w))
+        .filter(|w| w.len() > 1 && !SKIP.contains(w) && !own.contains(w)).collect();
+    (!words.is_empty() && words.iter().all(|w| w.len() <= 16)).then(|| words.join(" "))
 }
 
 fn context_vars(p: &PromptInputs) -> String {
@@ -376,7 +411,7 @@ mod tests {
             tools: crate::tools::registry::BUILTIN_TOOLS.iter()
                 .filter(|t| kind == Kind::Chat || t.job_schema().is_some()).map(|t| t.name).collect(),
             openapi: vec!["OS Names API".into(), "Postcode Lookup".into()],
-            mcp: vec!["MapBox".into()],
+            mcp: vec!["MapBox (directions, geocode)".into()],
             sparql: vec![("Land Registry".into(), "house prices".into())],
             context_vars: &VARS,
             code_tools: true, discover: kind == Kind::Chat,
@@ -385,6 +420,28 @@ mod tests {
             now: Local.with_ymd_and_hms(2026, 1, 5, 9, 30, 0).unwrap(),
             ..PromptInputs::new(kind, if kind == Kind::Chat { DEFAULT_BASE } else { JOB_BASE })
         }
+    }
+
+    #[test]
+    fn a_connected_service_says_what_it_covers() {
+        let office = ["office_find_customer", "office_get_customer", "office_list_orders", "office_get_order", "office_set_order_status", "office_stock_level"];
+        let one = |name: &str, tools: &[&str]| with_topics(&[(name.to_string(), tools.to_vec())]).remove(0);
+        assert_eq!(one("Office", &office), "Office (customer, orders, order status, stock level)");
+        // Names as real services have them: the service's name twice, verbs run into the next word.
+        assert_eq!(one("GDELT", &["gdelt_gdelt_search_articles"]), "GDELT (articles)");
+        assert_eq!(one("Enterprise Email", &["enterprise_email_getemail", "enterprise_email_listemails"]), "Enterprise Email (emails)");
+        assert_eq!(one("TED", &["ted_searchnotices"]), "TED (notices)");
+        assert_eq!(one("Journey", &["journey_journeyresultsbypathfrompathtoqueryviaquery"]), "Journey");
+
+        // Twenty services of 40 tools stay inside the section's budget, and none goes unmentioned.
+        let names: Vec<String> = (0..40).map(|i| format!("subject{i}_records")).collect();
+        let many: Vec<(String, Vec<&str>)> = (0..20).map(|i| (format!("Service {i}"), names.iter().map(String::as_str).collect())).collect();
+        let listed = with_topics(&many);
+        assert_eq!(listed.len(), 20);
+        assert_eq!(listed[19], "Service 19 (subject0 records, subject1 records, subject2 records, and more)");
+        let p = PromptInputs { openapi: vec![], mcp: listed, ..everything(Kind::Chat) };
+        let used = crate::ollama::estimate_tokens(&routing(&p));
+        assert!(used <= 1000, "{used}");
     }
 
     /// Every wording change shows up in review as a change to these files. After a deliberate

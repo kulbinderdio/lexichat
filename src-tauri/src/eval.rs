@@ -649,6 +649,13 @@ mod tests {
             assert_eq!(r.calls, ["office_set_order_status"]);
             assert!(journal.contains("\"event\":\"end\""));
         }
+        // With many tools the prompt says what the office covers; with few it only names it.
+        for (id, crowded) in [("find-the-tool", true), ("customer-phone", false)] {
+            let m = scripted_ollama(vec![ollama_text("There are 37 of them in the Leeds warehouse at the moment.")]).await;
+            let (_, journal) = run_task(task(id), &Model { name: "m".into(), url: m.uri(), provider: "ollama".into() }, 1).await;
+            assert_eq!(journal.contains("MCP servers connected: Office (customer, orders,"), crowded, "{id}");
+            assert_eq!(journal.contains("stock level"), crowded, "{id}");
+        }
         let m = scripted_ollama(vec![ollama_tool_call("office_list_invoices", json!({ "customer_id": "C-03" })),
             ollama_text("# Unpaid invoices\n\nTom Okafor owes £445.10 in total. Daniel Price owes £93.40 in total.")]).await;
         let (r, _) = run_task(task("job-report"), &Model { name: "m".into(), url: m.uri(), provider: "ollama".into() }, 1).await;
