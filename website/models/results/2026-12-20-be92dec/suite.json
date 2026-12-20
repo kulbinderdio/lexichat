@@ -1,0 +1,43 @@
+{
+  "date": "2026-12-20",
+  "lexichat": "2.8.6",
+  "commit": "be92decd86d8f0831646e4d390dd1b2dda49c8b6",
+  "modified": false,
+  "released": null,
+  "server": "Ollama 0.40.17",
+  "computer": {
+    "chip": "Apple M4 Max",
+    "memory_gb": 128,
+    "system": "darwin arm64"
+  },
+  "models": {
+    "qwen3.6:latest": {
+      "digest": "07d35212591fc27746f0a317c975a6d68754fb38e9053d82e25f06057af28522",
+      "size_gb": 23.9,
+      "parameters": "36.0B",
+      "quantization": "Q4_K_M",
+      "runner": "ggml"
+    },
+    "qwen3.8:27b-mlx": {
+      "digest": "5642e97495e1a088883805981563dcdc4a040c2f53388b7a41d1f24d3622cf7e",
+      "size_gb": 18.2,
+      "parameters": null,
+      "quantization": "nvfp4",
+      "runner": "mlx"
+    },
+    "gemma4:latest": {
+      "digest": "9ec987e7d0683d0f26056754a4e7c8dfec07f443f1b16b4cc70ebc676466aed5",
+      "size_gb": 9.6,
+      "parameters": "8.0B",
+      "quantization": "Q4_K_M",
+      "runner": "llamacpp"
+    },
+    "glm-4.7-flash:latest": {
+      "digest": "d1a8a26252f18b34301218d22abd2620a65b85ba4b78987842eb157e01321222",
+      "size_gb": 19,
+      "parameters": "29.9B",
+      "quantization": "Q4_K_M",
+      "runner": "ggml"
+    }
+  }
+}

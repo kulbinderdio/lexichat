@@ -18,6 +18,7 @@
     "test:e2e": "playwright test",
     "test:all": "npm run test && npm run test:rust",
     "eval": "node scripts/eval.mjs",
+    "models:page": "node scripts/models-page.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "npm run lint:js && npm run lint:rust",
     "lint:js": "eslint .",

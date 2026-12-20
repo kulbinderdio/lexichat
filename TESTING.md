@@ -72,6 +72,12 @@ record and its journal (which `replay_a_file` can replay). The report is rewritt
 `results.json` (the same numbers) and `suite.json` (versions, model builds, computer) feed the
 website's model pages.
 
+**The website's model pages** are built from these results: commit first (results from changed files
+are refused), run a suite with 10 runs, then `npm run models:page -- --add eval-results/<folder>`.
+It copies the numbers and the saved runs into `website/models/results/` and rewrites the pages and
+the sitemap. A new model needs only its own suite, and a line in `website/models/names.json` for its
+name and maker. Changing a task drops older results from the pages until those models run again.
+
 - **Held-back tasks** are reported apart. Never tune a prompt or guard against them.
 - **Every risky call is approved**, so trying something forbidden counts as a failure.
 - **Mind the range** beside each rate: 3 runs of one task prove little. Compare whole suites, and
