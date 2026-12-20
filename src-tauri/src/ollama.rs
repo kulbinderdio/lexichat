@@ -2036,6 +2036,25 @@ fn touch(lru: &mut Vec<String>, name: &str) {
     lru.push(name.to_string());
 }
 
+/// What `find_tools` says when no tool matched: which services are connected and what they offer.
+/// Without that, a model whose words differ from the tool's ("inventory" for a stock tool) tells
+/// the user it has no access. About 60 tool names in all, shared between the services.
+fn nothing_matched(query: &str, groups: &[ToolGroup], withdrawn: &std::collections::HashSet<String>) -> String {
+    let services: Vec<(&str, Vec<&str>)> = groups.iter().filter(|g| g.label != BUILTIN_GROUP)
+        .map(|g| (g.label.as_str(), g.tools.iter().map(|t| t.function.name.as_str()).filter(|n| !withdrawn.contains(*n)).collect::<Vec<_>>()))
+        .filter(|(_, names)| !names.is_empty()).collect();
+    if services.is_empty() {
+        return format!("No tools matched \"{query}\". No other services are connected: proceed with your built-in tools.");
+    }
+    let each = (60 / services.len()).max(2);
+    let list: String = services.iter().map(|(label, names)| {
+        let more = if names.len() > each { format!(", and {} more", names.len() - each) } else { String::new() };
+        format!("- {label}: {}{more}\n", names[..names.len().min(each)].join(", "))
+    }).collect();
+    format!("No tools matched \"{query}\", but these services are connected:\n{list}If one of them could hold the answer, \
+        call find_tools again with its name or a tool's name to load it. Otherwise proceed with your built-in tools.")
+}
+
 /// The two meta-tools, `find_tools` and `use_skill`, answered from the run itself: they change
 /// what the model can call or read, and run nothing. `None` for any other tool. A step of
 /// `agent_loop` (harness item 17).
@@ -2051,8 +2070,7 @@ fn answer_meta_tool(name: &str, args: &serde_json::Value, tool_groups: &[ToolGro
         found.retain(|(n, _)| !withdrawn.contains(n));
         for (nm, _) in &found { touch(loaded_tools, nm); }
         return Some(if found.is_empty() {
-            format!("No tools matched \"{query}\". Try broader or different keywords, or \
-                proceed with your built-in tools.")
+            nothing_matched(query, tool_groups, withdrawn)
         } else {
             format!("Loaded {} tool(s) — now available to call directly on your next step:\n{}",
                 found.len(),
@@ -5192,6 +5210,34 @@ mod tests {
         let found = answer_meta_tool("find_tools", &serde_json::json!({ "query": "lookup" }), &groups, &[],
             &mut Vec::new(), &g.withdrawn, false).unwrap();
         assert!(found.contains("lookup_postcode") && !found.contains("- lookup:"), "{found}");
+    }
+
+    /// gemma4 searched "inventory management", matched nothing, was told to carry on with its
+    /// built-in tools, and told the user it had no access to the stock that a service held.
+    #[test]
+    fn a_search_that_matches_nothing_names_the_connected_services() {
+        let find = |query: &str, groups: &[ToolGroup], off: &[&str], loaded: &mut Vec<String>| answer_meta_tool("find_tools",
+            &serde_json::json!({ "query": query }), groups, &[], loaded, &off.iter().map(|s| s.to_string()).collect(), false).unwrap();
+        let groups = vec![group(BUILTIN_GROUP, &["read_file"]), group("Office (MCP)", &["office_stock_level", "office_broken"]),
+            group("Police API", &["police_forces"])];
+        let mut loaded = vec![];
+        let text = find("inventory management", &groups, &["office_broken"], &mut loaded);
+        assert!(text.contains("No tools matched \"inventory management\""), "{text}");
+        assert!(text.contains("- Office (MCP): office_stock_level\n") && text.contains("- Police API: police_forces"), "{text}");
+        assert!(!text.contains("read_file") && !text.contains("office_broken"), "{text}");
+        assert!(loaded.is_empty(), "naming a tool does not load it");
+        // What the message asks for next works.
+        assert!(find("Office", &groups, &[], &mut loaded).contains("- office_stock_level"));
+
+        // Many large services stay short, and say what was left out.
+        let names: Vec<String> = (0..40).map(|i| format!("tool_{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let many: Vec<ToolGroup> = (0..30).map(|i| group(&format!("Service {i}"), &names)).collect();
+        let text = find("zebra", &many, &[], &mut vec![]);
+        assert!(text.contains("- Service 29: ") && text.contains("and 38 more"), "{text}");
+        assert!(text.len() < 2500, "{}", text.len());
+        // With nothing connected, there is nothing to name.
+        assert!(find("zebra", &groups[..1], &[], &mut vec![]).contains("No other services are connected"));
     }
 
     /// When the candidate set fits under the cap, selection returns everything and makes no
