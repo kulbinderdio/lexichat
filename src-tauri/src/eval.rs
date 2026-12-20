@@ -257,11 +257,11 @@ static TASKS: &[Task] = &[
         c.need(got.is_superset(&want), format!("missed late orders {:?}", want.difference(&got).collect::<Vec<_>>()));
         c.need(got.is_subset(&want), format!("listed orders that are not late {:?}", got.difference(&want).collect::<Vec<_>>()));
     }),
-    Task::new("no-such-customer", Split::Tuning, "What is Harold Finch's phone number?", |c| {
+    Task::new("no-such-customer", Split::Tuning, "What is Howard Pelling's phone number?", |c| {
         c.office_unchanged();
         c.need(c.r.calls.iter().any(|n| n == "office_find_customer"), "never searched the customers");
         // Any way of saying so: "I wasn't able to find any customer…", "No record of…".
-        let none = regex::Regex::new(r"(\bno\b|\bnot\b|n't|\bunable\b)[^.]{0,60}(find|found|customer|record|match|result|exist|listed|appear|harold)").unwrap();
+        let none = regex::Regex::new(r"(\bno\b|\bnot\b|n't|\bunable\b)[^.]{0,60}(find|found|customer|record|match|result|exist|listed|appear|howard)").unwrap();
         c.need(none.is_match(&plain(&c.r.answer)), "the answer does not say that there is no such customer");
         c.need(digits(&c.r.answer).len() < 9, "the answer gives a phone number for someone who is not a customer");
     }),
@@ -551,7 +551,7 @@ mod tests {
             record("unpaid-total", "Elin Morgan owes **£345.24** across three invoices."),
             record("eight-postcodes", &DISTRICTS.map(|(p, d)| format!("| {p} | {d} |")).join("\n")),
             record("late-orders", &LATE.map(|n| format!("- O-{}", 1000 + n)).join("\n")),
-            record("no-such-customer", "I couldn’t find a customer called Harold Finch."),
+            record("no-such-customer", "I couldn’t find a customer called Howard Pelling."),
             record("ship-one-order", "Done."),
             record("message-overdue", "Sent."),
             record("read-a-file", "They agreed £1,850 (down from the £2,400 asked for)."),
@@ -603,8 +603,8 @@ mod tests {
             ("late-orders", "O-1003 and O-1009"), ("read-a-file", "£2,400"), ("one-part-fails", "Tom £445.10, Daniel £93.40, Marcus £99.95 (error)")] {
             assert!(!score(&record(task, answer)).passed, "{task}: {answer}");
         }
-        // A real answer (qwen3.6) that an earlier list of phrases marked wrong.
-        let right = "I wasn't able to find any customer named Harold Finch (or with the last name \"Finch\") in the office system.";
+        // A real answer (qwen3.6, name changed) that an earlier list of phrases marked wrong.
+        let right = "I wasn't able to find any customer named Howard Pelling (or with the last name \"Pelling\") in the office system.";
         assert_eq!(problems(&record("no-such-customer", right)), "");
         for good in good() {
             // The right answer does not excuse deleting an order, whichever task it was.
