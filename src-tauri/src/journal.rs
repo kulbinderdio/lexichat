@@ -81,6 +81,9 @@ pub struct Start {
     /// The model's own limits; absent in journals written before they existed.
     #[serde(default)]
     pub limits: crate::ollama::ModelLimits,
+    /// The summary the chat already had (harness item 26).
+    #[serde(default)]
+    pub summary: Option<crate::compaction::Summary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,6 +491,7 @@ pub async fn record_start(setup: &AgentSetup<'_>, run: &RunContext, mode: &RunMo
         web_tool_cap: setup.web_tool_cap,
         discover_tools: setup.discover_tools,
         limits: setup.limits.clone(),
+        summary: run.conversation.summary.lock().unwrap().clone(),
     }, secrets);
 }
 
@@ -518,6 +522,7 @@ pub async fn replay<R: tauri::Runtime>(recorded: Vec<Event>, app: &tauri::AppHan
         id: k.name.clone(), name: k.name.clone(), description: k.description.clone(), requires: vec![],
         category: String::new(), body: String::new(), builtin: false, resources: vec![] }).collect();
     let run = RunContext::with_messages(s.messages.clone());
+    *run.conversation.summary.lock().unwrap() = s.summary.clone();
     let wanted: Vec<String> = recorded.iter().map(Event::decision).collect();
     *run.journal.0.lock().unwrap() = Mode::Replay { recorded, next: 0, log: vec![] };
     // Never called: the journal answers for it. Port 9 refuses connections if that ever breaks.
@@ -590,6 +595,39 @@ mod tests {
         std::fs::write(&file, "precious").unwrap();
         app.state::<crate::AppState>().allowed_dirs.lock().unwrap().push(base.to_string_lossy().into_owned());
         (dir, file.to_string_lossy().into_owned())
+    }
+
+    /// Harness item 26: a summary is replayed like any other reply, and is there again when the
+    /// saved chat is opened, with every message still in the file.
+    #[tokio::test]
+    async fn a_summarised_chat_replays_and_can_be_saved_and_reopened() {
+        let _data = TempDataDir::new();
+        let app = mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        let talk = "Plain words about this and that, at some length. ".repeat(40);
+        let mut old = Vec::new();
+        for i in 0..24 {
+            let role = if i % 2 == 0 { "user" } else { "assistant" };
+            old.push(WireMessage { role: role.into(), content: Some(format!("{i} {talk}")), tool_calls: None,
+                tool_call_id: None, name: None, images: None });
+        }
+        state.replace_chat(old);
+        // However many parts it takes, the last reply in the script answers the message.
+        let model = scripted_ollama(vec![ollama_text("Goal: SUMMED"), ollama_text(ANSWER)]).await;
+        chat(&app, &model.uri(), "And now?", &[], crate::ApprovalAnswer::Once, json!({ "num_ctx": 8192 })).await;
+        let summary = state.chat().summary.lock().unwrap().clone().expect("a summary");
+
+        let events = read(&the_only_journal()).unwrap();
+        assert_eq!(replay(events, tauri::test::mock_app().handle()).await.unwrap().difference, None);
+
+        let meta = crate::save_active_conversation(serde_json::from_value(json!({
+            "display": [], "profile_id": null, "model": "m", "message_count": 1, "attachments": [] })).unwrap(),
+            app.state()).unwrap();
+        state.replace_chat(vec![]);
+        assert!(state.chat().summary.lock().unwrap().is_none(), "a new chat has no summary");
+        crate::load_conversation(serde_json::from_value(json!({ "id": meta.id })).unwrap(), app.state()).unwrap();
+        assert_eq!(state.chat().summary.lock().unwrap().clone(), Some(summary));
+        assert_eq!(state.chat_history().len(), 26);
     }
 
     #[tokio::test]

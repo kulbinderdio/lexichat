@@ -114,3 +114,23 @@ test("limits set for a model are saved and sent with its messages", async ({ pag
     .map(({ args: { args: a } }: any) => [a.model, a.num_ctx, a.think, a.model_limits]));
   await expect.poll(sent).toEqual([["llama3", 8192, false, { calls_per_tool: 4, num_ctx: 8192, reasoning: "off" }]]);
 });
+
+// Harness item 26.
+test("a summarised chat shows a marker that opens to what the summary says", async ({ page }) => {
+  await page.goto("/");
+  await page.getByPlaceholder("Message…").waitFor();
+  await page.evaluate(() => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const emit = (window as any).__mockEmit;
+    emit("agent-status", { phase: "Summarising earlier messages to make room…" });
+    emit("agent-summary", { upto: 12, text: "Decisions: paint the hall blue.", failed: false });
+    emit("agent-token", { delta: "It is blue." });
+  });
+  const marker = page.getByText("Earlier messages were summarised");
+  await expect(marker).toBeVisible();
+  await expect(page.getByText("Decisions: paint the hall blue.")).toBeHidden();
+  await marker.click();
+  await expect(page.getByText("Decisions: paint the hall blue.")).toBeVisible();
+  await expect(page.getByText("It is blue.")).toBeVisible();
+  if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+});

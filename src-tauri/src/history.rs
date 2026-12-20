@@ -53,6 +53,10 @@ pub struct Conversation {
     /// user keeps them, so one may have moved or been deleted by the time the chat is reopened.
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// What the model is sent in place of the oldest messages (harness item 26). `wire` still
+    /// holds them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<crate::compaction::Summary>,
 }
 
 fn conversations_dir() -> std::path::PathBuf {
@@ -274,7 +278,7 @@ mod tests {
             created_at: 1, updated_at, message_count: 1, pinned: false, folder: None }
     }
     fn conv(id: &str, updated_at: i64) -> Conversation {
-        Conversation { meta: meta(id, updated_at), wire: vec![], display: serde_json::json!([]), attachments: vec![] }
+        Conversation { meta: meta(id, updated_at), wire: vec![], display: serde_json::json!([]), attachments: vec![], summary: None }
     }
     fn ids() -> Vec<String> { load_index().into_iter().map(|m| m.id).collect() }
 

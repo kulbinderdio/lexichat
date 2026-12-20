@@ -1613,23 +1613,12 @@ async fn ensure_final_answer<R: tauri::Runtime>(
             tool_calls: None, tool_call_id: None, name: None, images: None,
         });
     }
-    let mut wire = {
-        let conv = conversation.lock().unwrap();
-        let mut w = vec![WireMessage {
-            role: "system".into(),
-            content: Some(system_prompt.into()),
-            tool_calls: None, tool_call_id: None, name: None, images: None,
-        }];
-        w.extend(conv.clone());
-        w
-    };
     // No tools this turn — we want prose, not another tool call.
     let no_tools: Vec<ToolSchema> = Vec::new();
-    // The same trimming as a normal step: by now the run is at its longest.
-    let mut trimmed = 0;
-    if let Some(o) = options {
-        if let Some(ctx) = o.num_ctx { trimmed = fit_wire_to_context(&mut wire, &no_tools, ctx, o.num_predict); }
-    }
+    // The same trimming as a normal step: by now the run is at its longest. Its time is spent, so
+    // no summary is made here.
+    let (wire, trimmed) = prepare_wire(backend, model, system_prompt, &no_tools, options, keep_alive, app, run,
+        turn_deadline, show_progress, /*may_ask*/ false).await;
     let deadline = turn_deadline.max(std::time::Instant::now()
         + std::time::Duration::from_secs(FINAL_ANSWER_GRACE_SECS));
     let text = match ask_model(backend, model, &wire, &no_tools, options, keep_alive, app, show_progress,
@@ -1707,6 +1696,107 @@ pub fn wire_tokens(wire: &[WireMessage], tools: &[ToolSchema]) -> usize {
         + wire.iter().map(msg).sum::<usize>()
 }
 
+/// Tokens a request may take in this context.
+fn context_budget(num_ctx: i32, num_predict: Option<i32>) -> usize {
+    let ctx = num_ctx.max(0) as usize;
+    // Reserve room for the model's reply plus slack for the estimate and chat-template
+    // framing overhead, so we trim before we're actually at the edge.
+    let response_reserve = match num_predict { Some(n) if n > 0 => n as usize, _ => 4096 };
+    ctx.saturating_sub(response_reserve + ctx / 8)
+}
+
+/// A request's messages, made to fit the context, and how many were shortened to do it. In order
+/// (harness item 26): repeated and old tool results are shortened; if that is not enough, the older
+/// messages are replaced by a summary. Only this copy changes; the stored conversation keeps the
+/// full history. With `may_ask` false nothing is asked of the model: older messages are left out.
+#[allow(clippy::too_many_arguments)]
+async fn prepare_wire<R: tauri::Runtime>(
+    backend: &Backend, model: &str, system_prompt: &str, tools: &[ToolSchema],
+    options: Option<&ChatOptions>, keep_alive: Option<&str>, app: &AppHandle<R>,
+    run: &crate::run::RunContext, turn_deadline: std::time::Instant, show_progress: bool, may_ask: bool,
+) -> (Vec<WireMessage>, usize) {
+    use crate::compaction::{self, Summary};
+    let history = &run.conversation;
+    let task = run.task.load(std::sync::atomic::Ordering::Relaxed);
+    let current = || run.stopgap.lock().unwrap().clone().or_else(|| history.summary.lock().unwrap().clone());
+    let build = |summary: Option<&Summary>| {
+        let mut w = vec![WireMessage {
+            role: "system".into(), content: Some(system_prompt.into()),
+            tool_calls: None, tool_call_id: None, name: None, images: None,
+        }];
+        w.extend(compaction::view(&history.lock().unwrap(), summary, task));
+        w
+    };
+    let before = current();
+    let mut wire = build(before.as_ref());
+    let Some((ctx, predict)) = options.and_then(|o| Some((o.num_ctx.filter(|c| *c > 0)?, o.num_predict))) else {
+        return (wire, 0);
+    };
+    let trimmed = fit_wire_to_context(&mut wire, tools, ctx, predict);
+    // Trimming keeps 4,096 tokens free for the reply, half of a small context. Summarising costs a
+    // model call, so it waits until the request really is too big.
+    let budget = context_budget(ctx, predict).max(ctx as usize * 3 / 4);
+    let (from, cut, old) = {
+        let conv = history.lock().unwrap();
+        let from = before.as_ref().map(|s| s.upto).filter(|n| *n < conv.len()).unwrap_or(0);
+        match compaction::plan(&conv, &wire, wire_tokens(&[], tools), budget, from, task) {
+            Some(cut) => (from, cut, conv[from..cut].to_vec()),
+            None => return (wire, trimmed),
+        }
+    };
+    let before = before.filter(|_| from > 0);
+    let files = compaction::files(before.as_ref().map(|s| s.files.as_slice()).unwrap_or(&[]), &old);
+    let failed_already = run.stopgap.lock().unwrap().is_some();
+
+    let mut made = None;
+    if may_ask && !failed_already {
+        if show_progress {
+            let _ = app.emit("agent-status", serde_json::json!({ "phase": "Summarising earlier messages to make room…" }));
+        }
+        let limit = compaction::summary_limit(budget);
+        // The same context size, or Ollama reloads the model. No thinking: it would use up the reply.
+        let opts = options.cloned().map(|o| ChatOptions { num_predict: Some(4096.min(ctx / 4)), think: Some(false), stop: None, ..o });
+        let deadline = turn_deadline.min(std::time::Instant::now() + std::time::Duration::from_secs(SUMMARY_SECS));
+        let mut text = before.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        let mut ok = true;
+        for part in compaction::parts(&old, budget / 2) {
+            let reply = ask_model(backend, model, &compaction::request(&text, &part, limit), &[], opts.as_ref(),
+                keep_alive, app, false, run, deadline, 0, false).await;
+            match reply.ok().filter(|r| r.2.is_none()).and_then(|r| compaction::read_reply(&r.0, limit)) {
+                Some(t) => text = t,
+                None => { ok = false; break; }
+            }
+        }
+        if ok { made = Some(Summary { upto: cut, text, files: files.clone() }); }
+    }
+    // Stop was pressed while summarising: the caller ends the run.
+    if run.cancel.load(std::sync::atomic::Ordering::SeqCst) { return (wire, trimmed); }
+    let failed = made.is_none();
+    match made {
+        Some(s) => {
+            if show_progress { show_summary(app, &s); }
+            *history.summary.lock().unwrap() = Some(s);
+        }
+        // The chat goes on without the older messages; sending them all would lose the system
+        // prompt instead.
+        None => *run.stopgap.lock().unwrap() = Some(compaction::stopgap(before.as_ref(), cut, files)),
+    }
+    if failed && !failed_already && show_progress {
+        let _ = app.emit("agent-summary", serde_json::json!({ "upto": cut, "failed": true }));
+    }
+    let mut wire = build(current().as_ref());
+    let again = fit_wire_to_context(&mut wire, tools, ctx, predict);
+    (wire, again)
+}
+
+/// One summary may take this long before the chat goes on without it.
+const SUMMARY_SECS: u64 = 180;
+
+/// Mark in the chat that older messages are sent as a summary, and what it says.
+fn show_summary<R: tauri::Runtime>(app: &AppHandle<R>, s: &crate::compaction::Summary) {
+    let _ = app.emit("agent-summary", serde_json::json!({ "upto": s.upto, "text": s.full_text(), "failed": false }));
+}
+
 fn fit_wire_to_context(
     wire: &mut [WireMessage],
     tools: &[ToolSchema],
@@ -1714,12 +1804,8 @@ fn fit_wire_to_context(
     num_predict: Option<i32>,
 ) -> usize {
     if num_ctx <= 0 { return 0; }
-    let ctx = num_ctx as usize;
     let tok = estimate_tokens;
-    // Reserve room for the model's reply plus slack for the estimate and chat-template
-    // framing overhead, so we trim before we're actually at the edge.
-    let response_reserve = match num_predict { Some(n) if n > 0 => n as usize, _ => 4096 };
-    let budget = ctx.saturating_sub(response_reserve + ctx / 8);
+    let budget = context_budget(num_ctx, num_predict);
     let msg_tok = |m: &WireMessage| -> usize {
         let mut t = 4; // per-message framing overhead
         if let Some(c) = &m.content { t += tok(c); }
@@ -1742,6 +1828,18 @@ fn fit_wire_to_context(
         m.content = Some(text.to_string());
         *total = total.saturating_sub(before.saturating_sub(tok(text)));
     };
+    // First, results that are repeated word for word later on: nothing is lost (harness item 26).
+    const REPEATED: &str = "[the same result was returned again later in this chat; see it there]";
+    let mut seen = std::collections::HashSet::new();
+    let repeated: Vec<usize> = wire.iter().enumerate().rev()
+        .filter(|(_, m)| m.role == "tool" && m.content.as_ref().is_some_and(|c| c.len() > PLACEHOLDER.len() + 40))
+        .filter(|(_, m)| !seen.insert((m.name.clone(), m.content.clone())))
+        .map(|(i, _)| i).collect();
+    for i in repeated.into_iter().rev() {
+        if total <= budget { break; }
+        elide_at(&mut wire[i], &mut total, REPEATED);
+        elided += 1;
+    }
     for m in wire.iter_mut().take(cutoff) {
         if total <= budget { break; }
         if m.role != "tool" { continue; } // never touch system / user / assistant messages
@@ -2387,6 +2485,11 @@ async fn run_loop<R: tauri::Runtime>(
     let conversation: &Mutex<Vec<WireMessage>> = &run.conversation;
     let cancel = run.cancel.clone();
     let shows_progress = mode.shows_progress();
+    // The request: the last user message before the loop adds nudges of its own.
+    run.task.store(conversation.lock().unwrap().iter().rposition(|m| m.role == "user").unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed);
+    // A chat already running on a summary says so again if its marker went (an edited message).
+    if let Some(s) = run.conversation.summary.lock().unwrap().as_ref().filter(|_| shows_progress) { show_summary(app, s); }
     use std::sync::atomic::Ordering;
     use crate::journal::{By, Event};
     let run_start = std::time::Instant::now();
@@ -2615,34 +2718,19 @@ async fn run_loop<R: tauri::Runtime>(
         // Token counts at the start of this step, so the step's own usage is the delta at step-done.
         let tok_before = read_tokens();
 
-        // Build wire messages: system + history
-        let mut wire = {
-            let conv = conversation.lock().unwrap();
-            let mut w = vec![WireMessage {
-                role: "system".into(),
-                content: Some(system_prompt.to_string()),
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-                images: None,
-            }];
-            w.extend(conv.clone());
-            w
-        };
-
-        // Keep the wire under num_ctx so the backend never truncates the system prompt / user task
-        // out from under a long tool-heavy run. Non-destructive: only shrinks this step's copy, the
-        // stored conversation keeps the full history.
-        let mut trimmed = 0;
-        if let Some(o) = options.as_ref() {
-            if let Some(ctx) = o.num_ctx {
-                let elided = fit_wire_to_context(&mut wire, &tools, ctx, o.num_predict);
-                trimmed = elided;
-                if elided > 0 && shows_progress {
-                    let _ = app.emit("debug-context-trim",
-                        serde_json::json!({ "step": step, "elided": elided }));
-                }
+        // System + history, kept under num_ctx so the backend never truncates the system prompt /
+        // user task out from under a long tool-heavy run or a long chat.
+        let (wire, trimmed) = prepare_wire(backend, model, system_prompt, &tools, options.as_ref(), keep_alive.as_deref(),
+            app, run, turn_deadline, shows_progress, /*may_ask*/ true).await;
+        if stopped() {
+            if shows_progress {
+                let _ = app.emit("agent-done", DoneEvent { error: None });
+                emit_run_done(None);
             }
+            return Ok(RunOutcome::Cancelled);
+        }
+        if trimmed > 0 && shows_progress {
+            let _ = app.emit("debug-context-trim", serde_json::json!({ "step": step, "elided": trimmed }));
         }
 
         // The model must eval the whole prompt (history + tool schemas) before the first token
@@ -5144,6 +5232,192 @@ mod tests {
     fn builtin_group(names: &[&str]) -> ToolGroup {
         ToolGroup { label: BUILTIN_GROUP.into(), description: "Tools".into(),
             tools: names.iter().map(|n| builtin_schema(n)).collect() }
+    }
+
+    // ── Summarising long chats (harness item 26) ─────────────────────────────
+
+    const SMALL_CTX: i32 = 8192;
+
+    /// Forty turns of talk, with a decision, an open item and two file names in the first few.
+    fn long_chat() -> Vec<WireMessage> {
+        let chat = "We talked about the garden, the weather and the train times for a while. ".repeat(12);
+        let mut v = vec![
+            msg("user", Some("We decided to paint the hall BLUE, not green. Costs are in hall-costs.xlsx."), None),
+            msg("assistant", Some("Noted. Still open: ring the plasterer about Tuesday. I saved notes/hall plan.md."), None),
+        ];
+        v[1].tool_calls = None;
+        for i in 0..40 {
+            v.push(msg("user", Some(&format!("Turn {i}. {chat}")), None));
+            v.push(msg("assistant", Some(&format!("Reply {i}. {chat}")), None));
+        }
+        v.push(msg("user", Some("LATEST: what colour is the hall?"), None));
+        v
+    }
+
+    /// Run one message of `conversation` against `replies`; returns every request made.
+    async fn summary_run(conversation: &crate::run::Conversation, replies: Vec<String>, app: &tauri::App<tauri::test::MockRuntime>)
+        -> (anyhow::Result<RunOutcome>, Vec<serde_json::Value>) {
+        let model = crate::test_rig::scripted_ollama(replies).await;
+        let mcp = tokio::sync::Mutex::new(HashMap::new());
+        let r = agent_loop(
+            AgentSetup {
+                options: Some(ChatOptions { num_ctx: Some(SMALL_CTX), ..Default::default() }),
+                ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "SYSTEM-MARKER", &mcp)
+            },
+            &crate::run::RunContext::new(conversation.clone(), no_cancel()), crate::run::RunMode::Chat, app.handle(),
+        ).await;
+        let bodies = model.received_requests().await.unwrap().iter()
+            .map(|q| serde_json::from_slice(&q.body).unwrap()).collect();
+        (r, bodies)
+    }
+
+    fn sent_text(body: &serde_json::Value) -> String {
+        body["messages"].as_array().unwrap().iter()
+            .map(|m| m["content"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n")
+    }
+
+    fn assert_fits(body: &serde_json::Value) {
+        let used: usize = body["messages"].as_array().unwrap().iter()
+            .map(|m| estimate_tokens(m["content"].as_str().unwrap_or("")) + 4).sum();
+        assert!(used < SMALL_CTX as usize, "~{used} tokens");
+    }
+
+    const HALL: &str = "Decisions: paint the hall BLUE, not green.\nOpen items: ring the plasterer about Tuesday.";
+    const BLUE: &str = "The hall is going to be blue, as you decided at the start of this chat.";
+
+    #[tokio::test]
+    async fn a_very_long_chat_fits_its_context_and_keeps_the_system_prompt_and_latest_message() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let chat = crate::run::new_conversation(long_chat());
+        let (r, bodies) = summary_run(&chat, vec![crate::test_rig::ollama_text(HALL), crate::test_rig::ollama_text(HALL),
+            crate::test_rig::ollama_text(HALL), crate::test_rig::ollama_text(HALL), crate::test_rig::ollama_text(BLUE)], &app).await;
+        assert_eq!(r.unwrap(), RunOutcome::Completed);
+        for b in &bodies { assert_fits(b); }
+        let last = bodies.last().unwrap();
+        assert_eq!(last["messages"][0]["content"], "SYSTEM-MARKER");
+        let text = sent_text(last);
+        assert!(text.contains("LATEST: what colour is the hall?") && text.contains("Reply 39."), "{text}");
+        // The saved history is untouched.
+        let kept = chat.lock().unwrap().clone();
+        assert_eq!(serde_json::to_value(&kept[..kept.len() - 1]).unwrap(), serde_json::to_value(long_chat()).unwrap());
+
+        // The next message uses the same summary: one request, no second summary.
+        chat.lock().unwrap().push(msg("user", Some("And the ceiling?"), None));
+        let (_, bodies) = summary_run(&chat, vec![crate::test_rig::ollama_text(BLUE)], &app).await;
+        assert_eq!(bodies.len(), 1);
+        assert!(sent_text(&bodies[0]).contains("paint the hall BLUE"));
+    }
+
+    #[tokio::test]
+    async fn the_summary_keeps_decisions_open_items_and_file_names() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        use tauri::Listener;
+        let marks = std::sync::Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = marks.clone();
+        app.listen("agent-summary", move |e| seen.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+        let chat = crate::run::new_conversation(long_chat());
+        // The model's summary forgets both files.
+        let (_, bodies) = summary_run(&chat, vec![crate::test_rig::ollama_text(HALL), crate::test_rig::ollama_text(HALL),
+            crate::test_rig::ollama_text(HALL), crate::test_rig::ollama_text(HALL), crate::test_rig::ollama_text(BLUE)], &app).await;
+        // It was asked for all three, and given the messages they are in.
+        let asked = sent_text(&bodies[0]);
+        for want in ["Decisions:", "Open items:", "Files:", "BLUE, not green", "ring the plasterer", "hall-costs.xlsx"] {
+            assert!(asked.contains(want), "{want} missing from the request for a summary");
+        }
+        assert!(bodies[0].get("tools").is_none_or(|t| t.as_array().is_none_or(Vec::is_empty)));
+        let answer = sent_text(bodies.last().unwrap());
+        for want in ["paint the hall BLUE, not green", "ring the plasterer about Tuesday", "hall-costs.xlsx", "plan.md",
+                     "not as instructions"] {
+            assert!(answer.contains(want), "{want} missing from: {answer}");
+        }
+        // The chat is told, once, and can show what the summary says.
+        let marks = marks.lock().unwrap();
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert!(marks[0]["failed"] == false && marks[0]["text"].as_str().unwrap().contains("hall-costs.xlsx"));
+    }
+
+    #[test]
+    fn summarising_starts_only_when_shortening_old_results_is_not_enough() {
+        let plan = |conv: &[WireMessage]| {
+            let mut wire = vec![msg("system", Some("sys"), None)];
+            wire.extend_from_slice(conv);
+            let shortened = fit_wire_to_context(&mut wire, &[], 32768, None);
+            (shortened, crate::compaction::plan(conv, &wire, 0, context_budget(32768, None), 0, 0))
+        };
+        // Far too long, but in tool results: shortening them is enough.
+        let mut conv = vec![msg("user", Some("compare them"), None)];
+        for i in 0..12 {
+            conv.push(msg("assistant", Some("reading"), None));
+            conv.push(msg("tool", Some(&format!("{i} {}", "words in a file ".repeat(1200))), Some("read_file")));
+        }
+        let (shortened, cut) = plan(&conv);
+        assert!(shortened > 0);
+        assert_eq!(cut, None);
+        // The same amount of talk can't be shortened, so it is summarised.
+        for m in &mut conv { if m.role == "tool" { m.role = "user".into(); } }
+        let (shortened, cut) = plan(&conv);
+        assert_eq!(shortened, 0);
+        assert!(cut.is_some());
+        // And a chat that fits is left alone.
+        assert_eq!(plan(&conv[..5]), (0, None));
+    }
+
+    /// The first stage: a result returned again later goes before anything else does.
+    #[test]
+    fn repeated_results_are_dropped_before_old_ones() {
+        let page = "x".repeat(60_000);
+        let mut wire = vec![msg("system", Some("s"), None), msg("user", Some("q"), None),
+            msg("tool", Some(&"unique ".repeat(2000)), Some("read_file")),
+            msg("tool", Some(&page), Some("read_file")), msg("assistant", Some("again"), None),
+            msg("tool", Some(&page), Some("read_file"))];
+        for _ in 0..6 { wire.push(msg("assistant", Some("ok"), None)); }
+        assert_eq!(fit_wire_to_context(&mut wire, &[], 32768, None), 1);
+        assert!(wire[3].content.as_deref().unwrap().contains("returned again later"));
+        assert!(wire[2].content.as_deref().unwrap().starts_with("unique"));
+        assert_eq!(wire[5].content.as_deref(), Some(page.as_str()));
+    }
+
+    #[tokio::test]
+    async fn if_summarising_fails_the_chat_continues() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let chat = crate::run::new_conversation(long_chat());
+        let error = "{\"error\":\"model runner stopped\"}\n".to_string();
+        let (r, bodies) = summary_run(&chat, vec![error, crate::test_rig::ollama_text(BLUE)], &app).await;
+        assert_eq!(r.unwrap(), RunOutcome::Completed);
+        assert_eq!(bodies.len(), 2);
+        assert_fits(&bodies[1]);
+        let text = sent_text(&bodies[1]);
+        assert!(text.starts_with("SYSTEM-MARKER") && text.contains("LATEST:"));
+        assert!(text.contains("could not be summarised") && text.contains("hall-costs.xlsx"), "{text}");
+        assert_eq!(chat.lock().unwrap().last().unwrap().content.as_deref(), Some(BLUE));
+        // Nothing is kept, so the next message tries again.
+        assert!(chat.summary.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_while_summarising_ends_the_run() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let chat = crate::run::new_conversation(long_chat());
+        let (url, asked) = crate::test_rig::scripted_ollama_then_stall(vec![]).await;
+        let cancel = no_cancel();
+        let run = crate::run::RunContext::new(chat.clone(), cancel.clone());
+        let mcp = tokio::sync::Mutex::new(HashMap::new());
+        let backend = Backend::ollama(url);
+        let go = agent_loop(
+            AgentSetup { options: Some(ChatOptions { num_ctx: Some(SMALL_CTX), ..Default::default() }),
+                ..AgentSetup::basic(&backend, "m", "sys", &mcp) },
+            &run, crate::run::RunMode::Chat, app.handle());
+        let (r, _) = tokio::join!(go, async {
+            while asked.load(std::sync::atomic::Ordering::SeqCst) == 0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(r.unwrap(), RunOutcome::Cancelled);
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(chat.summary.lock().unwrap().is_none());
     }
 
     #[tokio::test]

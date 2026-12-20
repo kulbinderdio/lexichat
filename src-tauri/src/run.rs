@@ -13,10 +13,31 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard, Weak};
 use crate::ollama::{ArtifactPayload, ToolUiPayload, WireMessage};
 
 /// A conversation's history, shared by the chat and the run writing to it.
-pub type Conversation = Arc<Mutex<Vec<WireMessage>>>;
+pub type Conversation = Arc<History>;
+
+/// The messages, and beside them the summary sent in place of the oldest (harness item 26). The
+/// messages are never shortened. Locks like the plain list of messages it mostly is.
+pub struct History {
+    messages: Mutex<Vec<WireMessage>>,
+    pub summary: Mutex<Option<crate::compaction::Summary>>,
+}
+
+impl std::ops::Deref for History {
+    type Target = Mutex<Vec<WireMessage>>;
+    fn deref(&self) -> &Self::Target { &self.messages }
+}
+
+impl History {
+    /// Drop message `len` and everything after it, and the summary if it covers any of that.
+    pub fn truncate(&self, len: usize) {
+        self.messages.lock().unwrap().truncate(len);
+        let mut summary = self.summary.lock().unwrap();
+        if summary.as_ref().is_some_and(|s| s.upto >= len) { *summary = None; }
+    }
+}
 
 pub fn new_conversation(messages: Vec<WireMessage>) -> Conversation {
-    Arc::new(Mutex::new(messages))
+    Arc::new(History { messages: Mutex::new(messages), summary: Mutex::new(None) })
 }
 
 /// What a tool call left for the chat to show with its result. Taken by the agent loop for the
@@ -63,6 +84,11 @@ pub struct RunContext {
     /// Notes a job's model asked to keep for its next run; saved only if this one succeeds
     /// (`job_memory`).
     pub job_notes: Mutex<Option<String>>,
+    /// Where the request this run is working on sits in the conversation.
+    pub task: std::sync::atomic::AtomicUsize,
+    /// Used in place of the conversation's summary when making one failed. For this run only:
+    /// the next message tries again.
+    pub stopgap: Mutex<Option<crate::compaction::Summary>>,
     /// The run's record on disk (harness item 20); off unless the caller turns it on.
     pub journal: crate::journal::Journal,
 }
@@ -80,6 +106,8 @@ impl RunContext {
             image_count: Mutex::new(0),
             code: Mutex::new(CodeAccess::default()),
             job_notes: Mutex::new(None),
+            task: Default::default(),
+            stopgap: Mutex::new(None),
             journal: Default::default(),
         })
     }
@@ -152,5 +180,23 @@ impl RunMode {
             RunMode::Chat => crate::policy::Asker::User,
             RunMode::Job(grants) => crate::policy::Asker::Job(grants.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Harness item 26: editing an old message must not leave a summary of what was cut away.
+    #[test]
+    fn cutting_a_chat_back_drops_a_summary_of_the_lost_part() {
+        let m = WireMessage { role: "user".into(), content: Some("x".into()), tool_calls: None, tool_call_id: None, name: None, images: None };
+        let chat = new_conversation(vec![m; 10]);
+        let s = crate::compaction::Summary { upto: 6, text: "s".into(), files: vec![] };
+        *chat.summary.lock().unwrap() = Some(s.clone());
+        chat.truncate(8);
+        assert_eq!(*chat.summary.lock().unwrap(), Some(s));
+        chat.truncate(4);
+        assert_eq!((chat.lock().unwrap().len(), chat.summary.lock().unwrap().clone()), (4, None));
     }
 }

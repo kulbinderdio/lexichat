@@ -78,6 +78,21 @@ interface ChatMessage {
   toolErrorKind?: string;    // why: tool_error, refused, network, http_error, …
   wireBase?: number;         // backend wire length just before this user message — the truncation
                              // anchor for edit/regenerate (user messages only)
+  summary?: { upto: number; text: string }; // "earlier messages were summarised" notice: what the
+                             // model is sent in place of the first `upto` messages of the wire
+}
+
+/** Mark where older messages started being sent as a summary (harness item 26). The backend repeats
+ *  the event on each message, so a marker lost to an edit comes back; one already shown stays put. */
+export function withSummaryMarker(msgs: ChatMessage[], s: { upto: number; text?: string; failed: boolean }): ChatMessage[] {
+  if (!s.failed && msgs.some(m => m.summary?.upto === s.upto)) return msgs;
+  const marker: ChatMessage = s.failed
+    ? { id: uid(), role: "notice", text: "This chat is too long for the model's context and its earlier messages couldn't be summarised, so this reply was written without them. They are still saved here." }
+    : { id: uid(), role: "notice", text: "Earlier messages were summarised to fit the model's context. They are still saved here.",
+        summary: { upto: s.upto, text: s.text ?? "" } };
+  // Above the reply being written, not in the middle of it.
+  const last = msgs[msgs.length - 1];
+  return last?.role === "assistant" && last.streaming ? [...msgs.slice(0, -1), marker, last] : [...msgs, marker];
 }
 
 // A conversation autosaved mid-stream (e.g. the app was interrupted, or Stop landed between saves)
@@ -2563,6 +2578,11 @@ export default function App() {
       });
     }).then(u => cleanup.push(u));
 
+    listen<{ upto: number; text?: string; failed: boolean }>("agent-summary", e => {
+      if (!streamActive()) return;
+      setMessages(prev => withSummaryMarker(prev, e.payload));
+    }).then(u => cleanup.push(u));
+
     listen<{ step: number; total: number; eta_secs: number }>("image-progress", e => {
       if (!streamActive()) return;
       const prog = { step: e.payload.step, total: e.payload.total, etaSecs: e.payload.eta_secs };
@@ -3508,7 +3528,12 @@ export default function App() {
               else if (msg.role === "error")       el = <div className="msg-error">⚠ {msg.text}</div>;
               else if (msg.role === "notice")      el = (
                 <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, opacity: 0.75, fontStyle: "italic", padding: "4px 8px" }}>
-                  <span>ℹ {msg.text}</span>
+                  {msg.summary ? (
+                    <details>
+                      <summary style={{ cursor: "pointer" }}>{msg.text}</summary>
+                      <div style={{ whiteSpace: "pre-wrap", fontStyle: "normal", padding: "8px 0 0 14px", maxWidth: 760 }}>{msg.summary.text}</div>
+                    </details>
+                  ) : <span>ℹ {msg.text}</span>}
                   {msg.savePrompt && (
                     <button className="copy-btn" style={{ fontStyle: "normal" }} onClick={() => saveOutputFiles(msg.id)}>💾 Save…</button>
                   )}

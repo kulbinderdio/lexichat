@@ -6,6 +6,7 @@ mod sparql;
 mod mcp;
 mod jobs;
 mod job_designer;
+mod compaction;
 mod job_memory;
 mod history;
 mod wiki;
@@ -483,6 +484,7 @@ fn save_active_conversation(
     };
     let conv = history::Conversation {
         meta: meta.clone(), wire, display: args.display, attachments: args.attachments,
+        summary: state.chat().summary.lock().unwrap().clone(),
     };
     history::save_one(&conv).map_err(|e| e.to_string())?;
     *active = Some(id);
@@ -576,6 +578,7 @@ fn load_conversation(
     state.chat_tainted.store(tainted, std::sync::atomic::Ordering::SeqCst);
     let (attachments, missing_attachments) = history::split_attachments(&conv.attachments);
     state.replace_chat(conv.wire);
+    *state.chat().summary.lock().unwrap() = conv.summary;
     *state.active_conversation_id.lock().unwrap() = Some(args.id);
     Ok(LoadedConversation { display: conv.display, attachments, missing_attachments })
 }
@@ -598,8 +601,7 @@ pub struct TruncateArgs { pub len: usize }
 #[tauri::command]
 fn truncate_conversation(args: TruncateArgs, state: State<'_, AppState>) -> Result<(), String> {
     let chat = state.chat();
-    let mut conv = chat.lock().unwrap();
-    if args.len <= conv.len() { conv.truncate(args.len); }
+    if args.len <= chat.lock().unwrap().len() { chat.truncate(args.len); }
     Ok(())
 }
 
