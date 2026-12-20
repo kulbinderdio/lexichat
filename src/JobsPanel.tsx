@@ -202,7 +202,7 @@ export function JobPermissions({ job, set, usesPython, options }: {
   const note = { display: "block", fontSize: 10, color: "var(--text-tertiary)" } as const;
   // `.field label` is a heading style (small capitals); these are sentences and exact tool names.
   const row = { display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, cursor: "pointer",
-    textTransform: "none", letterSpacing: "normal", fontWeight: 400, color: "var(--text-primary)" } as const;
+    textTransform: "none", letterSpacing: "normal", fontWeight: 400, color: "var(--text)" } as const;
   const box = { accentColor: "var(--purple)", marginTop: 2 } as const;
   return (
     <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px", marginTop: 4, display: "flex", flexDirection: "column", gap: 8 }}>
