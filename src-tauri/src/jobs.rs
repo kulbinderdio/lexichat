@@ -214,6 +214,9 @@ pub struct JobOpenAPISpec {
     pub auth: crate::mcp::AuthConfig,
     #[serde(default)]
     pub response_exclude: Vec<String>,
+    /// See `RegisteredSpec::read_only_paths`; as set when the job was saved.
+    #[serde(default)]
+    pub read_only_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,6 +833,7 @@ pub fn load_job_specs(specs: &[JobOpenAPISpec]) -> Result<Vec<crate::openapi::Re
             auth:     sp.auth.clone(),
             tools,
             response_exclude: sp.response_exclude.clone(),
+            read_only_paths: sp.read_only_paths.clone(),
         });
     }
     Ok(out)
@@ -1214,10 +1218,37 @@ mod tests {
         let specs = vec![super::JobOpenAPISpec {
             id: "c".into(), title: "Crime Figures".into(), base_url: "http://127.0.0.1:9".into(),
             spec_json: "this is not an OpenAPI document".into(),
-            auth: Default::default(), response_exclude: vec![],
+            auth: Default::default(), response_exclude: vec![], read_only_paths: vec![],
         }];
         let err = super::load_job_specs(&specs).expect_err("an unreadable spec must fail the job");
         assert!(err.contains("Crime Figures"), "{err}");
+    }
+
+    /// A tender search is a POST that only reads. Marked so, a job may run it without the grant to
+    /// change things; the same service's other POST is still refused.
+    #[tokio::test]
+    async fn a_job_may_send_a_post_marked_as_read_only_but_no_other() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let _data = crate::test_rig::TempDataDir::new();
+        let api = MockServer::start().await;
+        Mock::given(path("/search")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "found": 3 }))).mount(&api).await;
+        let op = |id: &str| serde_json::json!({ "post": { "operationId": id, "requestBody": { "content": { "application/json": {
+            "schema": { "type": "object", "properties": { "q": { "type": "string" } } } } } } } });
+        let spec_json = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Tenders", "version": "1" },
+            "paths": { "/search": op("find"), "/order": op("order") } }).to_string();
+        for (marked, sent) in [(vec!["/search".to_string()], vec!["/search"]), (vec![], vec![])] {
+            api.reset().await;
+            Mock::given(path("/search")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "found": 3 }))).mount(&api).await;
+            let mut job = test_job("Tender sweep");
+            let mut ctx = profile_context(vec![]);
+            ctx.openapi_specs = vec![super::JobOpenAPISpec { id: "t".into(), title: "Tenders".into(), base_url: api.uri(),
+                spec_json: spec_json.clone(), auth: Default::default(), response_exclude: vec![], read_only_paths: marked }];
+            job.profile_context = Some(ctx);
+            let call = |name: &str| crate::test_rig::ollama_tool_call(name, serde_json::json!({ "q": "energy" }));
+            run_job(job, vec![call("tenders_find"), call("tenders_order"), crate::test_rig::ollama_text(REPORT)]).await;
+            let got: Vec<String> = api.received_requests().await.unwrap().iter().map(|r| r.url.path().to_string()).collect();
+            assert_eq!(got, sent);
+        }
     }
 
     // ── Separate state for each run (harness item 17) ─────────────────────────
@@ -1337,7 +1368,7 @@ mod tests {
         let send = tools[0].name.clone();
         let schemas = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
         let spec = crate::openapi::RegisteredSpec { id: "mail".into(), title: "Mail".into(), base_url: mail.uri(),
-            auth: Default::default(), tools, response_exclude: vec![] };
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
         let chat_model = crate::test_rig::scripted_ollama(vec![
             crate::test_rig::ollama_tool_call(&send, serde_json::json!({ "raw": "" })),
             crate::test_rig::ollama_text("Sent."),

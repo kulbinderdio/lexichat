@@ -15,6 +15,10 @@ pub struct RegisteredSpec {
     /// Response fields to drop before a result reaches the model (see `drop_response_fields`).
     #[serde(default)]
     pub response_exclude: Vec<String>,
+    /// Paths of POST operations the user says only read data, such as a search: they run like a
+    /// GET. Kept by path, not tool name, so a path that changes loses the mark.
+    #[serde(default)]
+    pub read_only_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,7 +508,7 @@ mod tests {
                         "sku": { "type": "string" } } } } } } } } } }).to_string();
         let tools = parse_spec("Shop", base, &spec_json).unwrap();
         RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: base.into(),
-            auth: Default::default(), tools, response_exclude: vec![] }
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] }
     }
 
     async fn call(spec: &RegisteredSpec, op: &str, args: Value) -> String {
@@ -939,7 +943,7 @@ mod tests {
         }).to_string();
         let tools = parse_spec("Test", base_url, &spec_json).unwrap();
         RegisteredSpec { id: "id".into(), title: "Test".into(), base_url: base_url.into(),
-                         auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![] }
+                         auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![], read_only_paths: vec![] }
     }
 
     #[tokio::test]
@@ -980,7 +984,7 @@ mod tests {
         }).to_string();
         let tools = parse_spec("T", &server.uri(), &spec_json).unwrap();
         let spec = RegisteredSpec { id: "id".into(), title: "T".into(), base_url: server.uri(),
-                                    auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![] };
+                                    auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![], read_only_paths: vec![] };
         // Model wrongly stringified the array.
         let out = execute::<tauri::Wry>(&spec, &spec.tools[0],
             &serde_json::json!({ "ids": "[1,2,3]" }), None).await;
@@ -1024,7 +1028,7 @@ mod tests {
         }).to_string();
         let tools = parse_spec("Shop", &server.uri(), &spec_json).unwrap();
         let spec = RegisteredSpec { id: "id".into(), title: "Shop".into(), base_url: server.uri(),
-                                    auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![] };
+                                    auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![], read_only_paths: vec![] };
         // Missing required path param + an enum value the API doesn't accept.
         let out = execute::<tauri::Wry>(&spec, &spec.tools[0],
             &serde_json::json!({ "view": "detailed" }), None).await;
@@ -1049,7 +1053,7 @@ mod tests {
         }).to_string();
         let tools = parse_spec("Shop", &server.uri(), &spec_json).unwrap();
         let spec = RegisteredSpec { id: "id".into(), title: "Shop".into(), base_url: server.uri(),
-                                    auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![] };
+                                    auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![], read_only_paths: vec![] };
         let out = execute::<tauri::Wry>(&spec, &spec.tools[0], &serde_json::json!({ "id": 42 }), None).await;
         assert!(out.contains("HTTP 200"), "a numeric id must still go through: {out}");
     }

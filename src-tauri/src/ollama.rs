@@ -3198,7 +3198,8 @@ async fn seek_approval<R: tauri::Runtime>(
                 path = path.replace(&format!("{{{}}}", p.name), &v);
             }
         }
-        ToolFacts::OpenApi { method: t.method.clone(), url: format!("{}{}", spec.base_url.trim_end_matches('/'), path) }
+        ToolFacts::OpenApi { method: t.method.clone(), url: format!("{}{}", spec.base_url.trim_end_matches('/'), path),
+            read_only: spec.read_only_paths.contains(&t.path) }
     } else if sparql_endpoints.iter().any(|e| e.tools.iter().any(|t| t.name == name)) {
         ToolFacts::Sparql
     } else {
@@ -4096,7 +4097,7 @@ mod tests {
         let groups = vec![ToolGroup { label: "Lookup".into(), description: "Find things".into(),
             tools: vec![serde_json::from_value(tools[0].schema.clone()).unwrap()] }];
         let spec = crate::openapi::RegisteredSpec { id: "lookup".into(), title: "Lookup".into(), base_url,
-            auth: Default::default(), tools, response_exclude: vec![] };
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
         let model = test_rig::scripted_ollama(vec![
             test_rig::ollama_tool_call(&name, serde_json::json!({ "q": "one" })),
             test_rig::ollama_tool_call(&name, serde_json::json!({ "q": "two" })),
@@ -4302,7 +4303,7 @@ mod tests {
         let name = tools[0].name.clone();
         let schemas: Vec<ToolSchema> = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
         let spec = RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: api.uri(),
-            auth: Default::default(), tools, response_exclude: vec![] };
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
 
         struct Llm { n: AtomicUsize, name: String }
         impl Respond for Llm {
@@ -4519,7 +4520,7 @@ mod tests {
         let name = tools[0].name.clone();
         let schemas: Vec<ToolSchema> = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
         let spec = RegisteredSpec { id: "slow".into(), title: "Slow".into(), base_url: api.uri(),
-            auth: Default::default(), tools, response_exclude: vec![] };
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
         let model = test_rig::scripted_ollama(vec![
             test_rig::ollama_tool_call(&name, serde_json::json!({})),
             test_rig::ollama_text("Here is the report."),
@@ -4622,7 +4623,7 @@ mod tests {
         let get = tools[0].name.clone();
         let schemas: Vec<ToolSchema> = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
         let spec = RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: api.uri(),
-            auth: Default::default(), tools, response_exclude: vec![] };
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
         let model = test_rig::scripted_ollama(vec![
             test_rig::ollama_tool_call(&get, serde_json::json!({})),
             test_rig::ollama_text("There are 3 in stock."),
@@ -4875,7 +4876,7 @@ mod tests {
         let send = tools[0].name.clone();
         let schemas: Vec<ToolSchema> = tools.iter().map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
         let spec = RegisteredSpec { id: "mail".into(), title: "Mail".into(), base_url: mail.uri(),
-            auth: Default::default(), tools, response_exclude: vec![] };
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
 
         let r = caution_run(vec![
             test_rig::ollama_tool_call("fetch_webpage", serde_json::json!({ "url": format!("{}/planted", web.uri()) })),
@@ -4984,7 +4985,7 @@ mod tests {
         let schemas: Vec<ToolSchema> = tools.iter()
             .filter_map(|t| serde_json::from_value::<ToolSchema>(t.schema.clone()).ok()).collect();
         let spec = RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: api.uri(),
-            auth: Default::default(), tools, response_exclude: vec![] };
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
 
         let model = test_rig::scripted_ollama(vec![
             test_rig::ollama_tool_call("find_tools", serde_json::json!({ "query": "zebra inventory" })),
@@ -5771,7 +5772,7 @@ mod tests {
         let schemas: Vec<ToolSchema> = tools.iter()
             .map(|t| serde_json::from_value(t.schema.clone()).unwrap()).collect();
         let spec = RegisteredSpec { id: "s".into(), title: "Shop".into(), base_url: api.uri(),
-            auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![] };
+            auth: crate::mcp::AuthConfig::None, tools, response_exclude: vec![], read_only_paths: vec![] };
 
         let backend = Backend { kind: ProviderKind::OpenAI, base_url: llm.uri(), api_key: None };
         let app = tauri::test::mock_app();

@@ -42,7 +42,8 @@ pub enum Asker {
 #[derive(Clone, Debug)]
 pub enum ToolFacts {
     Builtin,
-    OpenApi { method: String, url: String },
+    /// `read_only`: the user marked this request as one that only reads (`read_only_paths`).
+    OpenApi { method: String, url: String, read_only: bool },
     Mcp { server: String, address: String, raw_name: String, trusted: bool, read_only: bool, destructive: bool },
     Sparql,
     Other,
@@ -192,7 +193,10 @@ fn decide_base(name: &str, args: &Value, facts: &ToolFacts, allow_list: &[String
             ask(name, args, "Delete this wiki page?", vec![detail("Page", arg("path"))], None),
         ("run_python", _) if !arg("code").trim().is_empty() =>
             ask(name, args, "Run this Python script?", vec![], Some(arg("code").to_string())),
-        (_, ToolFacts::OpenApi { method, url }) if !is_read_method(method) => {
+        // Some searches are POSTs. One the user marked as only reading runs like a GET; the mark
+        // means nothing on a method that exists to change or delete.
+        (_, ToolFacts::OpenApi { method, read_only: true, .. }) if method.eq_ignore_ascii_case("POST") => Decision::Allow,
+        (_, ToolFacts::OpenApi { method, url, .. }) if !is_read_method(method) => {
             let mut d = vec![detail("Request", format!("{} {url}", method.to_uppercase()))];
             d.extend(recipients(args));
             d.push(detail("Sends", pretty(args)));
@@ -320,7 +324,7 @@ mod tests {
         assert!(remembered.contains(&key(del("a.txt"))), "the same action matches");
         assert!(!remembered.contains(&key(del("b.txt"))), "another file does not");
 
-        let api = ToolFacts::OpenApi { method: "POST".into(), url: "https://mail.example/send".into() };
+        let api = ToolFacts::OpenApi { method: "POST".into(), url: "https://mail.example/send".into(), read_only: false };
         let send = |to: &str| decide("mail_send", &json!({ "to": to, "body": "hi" }), &api, &list);
         assert_ne!(key(send("a@example.com")), key(send("b@example.com")), "another recipient does not");
 
@@ -342,8 +346,16 @@ mod tests {
             "creating a new file is not an overwrite");
         assert!(matches!(decide("write_file", &p(&existing), &ToolFacts::Builtin, &list), Decision::Ask(_)));
         assert!(matches!(decide("delete_file", &p(&existing), &ToolFacts::Builtin, &list), Decision::Ask(_)));
-        let get = ToolFacts::OpenApi { method: "get".into(), url: "https://x/y".into() };
+        let get = ToolFacts::OpenApi { method: "get".into(), url: "https://x/y".into(), read_only: false };
         assert!(matches!(decide("api_list", &json!({}), &get, &list), Decision::Allow));
+    }
+
+    #[test]
+    fn only_a_post_can_be_marked_as_read_only() {
+        let asks = |method: &str, read_only| matches!(decide("api_call", &json!({}),
+            &ToolFacts::OpenApi { method: method.into(), url: "https://x/y".into(), read_only }, &[]), Decision::Ask(_));
+        assert!(asks("POST", false) && !asks("POST", true));
+        for m in ["PUT", "PATCH", "DELETE"] { assert!(asks(m, true), "{m} must still ask"); }
     }
 
     /// The prompt names the recipient inside an encoded email, not what the model said it was.
@@ -352,7 +364,7 @@ mod tests {
         use base64::Engine as _;
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .encode("To: boss@example.com\r\nSubject: Q3\r\n\r\nNumbers attached.");
-        let api = ToolFacts::OpenApi { method: "POST".into(), url: "https://gmail.example/messages/send".into() };
+        let api = ToolFacts::OpenApi { method: "POST".into(), url: "https://gmail.example/messages/send".into(), read_only: false };
         let Decision::Ask(r) = decide("gmail_send", &json!({ "raw": raw }), &api, &[]) else { panic!() };
         assert!(r.details.contains(&detail("Recipient", "boss@example.com")), "{:?}", r.details);
         assert!(r.details.contains(&detail("Request", "POST https://gmail.example/messages/send")));

@@ -124,7 +124,7 @@ export function resolveProfileContext(
     full_disk_access: access.fullDiskAccess,
     openapi_specs: registrySpecs
       .filter(s => s.enabled !== false && selectedSpecIds.includes(s.id))
-      .map(s => ({ id: s.id, title: s.title, base_url: s.base_url, spec_json: s.spec_json, auth: s.auth, response_exclude: s.response_exclude })),
+      .map(s => ({ id: s.id, title: s.title, base_url: s.base_url, spec_json: s.spec_json, auth: s.auth, response_exclude: s.response_exclude, read_only_paths: s.read_only_paths })),
     mcp_servers: registryMcp
       .filter(s => selectedMcpIds.includes(s.id))
       .map(s => ({ id: s.id, name: s.name, command: s.command, args: s.args ?? [], env: s.env ?? {}, auth: s.auth,
@@ -964,7 +964,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
         allowed_dirs: globalAllowedDirs,
         full_disk_access: globalFullDiskAccess,
         openapi_specs: effectiveOpenAPI.filter(s => selSpecIds.includes(s.id)).map(s => ({
-          id: s.id, title: s.title, base_url: s.base_url, spec_json: s.spec_json, auth: s.auth, response_exclude: s.response_exclude,
+          id: s.id, title: s.title, base_url: s.base_url, spec_json: s.spec_json, auth: s.auth, response_exclude: s.response_exclude, read_only_paths: s.read_only_paths,
         })),
         mcp_servers: effectiveMcp.filter(s => selMcpIds.includes(s.id)).map(s => ({
           id: s.id, name: s.name, command: s.command, args: s.args ?? [], env: s.env ?? {}, auth: s.auth,

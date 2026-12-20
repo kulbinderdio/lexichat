@@ -15,6 +15,7 @@ export interface JobOpenAPISpec {
   spec_json: string;
   auth?: import("./AdminPanel").AuthConfig;
   response_exclude?: string[];
+  read_only_paths?: string[];
 }
 
 export interface JobMCPServer {

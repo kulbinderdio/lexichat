@@ -1921,6 +1921,8 @@ pub struct RegisterSpecArgs {
     pub auth: AuthConfig,
     #[serde(default)]
     pub response_exclude: Vec<String>,
+    #[serde(default)]
+    pub read_only_paths: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -1966,6 +1968,7 @@ async fn register_openapi_spec(
         auth: args.auth,
         tools,
         response_exclude: args.response_exclude,
+        read_only_paths: args.read_only_paths,
     };
     state.openapi_specs.lock().unwrap().push(spec);
     Ok(info)
@@ -2399,6 +2402,8 @@ pub struct SyncOpenAPIInput {
     pub auth: AuthConfig,
     #[serde(default)]
     pub response_exclude: Vec<String>,
+    #[serde(default)]
+    pub read_only_paths: Vec<String>,
 }
 
 #[tauri::command]
@@ -2422,6 +2427,7 @@ async fn set_openapi_specs(
                 registered.push(openapi::RegisteredSpec {
                     id: input.id, title: input.title, base_url: input.base_url,
                     auth: input.auth, tools, response_exclude: input.response_exclude,
+                    read_only_paths: input.read_only_paths,
                 });
             }
             Err(_) => {} // skip malformed specs silently

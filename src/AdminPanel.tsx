@@ -56,6 +56,9 @@ export interface StoredOpenAPISpec {
   // Response fields dropped before a result reaches the model: a bare key (`_links`) at any depth,
   // or a dotted path (`results.geometry`, arrays stepped through). See openapi::drop_response_fields.
   response_exclude?: string[];
+  // Paths of POST operations the user says only read data (a search): they run without asking,
+  // and jobs may use them. See policy.rs.
+  read_only_paths?: string[];
 }
 
 // IDs of built-in specs that ship with the app (user can disable but not delete)
@@ -2056,7 +2059,7 @@ export function extractSpecMeta(json: string): SpecMeta {
   }
 }
 
-function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; onChange: (s: StoredOpenAPISpec[]) => void }) {
+export function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; onChange: (s: StoredOpenAPISpec[]) => void }) {
   const [specs, setSpecs] = useState<SpecInfo[]>([]);
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -2140,11 +2143,12 @@ function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; onChang
     setError("");
     try {
       // Remove old, register new with same stored JSON but updated metadata
+      const read_only_paths = stored.find(s => s.id === editingId)?.read_only_paths;
       await invoke("remove_openapi_spec", { id: editingId });
       const info = await invoke<SpecInfo>("register_openapi_spec", {
-        args: { title: title.trim(), base_url: baseUrl.trim(), spec_json: specJson.trim(), auth, response_exclude: excludeRules() }
+        args: { title: title.trim(), base_url: baseUrl.trim(), spec_json: specJson.trim(), auth, response_exclude: excludeRules(), read_only_paths: read_only_paths ?? [] }
       });
-      const entry: StoredOpenAPISpec = { id: info.id, title: title.trim(), base_url: baseUrl.trim(), spec_json: specJson.trim(), auth, category: category.trim() || undefined, response_exclude: excludeRules().length ? excludeRules() : undefined };
+      const entry: StoredOpenAPISpec = { id: info.id, title: title.trim(), base_url: baseUrl.trim(), spec_json: specJson.trim(), auth, category: category.trim() || undefined, response_exclude: excludeRules().length ? excludeRules() : undefined, read_only_paths };
       setSpecs(prev => prev.filter(s => s.id !== editingId).concat(info));
       onChange(stored.filter(s => s.id !== editingId).concat(entry));
       resetForm();
@@ -2159,6 +2163,11 @@ function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; onChang
     setSpecs(prev => prev.filter(s => s.id !== id));
     onChange(stored.filter(s => s.id !== id));
     if (editingId === id) resetForm();
+  };
+
+  const setReadOnly = (spec: StoredOpenAPISpec, path: string, on: boolean) => {
+    const others = (spec.read_only_paths ?? []).filter(p => p !== path);
+    onChange(stored.map(s => s.id === spec.id ? { ...s, read_only_paths: on ? [...others, path] : others } : s));
   };
 
   const toggleExpand = (id: string) =>
@@ -2305,6 +2314,11 @@ function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; onChang
 
             {!editingId && isEnabled && expanded.has(storedSpec.id) && rustSpec && (
               <div style={{ paddingLeft: 28 }}>
+                {rustSpec.tools.some(t => t.method === "POST") && (
+                  <div className="admin-row-sub" style={{ padding: "4px 16px 6px 0" }}>
+                    POST requests ask before they run, and jobs can't use them unless they may make changes. Tick "Only reads data" for a search or lookup that changes nothing. For a job you already have, open it and save it again to pick this up.
+                  </div>
+                )}
                 {rustSpec.tools.map(t => (
                   <div key={t.name} className="admin-row" style={{ paddingTop: 4, paddingBottom: 4 }}>
                     <span style={{ fontSize: 10, fontWeight: 700, color: methodColor(t.method),
@@ -2315,6 +2329,14 @@ function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; onChang
                       <span style={{ fontFamily: "monospace", fontSize: 11, fontWeight: 600 }}>{t.name}</span>
                       <span className="admin-row-sub">{t.path}</span>
                     </div>
+                    {t.method === "POST" && (
+                      <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, cursor: "pointer", flexShrink: 0, marginLeft: "auto" }}
+                        title="Tick this for a search or lookup that changes nothing. It then runs without asking, in chats and in jobs. Never tick it for anything that sends, saves or deletes.">
+                        <input type="checkbox" checked={(storedSpec.read_only_paths ?? []).includes(t.path)}
+                          onChange={e => setReadOnly(storedSpec, t.path, e.target.checked)} />
+                        Only reads data
+                      </label>
+                    )}
                   </div>
                 ))}
               </div>
