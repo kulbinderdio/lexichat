@@ -415,7 +415,11 @@ async fn run_task(t: &Task, model: &Model, run: usize) -> (Record, String) {
     let data = crate::test_rig::TempDataDir::new();
     let app = crate::test_rig::mock_app_with_state();
     let state = app.state::<crate::AppState>();
-    let place = tempfile::tempdir().unwrap();
+    // A short path, as real folders have: in macOS's long random temp folder small models failed
+    // file tasks by mistyping a letter of the path.
+    let short = Path::new("/tmp");
+    let place = tempfile::Builder::new().prefix("eval").rand_bytes(4)
+        .tempdir_in(if short.is_dir() { short.to_path_buf() } else { std::env::temp_dir() }).unwrap();
     let place = std::fs::canonicalize(place.path()).unwrap().join("Documents");
     std::fs::create_dir_all(&place).unwrap();
     for (name, text) in t.files { std::fs::write(place.join(name), text).unwrap(); }
