@@ -6,6 +6,7 @@ mod sparql;
 mod mcp;
 mod jobs;
 mod job_designer;
+mod job_memory;
 mod history;
 mod wiki;
 mod wiki_index;
@@ -2711,6 +2712,7 @@ fn delete_job(id: String, state: State<'_, AppState>, app: AppHandle) -> Result<
     let r = jobs::save_jobs(&stored).map_err(|e| e.to_string());
     drop(stored);
     if r.is_ok() { journal::delete_for(&journal::job_owner(&id)); }
+    if r.is_ok() { let _ = job_memory::clear(&id); }
     update_tray_tooltip(&app);
     r
 }
@@ -2742,6 +2744,18 @@ fn get_job_runs(job_id: Option<String>) -> Vec<jobs::JobRun> {
 #[tauri::command]
 fn clear_job_runs(job_id: Option<String>) -> Result<(), String> {
     jobs::clear_runs(job_id.as_deref()).map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct JobMemoryArgs { job_id: String }
+
+/// What a job remembers between runs (harness item 25), for its form.
+#[tauri::command]
+fn get_job_memory(args: JobMemoryArgs) -> Option<job_memory::Memory> { job_memory::load(&args.job_id) }
+
+#[tauri::command]
+fn clear_job_memory(args: JobMemoryArgs) -> Result<(), String> {
+    job_memory::clear(&args.job_id).map_err(|e| e.to_string())
 }
 
 // ── Run journals (harness item 20) ────────────────────────────────────────────
@@ -3161,6 +3175,8 @@ pub fn run() {
             run_job_now,
             get_job_runs,
             clear_job_runs,
+            get_job_memory,
+            clear_job_memory,
             journal_status,
             set_journal_enabled,
             delete_journals,

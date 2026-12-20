@@ -270,6 +270,7 @@ fn assemble(spec: DraftSpec, args: &DraftJobArgs) -> Result<DraftedJob, String> 
         allow_changes: false,
         allowed_actions: vec![],
         num_ctx: None,
+        remember: false,
         model_limits: None, // set when the job is saved from its form
         finish_conditions,
     };

@@ -2972,6 +2972,18 @@ async fn run_loop<R: tauri::Runtime>(
                 refuse(Refusal { note: result, shown: Shown::CallAndResult }, By::Meta);
                 continue;
             }
+            // A job's notes for its next run: held here until the job is known to have succeeded.
+            if name == crate::job_memory::TOOL {
+                let note = match crate::job_memory::check(args) {
+                    Ok(notes) => {
+                        *run.job_notes.lock().unwrap() = Some(notes);
+                        "Noted. These will be kept for the next run if this one succeeds. Now write your final report.".to_string()
+                    }
+                    Err(why) => why,
+                };
+                refuse(Refusal { note, shown: Shown::CallAndResult }, By::Meta);
+                continue;
+            }
 
             if let Some(r) = guards.check(GUARDS_AFTER_META_TOOLS, name, args) { refuse(r, By::Guard); continue; }
 
@@ -5055,7 +5067,7 @@ mod tests {
             prompt: "p".into(), model: "m".into(), system_prompt: None, enabled_builtin_tools: vec![],
             output_file: None, created_at: chrono::Utc::now(), last_run_at: None, profile_id: None,
             profile_name: None, profile_context: None, steps: vec![], catch_up: true,
-            allow_code_exec: false, allow_changes: false, allowed_actions: vec![], num_ctx: None, finish_conditions: vec![], model_limits: None,
+            allow_code_exec: false, allow_changes: false, allowed_actions: vec![], num_ctx: None, finish_conditions: vec![], model_limits: None, remember: false,
         };
         let run = crate::jobs::run_scheduled_job(app.handle(), job).await;
         match &run.outcome {

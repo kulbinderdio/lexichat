@@ -12,7 +12,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ScheduledJob, JobRun, JobSchedule, TraceStep, JobStep } from "./jobTypes";
-import { describeOutcome, OUTCOME_COLOURS, jobContextSize, type AllowedAction, type FinishCondition } from "./jobTypes";
+import { describeOutcome, OUTCOME_COLOURS, jobContextSize, type AllowedAction, type FinishCondition, type JobMemoryNotes } from "./jobTypes";
 import { dayKey, keyToDate, prevOccurrence, expectedDays, cellState,
          type CellState } from "./runCalendar";
 
@@ -182,7 +182,55 @@ function blankJob(profile: Profile | null = null): ScheduledJob {
     allow_changes: false,
     allowed_actions: [],
     finish_conditions: [],
+    remember: false,
   };
+}
+
+/** Whether a job remembers between runs, what it holds now, and a way to clear it (harness item 25). */
+export function JobMemory({ job, set }: { job: ScheduledJob; set: (patch: Partial<ScheduledJob>) => void }) {
+  const [notes, setNotes] = useState<JobMemoryNotes | null>(null);
+  const [problem, setProblem] = useState("");
+  useEffect(() => {
+    let open = true;
+    invoke<JobMemoryNotes | null>("get_job_memory", { args: { job_id: job.id } })
+      .then(n => { if (open) setNotes(n); }).catch(() => {});
+    return () => { open = false; };
+  }, [job.id]);
+  const clear = async () => {
+    try {
+      await invoke("clear_job_memory", { args: { job_id: job.id } });
+      setNotes(null);
+      setProblem("");
+    } catch (e) { setProblem(String(e)); }
+  };
+  const note = { display: "block", fontSize: 10, color: "var(--text-tertiary)" } as const;
+  return (
+    <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px", marginTop: 4, display: "flex", flexDirection: "column", gap: 8 }}>
+      <label style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, cursor: "pointer",
+        textTransform: "none", letterSpacing: "normal", fontWeight: 400, color: "var(--text)" }}>
+        <input type="checkbox" checked={job.remember === true} style={{ accentColor: "var(--purple)", marginTop: 2 }}
+          onChange={e => set({ remember: e.target.checked })} />
+        <span>
+          Remember between runs
+          <span style={note}>
+            Each run is told when the last one ran and how it ended, and can leave short notes for the next,
+            so a daily job can report only what is new. A run that fails leaves the old notes as they were.
+          </span>
+        </span>
+      </label>
+      {notes && (
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12 }}>
+            <span style={{ flex: 1 }}>Notes saved {relativeTime(notes.saved_at)}</span>
+            <button type="button" className="btn" style={{ fontSize: 11, padding: "3px 8px" }} onClick={clear}>Clear memory</button>
+          </div>
+          <div style={{ marginTop: 6, maxHeight: 140, overflowY: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere",
+            fontSize: 11, color: "var(--text-secondary)" }}>{notes.text}</div>
+        </div>
+      )}
+      {problem && <div style={{ color: "#f87171", fontSize: 11 }}>Could not clear the memory: {problem}</div>}
+    </div>
+  );
 }
 
 /** What a job may do that a chat would ask about first. A job can't ask, so it is settled here.
@@ -1272,7 +1320,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
             background: "var(--surface2)", border: "none", cursor: "pointer", textAlign: "left" }}>
           <span style={{ fontSize: 11, fontWeight: 600, color: "var(--text-secondary)" }}>Advanced</span>
           <span style={{ fontSize: 10, color: "var(--text-tertiary)", fontWeight: 400 }}>
-            Tools: {toolSummary}{job.output_file ? " · output file set" : ""}
+            Tools: {toolSummary}{job.output_file ? " · output file set" : ""}{job.remember ? " · remembers" : ""}
             {(job.finish_conditions?.length ?? 0) > 0 ? ` · ${job.finish_conditions!.length} finish check${job.finish_conditions!.length === 1 ? "" : "s"}` : ""}
           </span>
           <span style={{ marginLeft: "auto", fontSize: 10, opacity: 0.4 }}>{advancedOpen ? "▲" : "▼"}</span>
@@ -1365,6 +1413,11 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
                 usesPython={stepsToolNames ? stepsToolNames.includes("run_python") : job.enabled_builtin_tools.includes("run_python")}
                 options={toolOptions.filter(t => t.asks && (stepsToolNames ? stepsToolNames.includes(t.name)
                   : (t.category === "openapi" ? selSpecIds : selMcpIds).includes(t.sourceId!) && !disabledMcp.includes(t.name)))} />
+            </div>
+
+            <div className="field" style={{ margin: 0 }}>
+              <label>Memory</label>
+              <JobMemory job={job} set={set} />
             </div>
 
             {/* Output file */}

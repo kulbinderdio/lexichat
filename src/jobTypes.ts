@@ -87,7 +87,12 @@ export interface ScheduledJob {
   finish_conditions?: FinishCondition[];
   /** Limits set for the job's model in Admin → Models, as they were when it was saved (harness item 23). */
   model_limits?: ModelLimits | null;
+  /** Tell each run how the last one ended, and let it leave notes for the next (harness item 25). */
+  remember?: boolean;
 }
+
+/** A job's notes for its next run. Mirrors `job_memory::Memory`. */
+export interface JobMemoryNotes { saved_at: string; text: string }
 
 /** One action a job may take without asking. Mirrors `policy::Allowed`. */
 export type AllowedAction = { kind: "tool"; tool: string } | { kind: "overwrite"; path: string };

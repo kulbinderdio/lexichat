@@ -60,6 +60,9 @@ pub struct RunContext {
     /// Images generated this run, for stable file names.
     pub image_count: Mutex<u32>,
     pub code: Mutex<CodeAccess>,
+    /// Notes a job's model asked to keep for its next run; saved only if this one succeeds
+    /// (`job_memory`).
+    pub job_notes: Mutex<Option<String>>,
     /// The run's record on disk (harness item 20); off unless the caller turns it on.
     pub journal: crate::journal::Journal,
 }
@@ -76,6 +79,7 @@ impl RunContext {
             tokens: Mutex::new((0, 0)),
             image_count: Mutex::new(0),
             code: Mutex::new(CodeAccess::default()),
+            job_notes: Mutex::new(None),
             journal: Default::default(),
         })
     }

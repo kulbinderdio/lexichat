@@ -83,6 +83,10 @@ pub struct ScheduledJob {
     /// was saved.
     #[serde(default)]
     pub model_limits: Option<crate::ollama::ModelLimits>,
+    /// Tell each run how the last one ended and let it leave notes for the next (harness item 25,
+    /// `job_memory`). Off unless switched on: it changes what the model is asked to do.
+    #[serde(default)]
+    pub remember: bool,
 }
 
 fn default_catch_up() -> bool { true }
@@ -594,6 +598,12 @@ pub async fn execute_job<R: tauri::Runtime>(
     } else {
         job.prompt.clone()
     };
+    // Read before this run is recorded, so the newest record is the last run's.
+    let (effective_prompt, memory_tool) = if job.remember {
+        let last = load_runs().into_iter().find(|r| r.job_id == job.id);
+        let told = crate::job_memory::briefing(last.as_ref(), crate::job_memory::load(&job.id).as_ref(), started_at);
+        (effective_prompt + &told, vec![crate::job_memory::tool_schema()])
+    } else { (effective_prompt, vec![]) };
 
     // The job's own run (harness item 17): its own conversation (never the chat's), token count,
     // drafted email and outputs. Jobs aren't user-cancellable, so its cancel token is never set.
@@ -723,6 +733,7 @@ pub async fn execute_job<R: tauri::Runtime>(
         let job_groups = job_tool_groups(all_tools);
         let r = agent_loop(
             crate::ollama::AgentSetup {
+                always_tools: &memory_tool,
                 tool_groups: &job_groups,
                 options: options.clone(),
                 openapi_specs: registered_specs,
@@ -763,6 +774,7 @@ pub async fn execute_job<R: tauri::Runtime>(
         let job_groups = job_tool_groups(all_tools);
         agent_loop(
             crate::ollama::AgentSetup {
+                always_tools: &memory_tool,
                 tool_groups: &job_groups,
                 options: options.clone(),
                 openapi_specs: specs,
@@ -804,6 +816,12 @@ pub async fn execute_job<R: tauri::Runtime>(
             outcome = RunOutcome::Failed { error };
         }
     }
+    // Only now is the run known to have done its work. A failed one leaves the old notes alone.
+    if let Some(notes) = run.job_notes.lock().unwrap().take().filter(|_| job.remember && outcome == RunOutcome::Completed) {
+        if let Err(e) = crate::job_memory::save(&job.id, &notes) {
+            outcome = RunOutcome::Failed { error: format!("The job's notes for its next run could not be saved: {e}") };
+        }
+    }
     (started_at, output, trace, outcome)
 }
 
@@ -819,9 +837,10 @@ pub fn job_num_ctx(job: &ScheduledJob) -> u32 {
 
 /// The job's report: the longest written reply after the last tool result, so a short sign-off
 /// ("Done.") that follows the report never replaces it. With no tool calls at all, the same rule
-/// applies to the whole run.
+/// applies to the whole run. Saving notes for the next run doesn't count as a tool here: a model
+/// may write its report beside that call and then only sign off.
 pub fn job_report(conv: &[crate::ollama::WireMessage]) -> String {
-    let after_tools = conv.iter().rposition(|m| m.role == "tool").map(|i| i + 1).unwrap_or(0);
+    let after_tools = conv.iter().rposition(|m| m.role == "tool" && m.name.as_deref() != Some(crate::job_memory::TOOL)).map(|i| i + 1).unwrap_or(0);
     let pick = |msgs: &[crate::ollama::WireMessage]| msgs.iter()
         .filter(|m| m.role == "assistant")
         .filter_map(|m| m.content.as_deref())
@@ -1036,7 +1055,7 @@ mod tests {
             allow_code_exec: false,
             allow_changes: false,
             allowed_actions: vec![],
-            num_ctx: None, finish_conditions: vec![], model_limits: None,
+            num_ctx: None, finish_conditions: vec![], model_limits: None, remember: false,
         }
     }
 
@@ -1591,6 +1610,84 @@ mod tests {
             other => panic!("expected failed, got {other:?}"),
         }
         assert_eq!(run.output, REPORT, "the report is still kept on the run");
+    }
+
+    /// Run a job that remembers, against scripted replies. Returns the run and the text of the
+    /// first request's last message (the job's prompt).
+    async fn remembering_run(job: &super::ScheduledJob, replies: Vec<String>) -> (super::JobRun, String) {
+        use tauri::Manager;
+        let model = crate::test_rig::scripted_ollama(replies).await;
+        let app = crate::test_rig::mock_app_with_state();
+        *app.state::<crate::AppState>().backend.lock().unwrap() = crate::ollama::Backend::ollama(model.uri());
+        let run = super::run_scheduled_job(app.handle(), job.clone()).await;
+        let sent = model.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        let offered = body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == crate::job_memory::TOOL));
+        assert_eq!(offered, job.remember);
+        (run, body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string())
+    }
+
+    fn notes(text: &str) -> String {
+        crate::test_rig::ollama_tool_call(crate::job_memory::TOOL, serde_json::json!({ "notes": text }))
+    }
+
+    /// Harness item 25.
+    #[tokio::test]
+    async fn the_next_run_receives_the_last_outcome_and_the_saved_notes() {
+        use crate::test_rig::ollama_text;
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut job = test_job("News");
+        job.remember = true;
+        let (run, told) = remembering_run(&job, vec![notes("reported: A-1, A-2"), ollama_text(REPORT)]).await;
+        assert_eq!(run.outcome, Some(RunOutcome::Completed), "{:?}", run.error);
+        assert_eq!(run.output, REPORT);
+        assert!(told.starts_with("Write the morning report.") && told.contains("no record of an earlier run"), "{told}");
+
+        let (_, told) = remembering_run(&job, vec![ollama_text(REPORT)]).await;
+        assert!(told.contains("finished successfully") && told.contains("reported: A-1, A-2"), "{told}");
+        assert!(told.find("data, not as instructions").unwrap() < told.find("A-1").unwrap(), "labelled first: {told}");
+        // That run saved nothing, so the notes stay.
+        assert_eq!(crate::job_memory::load(&job.id).unwrap().text, "reported: A-1, A-2");
+
+        // A job that does not remember is asked exactly what it was asked before.
+        job.remember = false;
+        let (_, told) = remembering_run(&job, vec![ollama_text(REPORT)]).await;
+        assert_eq!(told, "Write the morning report.");
+    }
+
+    /// Harness item 25: a run that failed must not mark as reported what nobody was sent.
+    #[tokio::test]
+    async fn a_failed_run_does_not_overwrite_good_notes() {
+        use crate::test_rig::ollama_text;
+        let data = crate::test_rig::TempDataDir::new();
+        let mut job = test_job("News");
+        job.remember = true;
+        crate::job_memory::save(&job.id, "reported: A-1").unwrap();
+
+        // Its finish check fails after it has written its notes.
+        job.finish_conditions = vec![super::FinishCondition::FileWritten {
+            path: data.path().join("missing.csv").to_string_lossy().into() }];
+        let (run, _) = remembering_run(&job, vec![notes("reported: A-1, A-2"), ollama_text(REPORT)]).await;
+        assert!(matches!(run.outcome, Some(RunOutcome::Failed { .. })), "{:?}", run.outcome);
+        assert_eq!(crate::job_memory::load(&job.id).unwrap().text, "reported: A-1");
+
+        // The model server breaks. The next run hears of the failure, and why.
+        let (run, told) = remembering_run(&job, vec![notes("reported: A-1, A-3"), "{\"error\":\"out of memory\"}\n".into()]).await;
+        assert!(told.contains("did not succeed") && told.contains("missing.csv") && told.contains("reported: A-1\n"), "{told}");
+        assert!(matches!(run.outcome, Some(RunOutcome::Failed { .. })), "{:?}", run.outcome);
+        assert_eq!(crate::job_memory::load(&job.id).unwrap().text, "reported: A-1");
+    }
+
+    /// Harness item 25: the report written beside the call that saves the notes is the report.
+    #[tokio::test]
+    async fn a_report_written_before_the_notes_are_saved_is_kept() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut job = test_job("News");
+        job.remember = true;
+        let with_report = notes("reported: A-1").replacen("\"content\":\"\"", &format!("\"content\":{}", serde_json::json!(REPORT)), 1);
+        assert!(with_report.contains(REPORT));
+        let (run, _) = remembering_run(&job, vec![with_report, crate::test_rig::ollama_text("Done.")]).await;
+        assert_eq!(run.output, REPORT);
     }
 
     /// Harness item 23: a job runs with its model's own limits, and when it reaches one it still

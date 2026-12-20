@@ -102,7 +102,7 @@ pub fn reads_untrusted(name: &str, facts: &ToolFacts) -> bool {
 /// The same question for a tool result found in a saved chat (no registries to ask): anything
 /// that is not one of LexiChat's own local tools counts as outside text.
 pub fn untrusted_result_name(name: &str) -> bool {
-    let local = matches!(name, "find_tools" | "use_skill")
+    let local = matches!(name, "find_tools" | "use_skill" | crate::job_memory::TOOL)
         || registry::find(name).is_some_and(|t| t.risk != Risk::Web);
     !local
 }
