@@ -10,7 +10,7 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -26,9 +26,12 @@ const day = iso => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-GB", { da
 
 // ── The data ─────────────────────────────────────────────────────────────────────────────────────
 
+// When a suite ran. `started` is the run's folder stamp (to the second); older suites have only a day.
+const when = suite => suite.started ?? suite.date;
+
 /** One entry per model, from its newest suite, best first. `suites`: [{ folder, suite, results }]. */
 export function collect(suites, names = {}) {
-  const newest = [...suites].sort((a, b) => (a.suite.date + a.folder).localeCompare(b.suite.date + b.folder));
+  const newest = [...suites].sort((a, b) => (when(a.suite) + a.folder).localeCompare(when(b.suite) + b.folder));
   const tasks = newest.at(-1).results.tasks;
   const same = r => JSON.stringify(r.tasks.map(t => [t.id, t.prompt, t.num_ctx])) === JSON.stringify(tasks.map(t => [t.id, t.prompt, t.num_ctx]));
   const found = new Map();
@@ -207,7 +210,7 @@ npm run eval -- --models ${esc(name)} --runs 10</pre>
         <p class="text-sm text-slate-600 mb-4">No model needed. Download our saved runs, unpack them in the lexichat folder and score them again.</p>
         <pre class="bg-slate-900 text-slate-100 rounded-xl p-4 text-xs leading-relaxed">tar xzf ${esc(folders[0])}.tar.gz
 npm run eval -- --rescore ${esc(folders[0])}</pre>
-        <p class="text-sm mt-4 flex flex-wrap gap-x-5 gap-y-1">${folders.map(f => `<a class="text-accent-dark font-semibold hover:underline" href="${up}models/results/${f}/${f}.tar.gz">Saved runs ${f.slice(0, 10)}</a><a class="text-accent-dark font-semibold hover:underline" href="${up}models/results/${f}/results.json">Results as JSON</a>`).join("")}</p>
+        <p class="text-sm mt-4 flex flex-wrap gap-x-5 gap-y-1">${folders.map(f => `<a class="text-accent-dark font-semibold hover:underline" href="${up}models/results/${f}/${f}.tar.gz">Saved runs ${f}</a><a class="text-accent-dark font-semibold hover:underline" href="${up}models/results/${f}/results.json">Results as JSON</a>`).join("")}</p>
       </div>
     </div>
     <p class="text-sm text-slate-600 mt-6">Tested a model we haven't? <a class="text-accent-dark font-semibold hover:underline" href="${REPO}/issues">Open an issue</a> with your results folder attached.</p>`;
@@ -222,7 +225,7 @@ export function mainPage({ tasks, models }) {
   const quick = [...models].sort((a, b) => a.all.seconds - b.all.seconds)[0];
   const small = models.filter(m => m.build.size_gb).sort((a, b) => a.build.size_gb - b.build.size_gb)[0];
   const runs = models.reduce((n, m) => n + m.all.runs, 0);
-  const suites = [...new Map(models.map(m => [m.folder, m.suite])).values()].sort((a, b) => a.date.localeCompare(b.date));
+  const suites = [...new Map(models.map(m => [m.folder, m.suite])).values()].sort((a, b) => when(a).localeCompare(when(b)));
   const folders = [...new Set(models.map(m => m.folder))].sort().reverse();
   const hard = tasks.map(t => ({ t, rows: models.map(m => taskRow(m, t.id)).filter(Boolean) }))
     .map(x => ({ ...x, passed: x.rows.reduce((n, r) => n + r.passed, 0), runs: x.rows.reduce((n, r) => n + r.runs, 0) }))
@@ -435,7 +438,11 @@ function publish(from, published) {
   const name = `${suite.date}-${suite.commit.slice(0, 7)}`;
   const to = join(published, name);
   mkdirSync(to, { recursive: true });
-  for (const f of ["results.json", "suite.json"]) copyFileSync(join(from, f), join(to, f));
+  copyFileSync(join(from, "results.json"), join(to, "results.json"));
+  // The folder's stamp says when the run started, so two runs on one day can be put in order.
+  const stamp = basename(from);
+  if (!suite.started && /^\d{4}(-\d\d){5}$/.test(stamp)) suite.started = stamp;
+  writeFileSync(join(to, "suite.json"), `${JSON.stringify(suite, null, 2)}\n`);
   // Everything the scorer needs. The journals stay here: they are big, and scoring doesn't use them.
   const files = readdirSync(from).filter(f => f.endsWith(".json"));
   const tmp = mkdtempSync(join(tmpdir(), "models-page-"));

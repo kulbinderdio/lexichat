@@ -53,6 +53,15 @@ describe("the model results pages", () => {
     expect(quarter).toContain("passed in 58% of runs");
   });
 
+  it("know which of two runs on the same day came last", () => {
+    const run = (folder: string, started: string, commit: string, ...models: object[]) =>
+      ({ folder, suite: { ...suite("2026-01-01"), started, commit }, results: { tasks, models } });
+    // Folder names sort by commit, not by time: "…-b…" sorts after "…-a…" but ran first.
+    const both = collect([run("2026-01-01-bbbbbbb", "2026-01-01-09-00-00", "bbbbbbb", far), run("2026-01-01-aaaaaaa", "2026-01-01-21-00-00", "aaaaaaa", { ...far, all: sum(10, 10, 72, 100) }, good)]);
+    expect(both.models.find((m: { name: string }) => m.name === "far:latest").folder).toBe("2026-01-01-aaaaaaa");
+    expect(mainPage(both)).toContain("development build aaaaaaa");
+  });
+
   it("use each model's newest results, and drop results for other tasks", () => {
     const better = { ...far, all: sum(10, 10, 72, 100) };
     const later = collect([at("two", "2026-02-01", better), at("one", "2026-01-01", far, good)]);

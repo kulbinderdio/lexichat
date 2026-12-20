@@ -29,6 +29,7 @@ if (!v.rescore) {
   const git = (...a) => { try { return execFileSync("git", a, { cwd: root, encoding: "utf8" }).trim(); } catch { return ""; } };
   const base = (v.url || "http://localhost:11434").replace(/\/+$/, "");
   const ask = async path => { try { return await (await fetch(base + path)).json(); } catch { return {}; } };
+  const show = async model => { try { return await (await fetch(`${base}/api/show`, { method: "POST", body: JSON.stringify({ model }) })).json(); } catch { return {}; } };
   const ollama = !v.provider || v.provider === "ollama";
   const [tags, version] = ollama ? await Promise.all([ask("/api/tags"), ask("/api/version")]) : [{}, {}];
   mkdirSync(out, { recursive: true });
@@ -41,11 +42,15 @@ if (!v.rescore) {
     released: git("tag", "--points-at", "HEAD").split("\n").find(t => /^v\d/.test(t)) ?? null,
     server: ollama ? `Ollama ${version.version ?? "(version unknown)"}` : "OpenAI-compatible server",
     computer: { chip: cpus()[0]?.model ?? "unknown", memory_gb: Math.round(totalmem() / 2 ** 30), system: `${platform()} ${arch()}` },
-    models: Object.fromEntries(v.models.split(",").map(name => {
+    models: Object.fromEntries(await Promise.all(v.models.split(",").map(async name => {
       const m = tags.models?.find(m => m.name === name || m.name === `${name}:latest`);
-      return [name, m ? { digest: m.digest, size_gb: Math.round(m.size / 1e8) / 10, parameters: m.details?.parameter_size || null,
-        quantization: m.details?.quantization_level || null, runner: m.details?.runner || null } : {}];
-    })),
+      if (!m) return [name, {}];
+      // The model list leaves size and quantization blank for some models (MLX ones); /api/show has them.
+      const shown = m.details?.parameter_size && m.details?.quantization_level ? {} : await show(m.name);
+      const detail = k => m.details?.[k] || shown.details?.[k] || null;
+      return [name, { digest: m.digest, size_gb: Math.round(m.size / 1e8) / 10, parameters: detail("parameter_size"),
+        quantization: detail("quantization_level"), runner: detail("runner") }];
+    }))),
   }, null, 2));
 }
 const run = spawn("cargo", ["test", "--lib", "run_the_suite", "--", "--ignored", "--nocapture"],

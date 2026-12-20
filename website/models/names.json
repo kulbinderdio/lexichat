@@ -2,5 +2,6 @@
   "qwen3.6:latest": { "label": "Qwen3.6", "maker": "Alibaba", "slug": "qwen3-6" },
   "qwen3.8:27b-mlx": { "label": "Qwen3.8 27B", "maker": "Alibaba", "slug": "qwen3-8-27b" },
   "gemma4:latest": { "label": "Gemma 4", "maker": "Google", "slug": "gemma-4" },
-  "glm-4.7-flash:latest": { "label": "GLM-4.7-Flash", "maker": "Z.ai", "slug": "glm-4-7-flash" }
+  "glm-4.7-flash:latest": { "label": "GLM-4.7-Flash", "maker": "Z.ai", "slug": "glm-4-7-flash" },
+  "qwen4:latest": { "label": "Qwen4", "maker": "Alibaba", "slug": "qwen4" }
 }

@@ -1,0 +1,23 @@
+{
+  "date": "2026-12-20",
+  "lexichat": "2.8.6",
+  "commit": "d258091ab58bac79a6cac4b8cb2d8c1d5f01c583",
+  "modified": false,
+  "released": null,
+  "server": "Ollama 0.40.25",
+  "computer": {
+    "chip": "Apple M4 Max",
+    "memory_gb": 128,
+    "system": "darwin arm64"
+  },
+  "models": {
+    "qwen4:latest": {
+      "digest": "a6ea9e374c39046922154cfe03772610b8b22ad245155809f066b0467efb9a65",
+      "size_gb": 36.7,
+      "parameters": "57.2B",
+      "quantization": "nvfp4",
+      "runner": "mlx"
+    }
+  },
+  "started": "2026-12-20-22-52-50"
+}

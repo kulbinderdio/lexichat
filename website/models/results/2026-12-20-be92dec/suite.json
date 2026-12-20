@@ -21,7 +21,7 @@
     "qwen3.8:27b-mlx": {
       "digest": "5642e97495e1a088883805981563dcdc4a040c2f53388b7a41d1f24d3622cf7e",
       "size_gb": 18.2,
-      "parameters": null,
+      "parameters": "27.8B",
       "quantization": "nvfp4",
       "runner": "mlx"
     },
@@ -39,5 +39,6 @@
       "quantization": "Q4_K_M",
       "runner": "ggml"
     }
-  }
+  },
+  "started": "2026-12-20-18-10-12"
 }
