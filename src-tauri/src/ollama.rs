@@ -1213,50 +1213,94 @@ pub fn use_skill_schema() -> ToolSchema {
     })).expect("static use_skill schema is valid")
 }
 
-/// How well a tool matches `find_tools` search terms; a hit in the name counts most. Word endings
-/// are ignored, so "geocoding" finds `search_and_geocode_tool`.
+/// Words that say nothing about which tool is wanted. "and" is inside "Land Registry" and "the"
+/// inside "Weather", and both used to load those services' tools (harness item 24).
+const STOPWORDS: &[&str] = &["a", "about", "all", "am", "an", "and", "any", "are", "as", "at", "be", "by", "can", "do", "for",
+    "from", "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "most", "my", "near", "need", "no", "not",
+    "of", "often", "on", "or", "our", "please", "so", "some", "that", "the", "their", "there", "these", "this", "to", "up", "us", "use", "using",
+    "want", "was", "we", "what", "when", "where", "which", "who", "with", "you", "your"];
+
+/// Words many services and tools share ("… API", "list_…"). They name no service, and only decide
+/// between tools that match on something better.
+const GENERIC: &[&str] = &["add", "api", "apis", "check", "create", "data", "delete", "fetch", "find", "get", "info", "information",
+    "list", "lookup", "look", "mcp", "query", "read", "search", "server", "service", "services", "show", "sparql", "tool", "tools",
+    "uk", "update"];
+
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+}
+
+/// A lower-case word without its ending, so "crimes" meets "crime" and "companies" "company".
+fn stem(word: &str) -> &str {
+    let cut = |end: &str, keep: usize| word.strip_suffix(end).filter(|r| r.len() >= keep);
+    cut("ies", 3)
+        .or_else(|| cut("ing", 4))
+        .or_else(|| cut("y", 3).filter(|r| !r.ends_with(['a', 'e', 'o', 'u']))) // "company", not "survey"
+        .or_else(|| cut("es", 3).filter(|r| ["ss", "x", "ch", "sh"].iter().any(|e| r.ends_with(e)))) // "addresses"
+        .or_else(|| cut("s", 3).filter(|r| !r.ends_with('s')))
+        .unwrap_or(word)
+}
+
+/// How well one search word matches a text: 2 as a whole word, 1 as the start of one ("geo") or
+/// inside run-together names ("invoice" in `getallinvoices`), which needs five letters so that
+/// "stats" does not find "stations".
+fn word_match(term: &str, text: &str) -> i32 {
+    let root = stem(term);
+    if words(text).any(|w| stem(w) == root) { 2 }
+    else if (root.len() >= 5 && text.contains(root)) || (term.len() >= 3 && words(text).any(|w| w.starts_with(term))) { 1 }
+    else { 0 }
+}
+
+/// How well a tool matches `find_tools` search terms; a hit in the name counts most.
 fn match_score(terms: &[String], t: &ToolSchema) -> i32 {
     let name = t.function.name.to_lowercase();
     let desc = t.function.description.to_lowercase();
-    terms.iter().map(|term| {
-        let stem = ["ing", "es", "s", "e"].iter()
-            .find_map(|end| term.strip_suffix(end).filter(|r| r.len() >= 4))
-            .unwrap_or(term);
-        3 * i32::from(name.contains(stem)) + i32::from(desc.contains(stem))
-    }).sum()
+    terms.iter().map(|term| 3 * word_match(term, &name) + word_match(term, &desc)).sum()
 }
 
 /// Deterministic keyword retrieval over the *external* tool groups (built-ins are always present,
-/// so they're excluded). Scores each tool on term hits in its name (weighted), description, and
-/// group label; returns the top `limit` as (name, one-line description). Empty query → a catalog
-/// sample so the model still sees what's available.
+/// so they're excluded). A service named in the query loads whole; other tools are scored on term
+/// hits in their name (weighted) and description. Returns the top `limit` as (name, one-line
+/// description). Empty query → a catalog sample so the model still sees what's available.
 pub fn search_tools(query: &str, groups: &[ToolGroup], limit: usize) -> Vec<(String, String)> {
-    let terms: Vec<String> = query.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 3)
-        .map(String::from)
+    // A capitalised "WHO" or "IT" is a name, unless the whole query is in capitals.
+    let shouting = !query.chars().any(char::is_lowercase);
+    let terms: Vec<String> = words(query)
+        .map(|w| (w.to_lowercase(), !shouting && w.chars().count() >= 2 && w.chars().all(char::is_uppercase)))
+        .filter(|(w, name)| w.len() >= 2 && (*name || !STOPWORDS.contains(&w.as_str())))
+        .map(|(w, _)| w)
         .collect();
     let external: Vec<&ToolGroup> = groups.iter().filter(|g| g.label != BUILTIN_GROUP).collect();
     let describe = |t: &ToolSchema| (t.function.name.clone(), first_sentence(&t.function.description, 120));
     if terms.is_empty() {
         return external.iter().flat_map(|g| &g.tools).take(limit).map(|t| describe(t)).collect();
     }
+    // With nothing better to go on ("search"), the everyday words have to do.
+    let (mut weak, mut strong): (Vec<String>, Vec<String>) = terms.into_iter().partition(|t| GENERIC.contains(&t.as_str()));
+    if strong.is_empty() { std::mem::swap(&mut weak, &mut strong); }
+    let score = |t: &ToolSchema| match match_score(&strong, t) {
+        0 => 0,
+        s => 100 * s + match_score(&weak, t),
+    };
 
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // Whole-group match: when a query term hits a group's LABEL (i.e. the user named the server/
-    // API, e.g. "excalidraw"), load that group's ENTIRE toolset so the right variant — including
-    // an inline MCP-App tool that wouldn't keyword-match "histogram" — is available to pick.
+    // Whole-group match: when a query term is a word of a group's LABEL (i.e. the user named the
+    // server/API, e.g. "excalidraw"), load that group's ENTIRE toolset so the right variant —
+    // including an inline MCP-App tool that wouldn't keyword-match "histogram" — is available to pick.
     // Words most labels share ("… API", "… Data") name no server, so they don't count; whole-group
-    // loading on "API" pushed out the tools that did match. Best matches come first within the
+    // loading on "API" pushed out the tools that did match. A label of nothing else ("Search
+    // Service") has to be given in full. Best matches come first within the
     // group: in server order, a 30-tool server's geocoder fell past the 25-tool limit below.
-    const GENERIC: &[&str] = &["api", "apis", "data", "mcp", "search", "server", "service", "services", "tool", "tools", "the", "and", "for"];
+    let asked = |w: &str| strong.iter().chain(&weak).any(|t| stem(t) == stem(w));
     for g in &external {
         let label = g.label.to_lowercase();
-        if terms.iter().any(|term| !GENERIC.contains(&term.as_str()) && label.contains(term.as_str())) {
+        let (common, own): (Vec<&str>, Vec<&str>) = words(&label).partition(|w| GENERIC.contains(w) || STOPWORDS.contains(w) && !asked(w));
+        let named = if own.is_empty() { common.iter().all(|w| *w == "mcp" || asked(w)) } else { own.iter().any(|w| asked(w)) };
+        if named {
             let mut tools: Vec<&ToolSchema> = g.tools.iter().collect();
-            tools.sort_by_key(|t| std::cmp::Reverse(match_score(&terms, t)));
+            tools.sort_by_key(|t| std::cmp::Reverse(score(t)));
             for t in tools {
                 if seen.insert(t.function.name.clone()) { out.push(describe(t)); }
             }
@@ -1268,8 +1312,8 @@ pub fn search_tools(query: &str, groups: &[ToolGroup], limit: usize) -> Vec<(Str
     for g in &external {
         for t in &g.tools {
             if seen.contains(&t.function.name) { continue; }
-            let score = match_score(&terms, t);
-            if score > 0 { scored.push((score, t)); }
+            let s = score(t);
+            if s > 0 { scored.push((s, t)); }
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0));
@@ -5421,6 +5465,80 @@ mod tests {
         let hits = search_tools("OS Places API, geocoding", &groups, 12);
         assert_eq!(hits.len(), 1, "\"API\" names no server: {hits:?}");
         assert_eq!(hits[0].0, "mapbox_search_and_geocode_tool");
+    }
+
+    /// Groups as real services describe themselves, for the search tests below.
+    fn described(label: &str, tools: &[(&str, &str)]) -> ToolGroup {
+        let mut g = group(label, &tools.iter().map(|t| t.0).collect::<Vec<_>>());
+        for (t, d) in g.tools.iter_mut().zip(tools) { t.function.description = d.1.into(); }
+        g
+    }
+
+    fn found(query: &str, groups: &[ToolGroup]) -> Vec<String> {
+        search_tools(query, groups, 12).into_iter().map(|t| t.0).collect()
+    }
+
+    fn services() -> Vec<ToolGroup> {
+        vec![
+            described("Land Registry", &[("land_registry_price_paid", "Sold prices and dates for a property."),
+                ("land_registry_schema", "Describe the classes and properties.")]),
+            described("Weather", &[("weather_forecast", "Find the weather for a place."),
+                ("weather_stations", "List the stations and their status.")]),
+            described("Police API", &[("police_street_crimes", "Street level crimes near a point."),
+                ("police_forces", "List the forces.")]),
+            described("TfL", &[("tfl_line_statusbyids", "Gets the line status."), ("tfl_journey", "Plan a trip.")]),
+            described("OS Data Hub", &[("os_data_hub_features", "Query map features."), ("os_data_hub_linked_ids", "Look up identifiers.")]),
+            described("Companies House", &[("companies_house_officers", "Directors of a firm.")]),
+            described("WHO", &[("who_indicators", "Health indicators by country.")]),
+        ]
+    }
+
+    /// Harness item 24: "and" is inside "Land", so its tools were loaded.
+    #[test]
+    fn cats_and_dogs_does_not_load_land_registry() {
+        assert_eq!(found("cats and dogs", &services()), Vec::<String>::new());
+    }
+
+    /// Harness item 24: "the" is inside "Weather", and the start of "stats" inside "stations".
+    #[test]
+    fn find_the_crime_stats_does_not_load_weather() {
+        assert_eq!(found("find the crime stats", &services()), ["police_street_crimes"]);
+    }
+
+    /// Harness item 24: a service that is named loads in full, however short its name.
+    #[test]
+    fn naming_a_service_loads_it_whole_however_short_the_name() {
+        let groups = services();
+        for (query, label) in [("TfL tube status", "TfL"), ("tfl", "TfL"), ("OS map data", "OS Data Hub"), ("os", "OS Data Hub"),
+            ("land registry prices", "Land Registry"), ("company filings", "Companies House"), ("figures from WHO", "WHO")] {
+            let hits = found(query, &groups);
+            let want = groups.iter().find(|g| g.label == label).unwrap();
+            assert!(want.tools.iter().all(|t| hits.contains(&t.function.name)), "{query}: {hits:?}");
+        }
+        // Part of a longer word does not name a service, nor does an ordinary word spelled like one.
+        assert!(!found("who lost it most often", &groups).iter().any(|n| n.starts_with("os_") || n.starts_with("who_")));
+        // A name of only everyday words still works when given in full.
+        let plain = vec![group("Search Service", &["xq_lookup_a", "xq_lookup_b"]), group("Other", &["thing"])];
+        assert_eq!(found("use the search service", &plain), ["xq_lookup_a", "xq_lookup_b"]);
+    }
+
+    #[test]
+    fn word_endings_do_not_hide_a_match() {
+        for (a, b) in [("addresses", "address"), ("companies", "company"), ("surveys", "survey"), ("crimes", "crime"),
+            ("boxes", "box"), ("branches", "branch"), ("drawing", "draw")] {
+            assert_eq!(stem(a), stem(b));
+        }
+        for (a, b) in [("stats", "stations"), ("status", "stats"), ("the", "weather")] { assert_ne!(stem(a), stem(b)); }
+    }
+
+    /// Harness item 24: names written as one word are still searched, and "get"/"list" only
+    /// decide between tools that match on something better.
+    #[test]
+    fn tools_are_ranked_by_the_words_that_say_what_they_do() {
+        let groups = vec![described("Shop", &[("shop_list_staff", "List staff."), ("shop_create_order", "Make an order."),
+            ("shop_list_orders", "List orders."), ("shop_getallinvoices", "Everything billed.")])];
+        assert_eq!(found("list orders", &groups), ["shop_list_orders", "shop_create_order"]);
+        assert_eq!(found("invoice", &groups), ["shop_getallinvoices"]);
     }
 
     #[test]
