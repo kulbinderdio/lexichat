@@ -55,7 +55,7 @@ here (that's layer 2).
 
 ### The evaluation suite — real models, run by hand
 `src-tauri/src/eval.rs` asks whether a change to a prompt, a guard or a model helps. It gives a
-real model 16 fixed tasks through the real agent loop, against a fake shop office
+real model 17 fixed tasks through the real agent loop, against a fake shop office
 (`tests/fixtures/eval-office.js`), local web pages and a temporary folder, and scores what is left
 behind in code. It needs a running model and is slow, so `npm run check` runs only its scorer.
 
@@ -69,6 +69,8 @@ npm run eval -- --rescore eval-results/<folder>              # score saved runs 
 
 Each suite gets a folder in `eval-results/` (not committed): `report.md`, and for every run its
 record and its journal (which `replay_a_file` can replay). The report is rewritten after each run.
+`results.json` (the same numbers) and `suite.json` (versions, model builds, computer) feed the
+website's model pages.
 
 - **Held-back tasks** are reported apart. Never tune a prompt or guard against them.
 - **Every risky call is approved**, so trying something forbidden counts as a failure.
