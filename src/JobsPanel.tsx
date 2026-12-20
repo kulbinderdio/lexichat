@@ -2,7 +2,8 @@ import { describeToolFailure } from "./toolOutcome";
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { Profile, StoredMCPServer } from "./AdminPanel";
+import type { Profile, ServerConfig, StoredMCPServer } from "./AdminPanel";
+import { chosenContextSize, limitsFor, type ModelLimits } from "./modelLimits";
 import { fileAccessFor } from "./fileAccess";
 import { useBuiltinTools, loadBuiltinTools, jobStepTools, type BuiltinTool } from "./builtinTools";
 import { resolveParams, DEFAULT_CHAT_PARAMS } from "./ChatParamsPanel";
@@ -120,6 +121,7 @@ export function resolveProfileContext(
   registryMcp: import("./AdminPanel").StoredMCPServer[] = [],
   globalFullDiskAccess = false,
   webReaderFallback = false,
+  modelLimits?: ModelLimits,
 ): import("./jobTypes").JobProfileContext {
   // Same rule as chat (harness item 2): an explicitly empty profile list means no file access;
   // it no longer falls back to the global folders.
@@ -138,7 +140,8 @@ export function resolveProfileContext(
     disabled_mcp_tools: disabledMcpTools,
     snapshot_at: new Date().toISOString(),
     // The profile's context size, so a job without its own runs like the profile's chats.
-    num_ctx: resolveParams(profile.chatParams ?? DEFAULT_CHAT_PARAMS).numCtx ?? null,
+    num_ctx: chosenContextSize(profile.chatParams ?? DEFAULT_CHAT_PARAMS, modelLimits)
+      ?? resolveParams(DEFAULT_CHAT_PARAMS).numCtx ?? null,
     // The global "Fetch blocked pages through Jina Reader" setting (harness item 15). Off by default.
     web_reader_fallback: webReaderFallback,
   };
@@ -359,12 +362,14 @@ interface Props {
   globalAllowedDirs: string[];
   globalFullDiskAccess?: boolean;
   globalWebReaderFallback?: boolean;
+  /** For the limits set for a job's model. */
+  servers?: ServerConfig[];
   onClose: () => void;
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess = false, globalWebReaderFallback = false, onClose }: Props) {
+export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess = false, globalWebReaderFallback = false, servers = [], onClose }: Props) {
   const [tab, setTab]               = useState<"jobs" | "history">("jobs");
   const [jobs, setJobs]             = useState<ScheduledJob[]>([]);
   const [runs, setRuns]             = useState<JobRun[]>([]);
@@ -512,6 +517,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
             globalAllowedDirs={globalAllowedDirs}
             globalFullDiskAccess={globalFullDiskAccess}
             globalWebReaderFallback={globalWebReaderFallback}
+            servers={servers}
             activeProfileId={activeProfileId}
             editingJob={editingJob}
             runningIds={runningIds}
@@ -548,7 +554,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
 
 // ── Jobs tab ──────────────────────────────────────────────────────────────────
 
-function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, activeProfileId, editingJob, runningIds, error, onEdit, onSave, onCancel, onDelete, onRunNow, onDesign, onNew, onToggle }: {
+function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, servers, activeProfileId, editingJob, runningIds, error, onEdit, onSave, onCancel, onDelete, onRunNow, onDesign, onNew, onToggle }: {
   jobs: ScheduledJob[];
   models: string[];
   profiles: Profile[];
@@ -558,6 +564,7 @@ function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers,
   globalAllowedDirs: string[];
   globalFullDiskAccess: boolean;
   globalWebReaderFallback: boolean;
+  servers: ServerConfig[];
   activeProfileId: string | null;
   editingJob: ScheduledJob | null;
   runningIds: Set<string>;
@@ -600,6 +607,7 @@ function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers,
           globalEnabledTools={globalEnabledTools} globalAllowedDirs={globalAllowedDirs}
           globalFullDiskAccess={globalFullDiskAccess}
             globalWebReaderFallback={globalWebReaderFallback}
+            servers={servers}
           onSave={onSave} onCancel={onCancel} error={error} />
       </div>
     );
@@ -913,7 +921,7 @@ function MCPServerToolToggle({ srv, checked, disabledTools, onToggleServer, onTo
   );
 }
 
-function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, onSave, onCancel, error }: {
+function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, servers, onSave, onCancel, error }: {
   job: ScheduledJob; models: string[]; profiles: Profile[];
   globalOpenapiSpecs: import("./AdminPanel").StoredOpenAPISpec[];
   globalMcpServers: import("./AdminPanel").StoredMCPServer[];
@@ -921,6 +929,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
   globalAllowedDirs: string[];
   globalFullDiskAccess: boolean;
   globalWebReaderFallback: boolean;
+  servers: ServerConfig[];
   onSave: (j: ScheduledJob) => void; onCancel: () => void;
   /** A rejected save. The form stays open on failure, and this is the only branch rendered
    *  then — without it the Save button just appears to do nothing. */
@@ -957,6 +966,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
   const [toolsLoading, setToolsLoading] = useState(false);
 
   const selectedProfile = profiles.find(p => p.id === job.profile_id) ?? null;
+  const modelLimits = limitsFor(servers, selectedProfile?.model === job.model ? selectedProfile.serverId : undefined, job.model);
 
   // When no profile is selected, show all registry tools; when a profile is selected, show its enabled subset
   const effectiveOpenAPI  = selectedProfile
@@ -1045,7 +1055,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
   const handleSave = () => {
     let profile_context: import("./jobTypes").JobProfileContext | null = null;
     if (selectedProfile) {
-      profile_context = resolveProfileContext(selectedProfile, selSpecIds, selMcpIds, disabledMcp, globalAllowedDirs, globalOpenapiSpecs, globalMcpServers, globalFullDiskAccess, globalWebReaderFallback);
+      profile_context = resolveProfileContext(selectedProfile, selSpecIds, selMcpIds, disabledMcp, globalAllowedDirs, globalOpenapiSpecs, globalMcpServers, globalFullDiskAccess, globalWebReaderFallback, modelLimits);
     } else if (effectiveOpenAPI.length > 0 || effectiveMcp.length > 0) {
       // Build context from global settings so the job carries its tool snapshot
       profile_context = {
@@ -1065,6 +1075,7 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
     onSave({
       ...job,
       profile_context,
+      model_limits: modelLimits ?? null,
       // Exclusive: only persist the active mode's data so Rust execution is deterministic
       prompt: promptMode === "freeform" ? job.prompt : "",
       steps:  promptMode === "steps"    ? (job.steps ?? []) : [],
@@ -1308,13 +1319,13 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
                         Context size (tokens)
                         <span style={{ display: "block", fontSize: 10, color: "var(--text-tertiary)" }}>
                           How much the model keeps in view. Older tool results are trimmed to fit, so a
-                          long job keeps its instructions. Blank uses the profile's size, else 32768.
+                          long job keeps its instructions. Blank uses the profile's size, else the model's, else 32768.
                         </span>
                       </span>
                       <input type="number" min={2048} step={1024} aria-label="Context size"
                         value={job.num_ctx ?? ""}
-                        placeholder={String(jobContextSize({ num_ctx: null, profile_context: selectedProfile
-                          ? resolveProfileContext(selectedProfile, [], [], []) : job.profile_context }))}
+                        placeholder={String(jobContextSize({ num_ctx: null, model_limits: modelLimits, profile_context: selectedProfile
+                          ? resolveProfileContext(selectedProfile, [], [], [], [], [], [], false, false, modelLimits) : null }))}
                         onChange={e => set({ num_ctx: e.target.value ? Math.max(0, Math.floor(Number(e.target.value))) || null : null })}
                         style={{ width: 90 }} />
                     </label>

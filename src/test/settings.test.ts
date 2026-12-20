@@ -1,5 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { loadSettings, saveSettings } from "../App";
+import { reconcileCatalog } from "../AdminPanel";
+import { DEFAULT_CHAT_PARAMS } from "../ChatParamsPanel";
+import { resolveProfileContext } from "../JobsPanel";
+import { chosenContextSize, limitsFor, setModelLimit } from "../modelLimits";
+import type { Profile } from "../AdminPanel";
 
 const DEFAULT_HOST = "http://localhost:11434";
 
@@ -287,5 +292,39 @@ describe("secrets stay out of localStorage and job files", () => {
     const text = JSON.stringify(job);
     for (const secret of SECRETS) expect(text).not.toContain(secret);
     expect(vi.mocked(invoke).mock.calls.some(c => c[0] === "store_secrets")).toBe(true);
+  });
+});
+
+// Harness item 23: limits belong to a model on a server.
+describe("limits for one model", () => {
+  const servers = [
+    { id: "a", name: "A", provider: "ollama" as const, baseUrl: "http://a", catalog: ["small", "big"], models: ["small", "big"],
+      modelLimits: { big: { total_calls: 60 } } },
+    { id: "b", name: "B", provider: "openai" as const, baseUrl: "http://b", catalog: ["small"], models: ["small"] },
+  ];
+
+  it("changing one model's limits leaves other models alone", () => {
+    const changed = setModelLimit(setModelLimit(servers, "a", "small", "calls_per_tool", 4), "a", "small", "reasoning", "off");
+    saveSettings({ ...loadSettings(), servers: changed });
+    const saved = loadSettings().servers;
+    expect(limitsFor(saved, "a", "small")).toEqual({ calls_per_tool: 4, reasoning: "off" });
+    expect(limitsFor(saved, "a", "big")).toEqual({ total_calls: 60 });
+    expect(limitsFor(saved, "b", "small")).toBeUndefined(); // the same name on another server
+    expect(limitsFor(saved, undefined, "small")).toEqual({ calls_per_tool: 4, reasoning: "off" });
+
+    // Emptying a field goes back to the usual value, and a refreshed model list keeps the rest.
+    const cleared = setModelLimit(changed, "a", "big", "total_calls", undefined);
+    expect(cleared[0].modelLimits).toEqual({ small: { calls_per_tool: 4, reasoning: "off" } });
+    expect(reconcileCatalog(changed[0], ["small", "big", "new"]).modelLimits).toEqual(changed[0].modelLimits);
+  });
+
+  it("a context size chosen in the chat or profile comes before the model's", () => {
+    const limits = { num_ctx: 8192 };
+    expect(chosenContextSize(DEFAULT_CHAT_PARAMS, undefined)).toBeUndefined();
+    expect(chosenContextSize(DEFAULT_CHAT_PARAMS, limits)).toBe(8192);
+    expect(chosenContextSize({ ...DEFAULT_CHAT_PARAMS, numCtx: 16384 }, limits)).toBe(16384);
+    expect(chosenContextSize({ ...DEFAULT_CHAT_PARAMS, contextSize: "long" }, limits)).toBe(131072);
+    const profile = { id: "p", name: "P", enabledTools: {}, model: "small" } as unknown as Profile;
+    expect(resolveProfileContext(profile, [], [], [], [], [], [], false, false, limits).num_ctx).toBe(8192);
   });
 });

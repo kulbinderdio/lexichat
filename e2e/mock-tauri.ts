@@ -14,6 +14,7 @@ export function tauriMockInit() {
     get_job_runs: [],
     list_conversations: [],
     list_builtin_tools: [],
+    list_managed_models: [],
     journal_status: { enabled: true, runs: 0, bytes: 0, keep_days: 14 },
   };
 

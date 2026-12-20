@@ -763,6 +763,9 @@ pub struct SendMessageArgs {
     /// Per-turn cap on web_search + fetch_webpage calls (profile's webToolCap). None/0 → default (10).
     #[serde(default)]
     pub web_tool_cap: Option<usize>,
+    /// Limits set for this model in Admin → Models (harness item 23). None → none set.
+    #[serde(default)]
+    pub model_limits: Option<ollama::ModelLimits>,
 }
 
 fn default_web_search_results() -> usize { 10 }
@@ -1090,6 +1093,7 @@ async fn chat_turn<R: tauri::Runtime>(
             web_tool_cap: args.web_tool_cap.unwrap_or(0), // 0 → default web-tool cap
             discover_tools: true, // interactive chat uses find_tools discovery for large tool sets
             skills: skills_snapshot,
+            limits: args.model_limits.clone().unwrap_or_default(),
             ..ollama::AgentSetup::basic(&backend, &args.model, &system_prompt, &state.mcp_connections)
         },
         &run, crate::run::RunMode::Chat, &app, // a chat: progress is shown, and the user answers approval prompts

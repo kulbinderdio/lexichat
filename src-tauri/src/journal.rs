@@ -78,6 +78,9 @@ pub struct Start {
     pub max_steps: usize,
     pub web_tool_cap: usize,
     pub discover_tools: bool,
+    /// The model's own limits; absent in journals written before they existed.
+    #[serde(default)]
+    pub limits: crate::ollama::ModelLimits,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,6 +487,7 @@ pub async fn record_start(setup: &AgentSetup<'_>, run: &RunContext, mode: &RunMo
         max_steps: setup.max_steps,
         web_tool_cap: setup.web_tool_cap,
         discover_tools: setup.discover_tools,
+        limits: setup.limits.clone(),
     }, secrets);
 }
 
@@ -523,7 +527,7 @@ pub async fn replay<R: tauri::Runtime>(recorded: Vec<Event>, app: &tauri::AppHan
     let _ = crate::ollama::agent_loop(AgentSetup {
         always_tools: &always, tool_groups: &groups, tool_cap: s.tool_cap, options: s.options.clone(),
         tool_result_limit: s.tool_result_limit, verify_before_done: s.verify_before_done,
-        max_steps: s.max_steps, web_tool_cap: s.web_tool_cap, discover_tools: s.discover_tools, skills,
+        max_steps: s.max_steps, web_tool_cap: s.web_tool_cap, discover_tools: s.discover_tools, skills, limits: s.limits.clone(),
         ..AgentSetup::basic(&backend, &s.model, &s.system_prompt, &mcp)
     }, &run, s.job.map_or(RunMode::Chat, RunMode::Job), app).await;
     let Mode::Replay { log, .. } = std::mem::take(&mut *run.journal.0.lock().unwrap()) else { unreachable!() };

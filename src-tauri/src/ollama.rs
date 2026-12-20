@@ -1550,6 +1550,9 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     app: &AppHandle<R>,
     run: &crate::run::RunContext,
     turn_deadline: std::time::Instant,
+    // False for a job: nothing is streamed to the chat window, and no apology stands in for an
+    // answer that never came (it would be saved as the job's report).
+    show_progress: bool,
 ) -> bool {
     let conversation: &Mutex<Vec<WireMessage>> = &run.conversation;
     let cancel = run.cancel.as_ref();
@@ -1585,7 +1588,7 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     }
     let deadline = turn_deadline.max(std::time::Instant::now()
         + std::time::Duration::from_secs(FINAL_ANSWER_GRACE_SECS));
-    let text = match ask_model(backend, model, &wire, &no_tools, options, keep_alive, app, /*show_progress*/ true,
+    let text = match ask_model(backend, model, &wire, &no_tools, options, keep_alive, app, show_progress,
                                run, deadline, trimmed, /*final_answer*/ true).await {
         Ok((text, _, _)) => text,
         Err(_) => String::new(),
@@ -1593,7 +1596,7 @@ async fn ensure_final_answer<R: tauri::Runtime>(
     let stopped = cancel.load(std::sync::atomic::Ordering::SeqCst);
     let said = if !text.trim().is_empty() {
         Some(text)
-    } else if stopped {
+    } else if stopped || !show_progress {
         None
     } else {
         let fallback = "I completed the steps but couldn't produce a written summary this time — the model returned no final text. Please try again, or switch to a more capable model (e.g. qwen3).";
@@ -1825,8 +1828,13 @@ struct CallGuards {
     // Times each tool NAME has been dispatched this run. Catches flailing on ONE tool with
     // different args each time (e.g. 18× SPARQL query variations) — the signature guard misses
     // that because the args differ. Past the cap, further calls are refused, not executed.
+    // A call that brought something new is taken off again (see `note_call`).
     tool_name_counts: HashMap<String, usize>,
+    tool_name_cap: usize,
     web_tool_cap: usize,
+    // Arguments and results already seen this run, by tool name (hashed).
+    seen_args: std::collections::HashSet<u64>,
+    seen_results: std::collections::HashSet<u64>,
     // Tools no longer offered this run: over their cap, or their server is down. Being told "STOP
     // calling it" was not enough while the schema was still on offer — observed: four more calls
     // after the refusal, each costing a ~30 s step.
@@ -1838,6 +1846,8 @@ struct CallGuards {
 const TOOL_NAME_CALL_CAP: usize = 8;
 
 type CallGuard = fn(&mut CallGuards, &str, &serde_json::Value) -> Option<Refusal>;
+
+fn is_web_tool(name: &str) -> bool { matches!(name, "web_search" | "fetch_webpage") }
 
 /// Checked before the meta-tools (find_tools, use_skill) are handled.
 const GUARDS_BEFORE_META_TOOLS: &[CallGuard] = &[CallGuards::not_given_to_this_run];
@@ -1852,6 +1862,9 @@ impl CallGuards {
     fn new(run_tools: std::collections::HashSet<String>, web_tool_cap: usize) -> Self {
         Self {
             run_tools, web_tool_cap,
+            tool_name_cap: TOOL_NAME_CALL_CAP,
+            seen_args: Default::default(),
+            seen_results: Default::default(),
             emitted_artifact_titles: Vec::new(),
             ran_python_code: std::collections::HashSet::new(),
             tool_name_counts: HashMap::new(),
@@ -1923,19 +1936,44 @@ impl CallGuards {
     // Per-tool-name cap: a tool hammered too many times this run (with any args) is
     // flailing (e.g. 18 SPARQL query variations). Refuse further calls and push the model
     // to answer. run_python is exempt (iterative coding is legitimate; it has its own guard).
+    // Calls that bring something new don't count (harness item 23, see `note_call`): looking up
+    // 20 postcodes is work, not flailing.
     fn tool_called_too_often(&mut self, name: &str, _args: &serde_json::Value) -> Option<Refusal> {
         if name == "run_python" { return None; }
         let n = { let c = self.tool_name_counts.entry(name.to_string()).or_insert(0); *c += 1; *c };
-        let cap = match name {
-            "web_search" | "fetch_webpage" => self.web_tool_cap,
-            _ => TOOL_NAME_CALL_CAP,
-        };
-        if n <= cap { return None; }
+        if n <= self.cap_for(name) { return None; }
         self.withdrawn.insert(name.to_string());
         let note = format!("[You have called '{name}' {n} times this turn without \
             resolving the request. STOP calling it — answer using the results you \
             already have, or take a clearly different approach.]");
         Some(Refusal { note, shown: Shown::ResultOnly })
+    }
+
+    fn cap_for(&self, name: &str) -> usize {
+        if is_web_tool(name) { self.web_tool_cap } else { self.tool_name_cap }
+    }
+
+    /// After a call has run (harness item 23). New arguments that worked and brought a result not
+    /// seen before are progress, so the call no longer counts toward the tool's cap; a repeat, a
+    /// failure or the same answer again (often "nothing found") does. A tool at its cap leaves the
+    /// offered list now, rather than after one more call has been refused; the note says so.
+    /// The turn's overall limits still count every call, so endless "new" calls end there.
+    fn note_call(&mut self, name: &str, args: &serde_json::Value, failed: bool, result: &str) -> Option<String> {
+        if name == "run_python" { return None; }
+        let hash = |text: &str| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&(name, text), &mut h);
+            std::hash::Hasher::finish(&h)
+        };
+        let new_args = self.seen_args.insert(hash(&args.to_string()));
+        let progress = new_args && !failed && self.seen_results.insert(hash(result));
+        let cap = self.cap_for(name);
+        let count = self.tool_name_counts.entry(name.to_string()).or_insert(0);
+        // Not the web tools: every search and every page is "new", so their cap would never bite.
+        if progress && !is_web_tool(name) { *count = count.saturating_sub(1); }
+        if *count < cap || !self.withdrawn.insert(name.to_string()) { return None; }
+        Some(format!("\n[The tool '{name}' has reached its limit for this turn and is no longer available. \
+            Answer using the results you already have, or use a different tool.]"))
     }
 
     /// After a call fails: if its server could not be connected to twice, withdraw the tool and
@@ -1975,14 +2013,30 @@ const TURN_WALL_BUDGET_SECS: u64 = 1800;
 const POST_ARTIFACT_TOOL_BUDGET: usize = 2;
 
 /// What this turn has spent, for the runaway guards checked at the top of each step.
-#[derive(Default)]
 struct TurnBudget {
+    // The limits: the two constants above unless the model has its own (harness item 23).
+    max_tool_calls: usize,
+    max_secs: u64,
     total_tool_calls: usize,
     artifact_emitted: bool,
     post_artifact_tool_calls: usize,
 }
 
+impl Default for TurnBudget {
+    fn default() -> Self {
+        Self { max_tool_calls: GLOBAL_TOOL_CALL_CAP, max_secs: TURN_WALL_BUDGET_SECS,
+               total_tool_calls: 0, artifact_emitted: false, post_artifact_tool_calls: 0 }
+    }
+}
+
 impl TurnBudget {
+    /// Whether the call just counted is past the limit. Checked for each call as well as at the
+    /// top of a step: one reply can ask for any number of calls, and new ones are no longer
+    /// stopped by the per-tool cap.
+    fn call_is_over(&self, verifying: bool) -> bool {
+        self.total_tool_calls > self.max_tool_calls + if verifying { 3 } else { 0 }
+    }
+
     // Count every dispatched call toward the turn-level budgets (checked at the next step's
     // top). Calls made after a deliverable artifact also count against the tighter post-
     // artifact budget so the model doesn't endlessly "refine" a map/chart it already produced.
@@ -1995,8 +2049,8 @@ impl TurnBudget {
     /// small reserved allowance on top of the normal caps, so a run that already spent its budget
     /// can still afford to re-read and confirm.
     fn spent(&self, verifying: bool, elapsed_secs: u64) -> Option<&'static str> {
-        let tool_cap = if verifying { GLOBAL_TOOL_CALL_CAP + 3 } else { GLOBAL_TOOL_CALL_CAP };
-        let time_cap = if verifying { TURN_WALL_BUDGET_SECS + 90 } else { TURN_WALL_BUDGET_SECS };
+        let tool_cap = if verifying { self.max_tool_calls + 3 } else { self.max_tool_calls };
+        let time_cap = if verifying { self.max_secs + 90 } else { self.max_secs };
         if self.total_tool_calls >= tool_cap { Some("tool calls") }
         else if elapsed_secs >= time_cap { Some("time") }
         else if self.artifact_emitted && self.post_artifact_tool_calls > POST_ARTIFACT_TOOL_BUDGET {
@@ -2211,6 +2265,29 @@ pub struct AgentSetup<'a> {
     /// On-demand capability recipes. Their descriptions go in the prompt; the model loads a body
     /// via `use_skill`. Empty for background jobs.
     pub skills: Vec<crate::skills::RegisteredSkill>,
+    /// This model's own limits, over the ones above.
+    pub limits: ModelLimits,
+}
+
+/// Limits set for one model (harness item 23). Whatever is absent or 0 keeps the chat's, the
+/// profile's or the built-in value. `num_ctx` and `reasoning` are settled before the run starts:
+/// by the chat window, and by `jobs::execute_job`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelLimits {
+    pub max_steps: Option<usize>,
+    /// Calls to one tool that bring nothing new (see `CallGuards::note_call`).
+    pub calls_per_tool: Option<usize>,
+    /// Calls to web_search, and to fetch_webpage.
+    pub web_calls: Option<usize>,
+    /// All tool calls in a turn.
+    pub total_calls: Option<usize>,
+    pub minutes: Option<u64>,
+    /// Tools offered at each step.
+    pub max_tools: Option<usize>,
+    pub num_ctx: Option<u32>,
+    /// "on" or "off".
+    pub reasoning: Option<String>,
 }
 
 impl<'a> AgentSetup<'a> {
@@ -2225,7 +2302,7 @@ impl<'a> AgentSetup<'a> {
             allowed_dirs: vec![], sandbox_paths: vec![],
             web: 10.into(), tool_result_limit: 0,
             verify_before_done: false, max_steps: 12, web_tool_cap: 0,
-            discover_tools: false, skills: vec![],
+            discover_tools: false, skills: vec![], limits: ModelLimits::default(),
         }
     }
 }
@@ -2256,8 +2333,13 @@ async fn run_loop<R: tauri::Runtime>(
     let AgentSetup {
         backend, model, system_prompt, always_tools, tool_groups, tool_cap, options, keep_alive,
         openapi_specs, sparql_endpoints, mcp_connections, allowed_dirs, sandbox_paths, web,
-        tool_result_limit, verify_before_done, max_steps, web_tool_cap, discover_tools, skills,
+        tool_result_limit, verify_before_done, max_steps, web_tool_cap, discover_tools, skills, limits,
     } = setup;
+    // The model's own limits come first (harness item 23); 0 means "not set".
+    let own = |limit: Option<usize>| limit.filter(|n| *n > 0);
+    let max_steps = own(limits.max_steps).unwrap_or(max_steps);
+    let tool_cap = own(limits.max_tools).unwrap_or(tool_cap);
+    let web_tool_cap = own(limits.web_calls).unwrap_or(web_tool_cap);
     let conversation: &Mutex<Vec<WireMessage>> = &run.conversation;
     let cancel = run.cancel.clone();
     let shows_progress = mode.shows_progress();
@@ -2330,7 +2412,11 @@ async fn run_loop<R: tauri::Runtime>(
     // per-name cap. Default 10; a profile can raise it (web_tool_cap) for heavy fetching.
     const DEFAULT_WEB_TOOL_CALL_CAP: usize = 10;
     let web_tool_cap = if web_tool_cap > 0 { web_tool_cap } else { DEFAULT_WEB_TOOL_CALL_CAP };
-    let mut budget = TurnBudget::default();
+    let mut budget = TurnBudget {
+        max_tool_calls: own(limits.total_calls).unwrap_or(GLOBAL_TOOL_CALL_CAP),
+        max_secs: limits.minutes.filter(|m| *m > 0).map_or(TURN_WALL_BUDGET_SECS, |m| m.saturating_mul(60).min(86_400)),
+        ..Default::default()
+    };
     // Discovery mode: names of external tools the model has loaded this run via `find_tools`.
     // Discovery mode: tools the model has loaded via `find_tools`, oldest first. A Vec rather than
     // a set because the order IS the eviction policy: the set only ever grew, so six find_tools
@@ -2359,6 +2445,7 @@ async fn run_loop<R: tauri::Runtime>(
         .map(|t| t.function.name.clone())
         .chain(["find_tools".to_string(), "use_skill".to_string()])
         .collect(), web_tool_cap);
+    guards.tool_name_cap = own(limits.calls_per_tool).unwrap_or(TOOL_NAME_CALL_CAP);
     // Discovery mode is only meaningful once there are more tools than we'd send wholesale.
     let discover_active = discover_tools && discovery_needed(tool_groups);
     // How the run ends (harness item 9). A response cut short (Stop, the time limit, the model
@@ -2373,7 +2460,7 @@ async fn run_loop<R: tauri::Runtime>(
             .unwrap_or(RunOutcome::Completed)
     };
     // The turn's wall-clock deadline, also given to the forced final answer (harness item 11).
-    let turn_deadline = run_start + std::time::Duration::from_secs(TURN_WALL_BUDGET_SECS);
+    let turn_deadline = run_start + std::time::Duration::from_secs(budget.max_secs);
     // Steps held back for the verification pass, as its call and time allowances already are
     // (harness item 11): a good answer on the last step used to start verification and then end
     // on the step-limit error. Only usable once verification has started.
@@ -2398,11 +2485,12 @@ async fn run_loop<R: tauri::Runtime>(
         // caps, so a run that already spent its budget can still afford to re-read and confirm.
         let elapsed = run.journal.step(step, run_start.elapsed().as_secs());
         if let Some(limit) = budget.spent(verified, elapsed) {
+            // A job too (harness item 23): it used to end with nothing written, losing its work.
+            if !streamed_text {
+                ensure_final_answer(backend, model, system_prompt,
+                    options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline, shows_progress).await;
+            }
             if shows_progress {
-                if !streamed_text {
-                    ensure_final_answer(backend, model, system_prompt,
-                        options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
-                }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
             }
@@ -2680,6 +2768,7 @@ async fn run_loop<R: tauri::Runtime>(
                     return Ok(finish(&cut_short, &refused));
                 }
                 continuations += 1;
+                streamed_text = false; // a note about progress, not the report
                 let mut conv = conversation.lock().unwrap();
                 conv.push(WireMessage {
                     role: "user".into(),
@@ -2695,6 +2784,7 @@ async fn run_loop<R: tauri::Runtime>(
             // either take the step or give its real final answer, instead of ending here.
             if !mode.unattended() && narrate_nudges < MAX_NARRATE_NUDGES && looks_like_continuation(&full_text) {
                 narrate_nudges += 1;
+                streamed_text = false; // "Next I'll…" is not an answer, if a limit ends the run later
                 let mut conv = conversation.lock().unwrap();
                 conv.push(WireMessage {
                     role: "user".into(),
@@ -2732,7 +2822,7 @@ async fn run_loop<R: tauri::Runtime>(
                 if !streamed_text {
                     if any_tool_ran {
                         ensure_final_answer(backend, model, system_prompt,
-                            options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
+                            options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline, shows_progress).await;
                     } else {
                         let _ = app.emit("agent-token", TokenEvent { delta: EMPTY_RUN_MESSAGE.into() });
                     }
@@ -2774,7 +2864,7 @@ async fn run_loop<R: tauri::Runtime>(
             if shows_progress {
                 if !streamed_text {
                     ensure_final_answer(backend, model, system_prompt,
-                        options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
+                        options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline, shows_progress).await;
                 }
                 let _ = app.emit("agent-done", DoneEvent { error: None });
                 emit_run_done(None);
@@ -2823,6 +2913,13 @@ async fn run_loop<R: tauri::Runtime>(
                     tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None,
                 });
             };
+
+            if budget.call_is_over(verified) {
+                refuse(Refusal { shown: Shown::CallAndResult, note: format!("[Not run: this turn has used all {} of \
+                    its tool calls. Answer using the results you already have, and say plainly what is missing.]",
+                    budget.max_tool_calls) }, By::Guard);
+                continue;
+            }
 
             if let Some(r) = guards.check(GUARDS_BEFORE_META_TOOLS, name, args) { refuse(r, By::Guard); continue; }
 
@@ -2880,6 +2977,7 @@ async fn run_loop<R: tauri::Runtime>(
                 break;
             }
             let outcome = classify_tool_result(name, &result);
+            let at_limit = guards.note_call(name, args, outcome.failed, &result);
             if run.journal.is_on() {
                 let by = if local_error { By::BadArguments } else if cache_hit { By::Cache } else { By::Tool };
                 note_result(by, outcome.failed, &result);
@@ -3010,6 +3108,11 @@ async fn run_loop<R: tauri::Runtime>(
                     _ => labelled,
                 }
             } else { conv_text };
+            // Outside the label: this part is ours, not the tool's.
+            let conv_text = match at_limit {
+                Some(note) => conv_text + &note,
+                None => conv_text,
+            };
 
             let mut conv = conversation.lock().unwrap();
             conv.push(WireMessage {
@@ -3049,13 +3152,13 @@ async fn run_loop<R: tauri::Runtime>(
     }
     // Hit max steps
     let msg = "Stopped: reached maximum steps without a final answer.".to_string();
+    // The model ran out of steps still working — force it to write up what it has
+    // so the user gets the report rather than a blank window (or, for a job, an empty report).
+    if !streamed_text {
+        ensure_final_answer(backend, model, system_prompt,
+            options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline, shows_progress).await;
+    }
     if shows_progress {
-        // The model ran out of steps still working — force it to write up what it has
-        // so the user gets the report rather than a blank window.
-        if !streamed_text {
-            ensure_final_answer(backend, model, system_prompt,
-                options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline).await;
-        }
         if stopped() {
             let _ = app.emit("agent-done", DoneEvent { error: None });
             emit_run_done(None);
@@ -4126,6 +4229,131 @@ mod tests {
             && m.content.as_deref().unwrap_or("").contains("has been withdrawn")));
     }
 
+    /// A run with one tool, `postcode_find(q)`, whose service answers each postcode differently
+    /// (and everything starting "ZZ" with the same empty list). Returns how it ended, its
+    /// conversation, and for each request whether the tool was offered.
+    async fn postcode_run(replies: Vec<String>, mode: crate::run::RunMode, limits: ModelLimits)
+        -> (RunOutcome, Vec<WireMessage>, Vec<bool>, usize) {
+        use crate::test_rig;
+        struct Places;
+        impl wiremock::Respond for Places {
+            fn respond(&self, r: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let q = r.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.to_string()).unwrap_or_default();
+                wiremock::ResponseTemplate::new(200).set_body_json(if q.starts_with("ZZ") { serde_json::json!([]) }
+                    else { serde_json::json!([{ "postcode": q, "town": format!("Town of {q}") }]) })
+            }
+        }
+        let _data = test_rig::TempDataDir::new();
+        let api = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET")).respond_with(Places).mount(&api).await;
+        let doc = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Postcode", "version": "1" },
+            "paths": { "/find": { "get": { "operationId": "find", "parameters": [
+                { "name": "q", "in": "query", "schema": { "type": "string" } }] } } } }).to_string();
+        let tools = crate::openapi::parse_spec("Postcode", &api.uri(), &doc).unwrap();
+        assert_eq!(tools[0].name, "postcode_find");
+        let groups = vec![ToolGroup { label: "Postcode".into(), description: "Find a postcode".into(),
+            tools: vec![serde_json::from_value(tools[0].schema.clone()).unwrap()] }];
+        let spec = crate::openapi::RegisteredSpec { id: "postcode".into(), title: "Postcode".into(), base_url: api.uri(),
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
+        let model = test_rig::scripted_ollama(replies).await;
+        let app = test_rig::mock_app_with_state();
+        let run = user_says("Look these postcodes up.");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        let outcome = agent_loop(
+            AgentSetup { tool_groups: &groups, openapi_specs: vec![spec], limits,
+                ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp) },
+            &run, mode, app.handle(),
+        ).await.unwrap();
+        let offered = model.received_requests().await.unwrap().iter().map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == "postcode_find"))
+        }).collect();
+        let messages = run.lock().unwrap().clone();
+        (outcome, messages, offered, api.received_requests().await.unwrap().len())
+    }
+
+    fn postcodes(prefix: &str, n: std::ops::Range<usize>) -> Vec<serde_json::Value> {
+        n.map(|i| serde_json::json!({ "q": format!("{prefix}{i}") })).collect()
+    }
+
+    /// Harness item 23: eight calls to one tool used to be the limit however useful they were.
+    #[tokio::test]
+    async fn twenty_different_lookups_finish_and_twenty_identical_ones_are_stopped() {
+        use crate::test_rig::{ollama_text, ollama_tool_calls};
+        let script = (0..4).map(|s| ollama_tool_calls("postcode_find", postcodes("AB", s * 5..s * 5 + 5)))
+            .chain([ollama_text("All twenty are above.")]).collect();
+        let (outcome, messages, _, fetched) = postcode_run(script, crate::run::RunMode::Chat, Default::default()).await;
+        assert_eq!(outcome, RunOutcome::Completed);
+        assert_eq!(fetched, 20, "every lookup reached the service");
+        assert!((0..20).all(|i| messages.iter().any(|m| m.role == "tool"
+            && m.content.as_deref().unwrap_or("").contains(&format!("Town of AB{i}\"")))));
+
+        // The same lookup twenty times in one reply: fetched once, then refused.
+        let script = vec![ollama_tool_calls("postcode_find", vec![serde_json::json!({ "q": "AB1" }); 20]), ollama_text("Done.")];
+        let (_, messages, offered, fetched) = postcode_run(script, crate::run::RunMode::Chat, Default::default()).await;
+        assert_eq!(fetched, 1);
+        let refused = messages.iter().filter(|m| m.role == "tool" && m.content.as_deref().unwrap_or("").contains("STOP calling it")).count();
+        assert!(refused >= 10, "{refused} refused");
+        assert_eq!(offered, [true, false]);
+
+        // And one at a time: the repeat guard ends the run.
+        let script = (0..20).map(|_| ollama_tool_calls("postcode_find", vec![serde_json::json!({ "q": "AB1" })])).collect();
+        let (outcome, _, _, fetched) = postcode_run(script, crate::run::RunMode::Chat, Default::default()).await;
+        assert!(matches!(outcome, RunOutcome::Blocked { .. }), "{outcome:?}");
+        assert_eq!(fetched, 1);
+    }
+
+    /// Harness item 23: the tool used to go only after a call over the limit had been refused,
+    /// which cost another step.
+    #[tokio::test]
+    async fn a_tool_at_its_limit_is_missing_from_the_next_request() {
+        use crate::test_rig::{ollama_text, ollama_tool_calls};
+        // Different postcodes, but nothing is ever found: the eighth fruitless call is the last.
+        // (The first empty answer is news; the rest are not.)
+        let script = || vec![ollama_tool_calls("postcode_find", postcodes("ZZ", 0..5)),
+            ollama_tool_calls("postcode_find", postcodes("ZZ", 5..9)), ollama_text("None of them exist.")];
+        let (_, messages, offered, fetched) = postcode_run(script(), crate::run::RunMode::Chat, Default::default()).await;
+        assert_eq!(offered, [true, true, false]);
+        assert_eq!(fetched, 9, "no call was refused first");
+        assert!(messages.iter().any(|m| m.role == "tool" && m.content.as_deref().unwrap_or("").contains("has reached its limit")),
+            "the model is told why it went");
+        // A model with a limit of its own.
+        let own = ModelLimits { calls_per_tool: Some(4), ..Default::default() };
+        let (_, _, offered, _) = postcode_run(script(), crate::run::RunMode::Chat, own).await;
+        assert_eq!(offered[..2], [true, false]);
+    }
+
+    /// Harness item 23: a run that uses everything up, in a chat or a job, still gets one request
+    /// without tools, and what it says is kept.
+    #[tokio::test]
+    async fn some_budget_is_always_left_for_the_final_answer() {
+        use crate::test_rig::{ollama_text, ollama_tool_calls};
+        let job = || crate::run::RunMode::Job(Default::default());
+        const ANSWER: &str = "Here is what the lookups found before the limit was reached.";
+        let calls = ModelLimits { total_calls: Some(10), ..Default::default() };
+        let steps = ModelLimits { max_steps: Some(2), ..Default::default() };
+        for mode in [crate::run::RunMode::Chat, job()] {
+            // 40 new lookups in one reply: the overall limit stops them part way.
+            let script = vec![ollama_tool_calls("postcode_find", postcodes("AB", 0..40)), ollama_text(ANSWER)];
+            let (outcome, messages, offered, fetched) = postcode_run(script, mode.clone(), calls.clone()).await;
+            assert_eq!(outcome, RunOutcome::OutOfBudget { limit: "tool calls".into() });
+            assert_eq!(fetched, 10);
+            assert_eq!(offered, [true, false]);
+            assert_eq!(messages.last().unwrap().content.as_deref(), Some(ANSWER));
+
+            let script = vec![ollama_tool_calls("postcode_find", postcodes("AB", 0..1)),
+                ollama_tool_calls("postcode_find", postcodes("AB", 1..2)), ollama_text(ANSWER)];
+            let (outcome, messages, ..) = postcode_run(script, mode, steps.clone()).await;
+            assert_eq!(outcome, RunOutcome::OutOfBudget { limit: "steps".into() });
+            assert_eq!(messages.last().unwrap().content.as_deref(), Some(ANSWER));
+        }
+        // "Next I'll…" earlier in the run is not an answer.
+        let script = vec![ollama_text("Now I'll look up the postcodes:"),
+            ollama_tool_calls("postcode_find", postcodes("AB", 0..10)), ollama_text(ANSWER)];
+        let (_, messages, ..) = postcode_run(script, crate::run::RunMode::Chat, calls).await;
+        assert_eq!(messages.last().unwrap().content.as_deref(), Some(ANSWER));
+    }
+
     /// Harness item 4: switching a tool off used to only hide it. dispatch_tool ran any built-in
     /// by name, so a guessed or injected delete_file worked in a chat that was only given read_file.
     #[tokio::test]
@@ -4783,7 +5011,7 @@ mod tests {
             prompt: "p".into(), model: "m".into(), system_prompt: None, enabled_builtin_tools: vec![],
             output_file: None, created_at: chrono::Utc::now(), last_run_at: None, profile_id: None,
             profile_name: None, profile_context: None, steps: vec![], catch_up: true,
-            allow_code_exec: false, allow_changes: false, allowed_actions: vec![], num_ctx: None, finish_conditions: vec![],
+            allow_code_exec: false, allow_changes: false, allowed_actions: vec![], num_ctx: None, finish_conditions: vec![], model_limits: None,
         };
         let run = crate::jobs::run_scheduled_job(app.handle(), job).await;
         match &run.outcome {

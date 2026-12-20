@@ -1,3 +1,4 @@
+import type { ModelLimits } from "./modelLimits";
 export type JobScheduleType = "Daily" | "Interval" | "Weekly" | "Manual";
 
 export interface JobSchedule {
@@ -84,6 +85,8 @@ export interface ScheduledJob {
   num_ctx?: number | null;
   /** What must be true when the run ends; checked after the run (harness item 16). */
   finish_conditions?: FinishCondition[];
+  /** Limits set for the job's model in Admin → Models, as they were when it was saved (harness item 23). */
+  model_limits?: ModelLimits | null;
 }
 
 /** One action a job may take without asking. Mirrors `policy::Allowed`. */
@@ -106,13 +109,16 @@ export function describeFinishCondition(c: FinishCondition): string {
 
 export const JOB_DEFAULT_NUM_CTX = 32768;
 
-/** The context size a job runs with: its own, else its profile's when saved, else 32768.
+/** The context size a job runs with: its own, else its profile's when saved, else its model's,
+ *  else 32768.
  *  Mirrors `jobs::job_num_ctx` in Rust. */
-export function jobContextSize(job: Pick<ScheduledJob, "num_ctx" | "profile_context">): number {
+export function jobContextSize(job: Pick<ScheduledJob, "num_ctx" | "profile_context" | "model_limits">): number {
   const own = job.num_ctx;
   if (own && own > 0) return own;
   const prof = job.profile_context?.num_ctx;
   if (prof && prof > 0) return prof;
+  const model = job.model_limits?.num_ctx;
+  if (model && model > 0) return model;
   return JOB_DEFAULT_NUM_CTX;
 }
 

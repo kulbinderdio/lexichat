@@ -79,6 +79,10 @@ pub struct ScheduledJob {
     /// finishes; a run that fails one is recorded as failed, naming it. Empty: as before.
     #[serde(default)]
     pub finish_conditions: Vec<FinishCondition>,
+    /// Limits set for this job's model in Admin → Models (harness item 23), as they were when the job
+    /// was saved.
+    #[serde(default)]
+    pub model_limits: Option<crate::ollama::ModelLimits>,
 }
 
 fn default_catch_up() -> bool { true }
@@ -654,8 +658,10 @@ pub async fn execute_job<R: tauri::Runtime>(
     // Harness item 10: every job has a context size (its own, else its profile's, else 32768). It
     // goes to the model, and the agent loop trims old tool results to fit it — without one, the
     // server applied its own small default and cut from the front: the system prompt went first.
+    let limits = job.model_limits.clone().unwrap_or_default();
     let options = Some(crate::ollama::ChatOptions {
         num_ctx: Some(job_num_ctx(job) as i32),
+        think: limits.reasoning.as_deref().and_then(|r| match r { "on" => Some(true), "off" => Some(false), _ => None }),
         ..Default::default()
     });
 
@@ -726,6 +732,7 @@ pub async fn execute_job<R: tauri::Runtime>(
                 max_steps: 25,
                 discover_tools: false, // jobs keep the deterministic LLM pre-flight
                 skills: Vec::new(), // interactive only
+                limits: limits.clone(),
                 ..crate::ollama::AgentSetup::basic(&backend, &job.model, &system_prompt, &temp_mcp)
             },
             &run, crate::run::RunMode::Job(grants_of(job)), app,
@@ -764,6 +771,7 @@ pub async fn execute_job<R: tauri::Runtime>(
                 max_steps: 25,
                 discover_tools: false, // jobs keep the deterministic LLM pre-flight
                 skills: Vec::new(), // interactive only
+                limits: limits.clone(),
                 ..crate::ollama::AgentSetup::basic(&backend, &job.model, &system_prompt, &state.mcp_connections)
             },
             &run, crate::run::RunMode::Job(grants_of(job)), app,
@@ -799,10 +807,12 @@ pub async fn execute_job<R: tauri::Runtime>(
     (started_at, output, trace, outcome)
 }
 
-/// The context size a job runs with: its own, else its profile's when it was saved, else 32768.
+/// The context size a job runs with: its own, else its profile's when it was saved (which already
+/// takes the model's into account), else its model's, else 32768.
 pub fn job_num_ctx(job: &ScheduledJob) -> u32 {
     job.num_ctx
         .or_else(|| job.profile_context.as_ref().and_then(|c| c.num_ctx))
+        .or_else(|| job.model_limits.as_ref().and_then(|l| l.num_ctx))
         .filter(|n| *n > 0)
         .unwrap_or(32768)
 }
@@ -1026,7 +1036,7 @@ mod tests {
             allow_code_exec: false,
             allow_changes: false,
             allowed_actions: vec![],
-            num_ctx: None, finish_conditions: vec![],
+            num_ctx: None, finish_conditions: vec![], model_limits: None,
         }
     }
 
@@ -1581,6 +1591,36 @@ mod tests {
             other => panic!("expected failed, got {other:?}"),
         }
         assert_eq!(run.output, REPORT, "the report is still kept on the run");
+    }
+
+    /// Harness item 23: a job runs with its model's own limits, and when it reaches one it still
+    /// writes up what it found.
+    #[tokio::test]
+    async fn a_job_uses_its_models_limits_and_still_reports() {
+        use tauri::Manager;
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut script: Vec<String> = (0..3).map(|i| crate::test_rig::ollama_tool_call(
+            "get_current_datetime", serde_json::json!({ "attempt": i }))).collect();
+        script.push(crate::test_rig::ollama_text("Three checks made; stopped at the limit."));
+        let model = crate::test_rig::scripted_ollama(script).await;
+        let app = crate::test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        *state.backend.lock().unwrap() = crate::ollama::Backend::ollama(model.uri());
+        let mut job = test_job("Limited");
+        job.enabled_builtin_tools = vec!["get_current_datetime".into()];
+        job.model_limits = Some(crate::ollama::ModelLimits { max_steps: Some(3), num_ctx: Some(8192),
+            reasoning: Some("off".into()), ..Default::default() });
+        state.jobs.lock().unwrap().push(job.clone());
+
+        let run = super::run_scheduled_job(app.handle(), job).await;
+
+        assert_eq!(run.outcome, Some(RunOutcome::OutOfBudget { limit: "steps".into() }));
+        assert_eq!(run.output, "Three checks made; stopped at the limit.");
+        let sent = model.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 4, "three steps and the answer");
+        let body: serde_json::Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(body["options"]["num_ctx"], 8192);
+        assert_eq!(body["think"], false);
     }
 
     /// Harness item 9: a job that ran out of budget used to be recorded as a success.

@@ -92,3 +92,25 @@ test("a cautious web fetch prompt explains itself and can allow the site for thi
   expect(calls.filter(c => c.cmd === "respond_permission").map(c => c.args))
     .toEqual([{ args: { id: 21, answer: "host" } }]);
 });
+
+// Harness item 23: limits set for a model in Settings go out with that model's messages.
+test("limits set for a model are saved and sent with its messages", async ({ page }) => {
+  await page.goto("/");
+  await page.getByPlaceholder("Message…").waitFor();
+  await page.getByTitle("Admin", { exact: true }).click();
+  await page.getByRole("button", { name: /Models/ }).click();
+  await page.getByTitle("Limits for llama3").click();
+  const form = page.getByRole("group", { name: "Limits for llama3" });
+  await form.getByLabel(/Calls to one tool/).fill("4");
+  await form.getByLabel(/^Context size/).fill("8192");
+  await form.getByLabel(/Reasoning/).selectOption("off");
+  await page.getByRole("button", { name: "Done" }).click();
+
+  await page.getByPlaceholder("Message…").fill("hi");
+  await page.getByPlaceholder("Message…").press("Enter");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const sent = () => page.evaluate(() => (window as any).__mockCalls.filter((c: any) => c.cmd === "send_message")
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    .map(({ args: { args: a } }: any) => [a.model, a.num_ctx, a.think, a.model_limits]));
+  await expect.poll(sent).toEqual([["llama3", 8192, false, { calls_per_tool: 4, num_ctx: 8192, reasoning: "off" }]]);
+});

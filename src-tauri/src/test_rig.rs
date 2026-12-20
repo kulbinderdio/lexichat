@@ -84,10 +84,15 @@ pub(crate) fn ollama_text(text: &str) -> String {
 
 /// One streamed Ollama response that calls a single tool.
 pub(crate) fn ollama_tool_call(name: &str, args: serde_json::Value) -> String {
+    ollama_tool_calls(name, vec![args])
+}
+
+/// One streamed Ollama response that calls the same tool once for each of `args`.
+pub(crate) fn ollama_tool_calls(name: &str, args: Vec<serde_json::Value>) -> String {
+    let calls: Vec<_> = args.into_iter()
+        .map(|a| serde_json::json!({ "function": { "name": name, "arguments": a } })).collect();
     let msg = serde_json::json!({
-        "message": { "role": "assistant", "content": "",
-                     "tool_calls": [{ "function": { "name": name, "arguments": args } }] },
-        "done": false });
+        "message": { "role": "assistant", "content": "", "tool_calls": calls }, "done": false });
     let end = serde_json::json!({ "message": { "role": "assistant", "content": "" }, "done": true });
     format!("{msg}\n{end}\n")
 }

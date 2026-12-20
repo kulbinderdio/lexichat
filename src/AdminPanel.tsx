@@ -5,6 +5,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { buildExportEnvelope, parseImport, mergeImport, type SkillBundle } from "./profileIO";
 import { fileAccessFor } from "./fileAccess";
+import { setModelLimit, type ModelLimits } from "./modelLimits";
+import { ModelLimitsForm } from "./ModelLimitsForm";
 import { useBuiltinTools, switchable, globallyOn } from "./builtinTools";
 import { ChatParams, DEFAULT_CHAT_PARAMS, ChatParamsDefaults, AdvancedParamsContent } from "./ChatParamsPanel";
 
@@ -166,6 +168,8 @@ export interface ServerConfig {
   // The curated subset actually shown in the chat dropdown. Small pools auto-enable all
   // (non-embedding); large ones start empty so the user picks. `undefined` = not curated yet.
   models?: string[];
+  // Limits set for particular models, by model name (harness item 23). Kept through a refetch.
+  modelLimits?: Record<string, ModelLimits>;
 }
 
 // Above this many chat models in a freshly-fetched catalog, don't auto-enable — make the user
@@ -1764,6 +1768,8 @@ function ModelsTab({ settings, onChange }: { settings: AppSettings; onChange: (s
   const [newModel, setNewModel] = useState<Record<string, string>>({});
   const [search, setSearch] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState("");
+  // The model whose limits are open, as [server id, model name].
+  const [openLimits, setOpenLimits] = useState<[string, string] | null>(null);
   // Ollama runtime facts per server: modelName -> {size, loaded}. Only local servers have these.
   const [managed, setManaged] = useState<Record<string, Record<string, ManagedInfo>>>({});
   // In-flight pull per server (null = none). Progress arrives on the "model-pull" event.
@@ -1891,19 +1897,29 @@ function ModelsTab({ settings, onChange }: { settings: AppSettings; onChange: (s
               </div>
             )}
 
-            <div style={{ maxHeight: 280, overflowY: "auto", border: "1px solid var(--border-color,#333)", borderRadius: 6 }}>
+            <div style={{ maxHeight: openLimits?.[0] === s.id ? 560 : 280, overflowY: "auto", border: "1px solid var(--border-color,#333)", borderRadius: 6 }}>
               {shown.length === 0
                 ? <div className="admin-empty" style={{ padding: 10 }}>{pool.length === 0 ? "No models yet — Refresh or add one below." : "No matches."}</div>
                 : shown.map(m => {
                     const embed = isEmbeddingModel(m);
                     const info = managed[s.id]?.[m];
                     const isOllama = s.provider === "ollama";
+                    const limits = s.modelLimits?.[m];
+                    const limitsOpen = openLimits?.[0] === s.id && openLimits[1] === m;
                     return (
-                      <label key={m} className="admin-row" style={{ cursor: "pointer", opacity: embed && !enabled.has(m) ? 0.55 : 1 }}>
+                      <div key={m}>
+                      <label className="admin-row" style={{ cursor: "pointer", opacity: embed && !enabled.has(m) ? 0.55 : 1 }}>
                         <input type="checkbox" checked={enabled.has(m)} onChange={e => toggle(s, m, e.target.checked)} />
                         <span style={{ flex: 1, fontFamily: "monospace", fontSize: 12 }}>{m}</span>
                         {info?.loaded && <span style={{ fontSize: 10, color: "#3f9d58", border: "1px solid currentColor", borderRadius: 4, padding: "0 4px" }}>loaded</span>}
                         {embed && <span style={{ fontSize: 10, opacity: 0.6, border: "1px solid currentColor", borderRadius: 4, padding: "0 4px" }}>embedding</span>}
+                        {!embed && (
+                          <button className="link-btn" aria-expanded={limitsOpen} title={`Limits for ${m}`}
+                            style={limits ? { color: "var(--accent)" } : undefined}
+                            onClick={e => { e.preventDefault(); e.stopPropagation(); setOpenLimits(limitsOpen ? null : [s.id, m]); }}>
+                            {limits ? "Limits set" : "Limits"}
+                          </button>
+                        )}
                         {isOllama && info && info.size > 0 && (
                           <span style={{ fontSize: 11, opacity: 0.6, fontVariantNumeric: "tabular-nums", minWidth: 54, textAlign: "right" }}>{fmtSize(info.size)}</span>
                         )}
@@ -1912,6 +1928,12 @@ function ModelsTab({ settings, onChange }: { settings: AppSettings; onChange: (s
                             onClick={e => { e.preventDefault(); e.stopPropagation(); doDelete(s, m); }}>✕</button>
                         )}
                       </label>
+                      {limitsOpen && (
+                        <ModelLimitsForm model={m} limits={limits ?? {}}
+                          onChange={(key, value) => onChange({ ...settings, servers: setModelLimit(servers, s.id, m, key, value) })}
+                          onClear={() => patch(s.id, { modelLimits: Object.fromEntries(Object.entries(s.modelLimits ?? {}).filter(([name]) => name !== m)) })} />
+                      )}
+                      </div>
                     );
                   })
               }

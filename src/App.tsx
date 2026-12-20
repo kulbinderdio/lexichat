@@ -9,7 +9,7 @@ import { Settings, RotateCcw, Bug, Paperclip, Info, Clock, PanelLeft, BarChart3,
 import { JobsPanel } from "./JobsPanel";
 import type { JobRun } from "./jobTypes";
 import lexiLogo from "./assets/lexi.png";
-import { AdminPanel, AppSettings, Profile, PromptPreset, ServerConfig, StoredOpenAPISpec, StoredSparqlEndpoint, reconcileCatalog } from "./AdminPanel";
+import { AdminPanel, AppSettings, Profile, PromptPreset, StoredOpenAPISpec, StoredSparqlEndpoint, reconcileCatalog } from "./AdminPanel";
 import { runPython, warmPyodide, drainCodeToolCalls, abortPyodideRun, PyFile, PyDataFile } from "./pyodide/runner";
 import { dedupeRegistry } from "./profileIO";
 import { ChatParamsButton, ChatParams, DEFAULT_CHAT_PARAMS, resolveParams } from "./ChatParamsPanel";
@@ -22,6 +22,7 @@ import { HistoryPanel, ConversationMeta } from "./HistoryPanel";
 import { WikiGraphPanel } from "./WikiGraphPanel";
 import { externalize, storeSecrets } from "./secrets";
 import { fileAccessFor } from "./fileAccess";
+import { serverForModel, chosenContextSize } from "./modelLimits";
 import { chatTools, loadBuiltinTools, type ToolSchema } from "./builtinTools";
 import "./App.css";
 import { describeToolFailure } from "./toolOutcome";
@@ -347,11 +348,6 @@ const decModel = (v: string): { serverId: string; model: string } => {
 
 /// Which server a (serverId, model) selection routes to: the named server if it exists, else the
 /// first server that lists the model, else the first server.
-function serverForModel(servers: ServerConfig[], serverId: string | undefined, model: string): ServerConfig | undefined {
-  if (serverId) { const s = servers.find(x => x.id === serverId); if (s) return s; }
-  return servers.find(s => (s.models ?? []).includes(model)) ?? servers[0];
-}
-
 function dedupeById<T extends { id: string }>(items: T[]): T[] {
   const seen = new Set<string>();
   return items.filter(item => { if (seen.has(item.id)) return false; seen.add(item.id); return true; });
@@ -3100,10 +3096,13 @@ export default function App() {
       const lightweightProfile = ctxOpenAPI.length + ctxSparql.length + ctxMCP.length === 0
         && !(activeProfile?.allowCodeTools || forceAllowCodeToolsRef.current)
         && !runPythonMaster;
-      const effectiveThink = resolved.think ?? (lightweightProfile ? false : null);
-      const effectiveNumCtx = (lightweightProfile && chatParams.numCtx === undefined && chatParams.contextSize === "short")
-        ? 16384
-        : resolved.numCtx;
+      // Next comes what is set for the model itself (harness item 23), then these defaults.
+      const targetServer = serverForModel(settings.servers ?? [], selectedServerId, selectedModel);
+      const modelLimits = targetServer?.modelLimits?.[selectedModel];
+      const effectiveThink = resolved.think
+        ?? (modelLimits?.reasoning ? modelLimits.reasoning === "on" : lightweightProfile ? false : null);
+      const effectiveNumCtx = chosenContextSize(chatParams, modelLimits)
+        ?? (lightweightProfile ? 16384 : resolved.numCtx);
 
       // MCP servers this profile may use. With no active profile, none are enabled (conservative
       // default) — a profile must opt in. The backend filters strictly by this list.
@@ -3116,7 +3115,6 @@ export default function App() {
           .map(([name]) => name)
       );
 
-      const targetServer = serverForModel(settings.servers ?? [], selectedServerId, selectedModel);
       // Start a fresh usage tally for this turn.
       turnTallyRef.current = {
         start: Date.now(), model: selectedModel,
@@ -3158,6 +3156,7 @@ export default function App() {
           max_tools: (activeProfile?.maxTools ?? settings.maxTools) || null,
           tool_result_limit: activeProfile?.toolResultLimit ?? null,
           web_tool_cap: activeProfile?.webToolCap ?? null,
+          model_limits: modelLimits ?? null,
           allow_code_tools: forceAllowCodeToolsRef.current || (activeProfile?.allowCodeTools ?? false),
           debug_full_context: settings.debugFullContext === true,
           verify_before_done: activeProfile?.verifyBeforeDone === true,
@@ -3428,6 +3427,7 @@ export default function App() {
           globalAllowedDirs={settings.allowedDirs ?? []}
           globalFullDiskAccess={settings.fullDiskAccess === true}
           globalWebReaderFallback={settings.webReaderFallback === true}
+          servers={settings.servers ?? []}
           onClose={() => setView("chat")}
         />
       )}
