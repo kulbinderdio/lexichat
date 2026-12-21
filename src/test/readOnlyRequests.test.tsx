@@ -12,7 +12,7 @@ describe("marking a request as read-only", () => {
   beforeEach(() => {
     vi.mocked(invoke).mockReset();
     vi.mocked(invoke).mockImplementation(async (cmd) =>
-      cmd === "list_openapi_specs" ? [{ id: "ted", title: "TED", base_url: "https://x", tool_count: 4, tools: TOOLS }]
+      cmd === "list_openapi_specs" || cmd === "get_spec_tools" ? [{ id: "ted", title: "TED", base_url: "https://x", tool_count: 4, tools: TOOLS }]
       : cmd === "register_openapi_spec" ? { id: "ted2", title: "TED", base_url: "https://x", tool_count: 4, tools: TOOLS } : undefined);
   });
 

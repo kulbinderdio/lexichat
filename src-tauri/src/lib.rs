@@ -1921,6 +1921,9 @@ fn list_builtin_tools() -> Vec<tools::registry::BuiltinToolInfo> {
 
 #[derive(Deserialize)]
 pub struct RegisterSpecArgs {
+    /// Kept when an API is edited (profiles name their APIs by id); a new API gets a new one.
+    #[serde(default)]
+    pub id: Option<String>,
     pub title: String,
     pub base_url: String,
     pub spec_json: String,
@@ -1955,7 +1958,7 @@ async fn register_openapi_spec(
     state: State<'_, AppState>,
 ) -> Result<SpecInfo, String> {
     let tools = openapi::parse_spec(&args.title, &args.base_url, &args.spec_json)?;
-    let id = uuid_v4();
+    let id = args.id.filter(|id| !id.is_empty()).unwrap_or_else(uuid_v4);
     let info = SpecInfo {
         id: id.clone(),
         title: args.title.clone(),
@@ -3245,6 +3248,22 @@ mod tests {
         let history = app.state::<super::AppState>().chat_history();
         assert!(history.is_empty(), "the new chat's history: {:?}",
             history.iter().map(|m| (m.role.clone(), m.content.clone())).collect::<Vec<_>>());
+    }
+
+    /// Editing an API re-registers it. It must keep its id: profiles name their APIs by id, so a
+    /// new one silently took the API out of every profile that used it.
+    #[tokio::test]
+    async fn an_edited_api_keeps_its_id() {
+        use tauri::Manager;
+        let app = crate::test_rig::mock_app_with_state();
+        let spec = r#"{"openapi":"3.0.0","info":{"title":"T","version":"1"},"paths":{"/x":{"get":{"operationId":"getX","responses":{"200":{"description":"ok"}}}}}}"#;
+        let args = |id: Option<&str>| serde_json::from_value::<super::RegisterSpecArgs>(serde_json::json!({
+            "id": id, "title": "Members API", "base_url": "https://members.example", "spec_json": spec })).unwrap();
+        let edited = super::register_openapi_spec(args(Some("members")), app.state()).await.unwrap();
+        assert_eq!(edited.id, "members");
+        assert_eq!(app.state::<super::AppState>().openapi_specs.lock().unwrap()[0].id, "members");
+        let new = super::register_openapi_spec(args(None), app.state()).await.unwrap();
+        assert!(!new.id.is_empty() && new.id != "members", "a new API still gets a new id");
     }
 
     /// Harness item 19: the webview sends only the profile's prompt and facts; Rust builds the rest.

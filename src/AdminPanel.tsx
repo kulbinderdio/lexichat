@@ -2081,10 +2081,25 @@ export function extractSpecMeta(json: string): SpecMeta {
   }
 }
 
-export function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; onChange: (s: StoredOpenAPISpec[]) => void }) {
+// Scrolls a form into view when it opens, so it is never left out of sight below a long list.
+function useScrollToForm(open: boolean, which: string | null = null) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open) ref.current?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  }, [open, which]);
+  return ref;
+}
+
+// `inProfile`: the active profile's API ids, or null with no profile. Only those reach the chat,
+// but this tab reads every saved spec, so it can show any API's endpoints.
+export function OpenAPITab({ stored, onChange, inProfile }: {
+  stored: StoredOpenAPISpec[]; onChange: (s: StoredOpenAPISpec[]) => void; inProfile?: string[] | null;
+}) {
   const [specs, setSpecs] = useState<SpecInfo[]>([]);
+  const [read, setRead] = useState(false); // the saved specs have been read once
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const addRef = useScrollToForm(showAdd);
   const [title, setTitle] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [specJson, setSpecJson] = useState("");
@@ -2100,9 +2115,10 @@ export function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; 
   // Distinct categories already in use (for the add/edit datalist).
   const categories = [...new Set(stored.map(s => (s.category || "").trim()).filter(Boolean))].sort();
 
+  // Read every saved spec, not just the ones the active profile has loaded.
   useEffect(() => {
-    invoke<SpecInfo[]>("list_openapi_specs").then(setSpecs).catch(() => {});
-  }, []);
+    invoke<SpecInfo[]>("get_spec_tools", { specs: stored }).then(r => setSpecs(r ?? [])).catch(() => {}).finally(() => setRead(true));
+  }, [stored]);
 
   const resetForm = () => {
     setTitle(""); setBaseUrl(""); setSpecJson(""); setAuth(DEFAULT_AUTH); setCategory(""); setExcludeText(""); setError("");
@@ -2168,7 +2184,7 @@ export function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; 
       const read_only_paths = stored.find(s => s.id === editingId)?.read_only_paths;
       await invoke("remove_openapi_spec", { id: editingId });
       const info = await invoke<SpecInfo>("register_openapi_spec", {
-        args: { title: title.trim(), base_url: baseUrl.trim(), spec_json: specJson.trim(), auth, response_exclude: excludeRules(), read_only_paths: read_only_paths ?? [] }
+        args: { id: editingId, title: title.trim(), base_url: baseUrl.trim(), spec_json: specJson.trim(), auth, response_exclude: excludeRules(), read_only_paths: read_only_paths ?? [] }
       });
       const entry: StoredOpenAPISpec = { id: info.id, title: title.trim(), base_url: baseUrl.trim(), spec_json: specJson.trim(), auth, category: category.trim() || undefined, response_exclude: excludeRules().length ? excludeRules() : undefined, read_only_paths };
       setSpecs(prev => prev.filter(s => s.id !== editingId).concat(info));
@@ -2243,6 +2259,46 @@ export function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; 
         )}
       </section>
 
+        {showAdd && (
+          <div ref={addRef}>
+          <section className="admin-section" style={{ padding: "12px 16px" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="field">
+                <label>OpenAPI JSON Spec</label>
+                <textarea className="admin-input" value={specJson} onChange={e => handleSpecJson(e.target.value)}
+                  placeholder='Paste your OpenAPI JSON spec here — title and base URL will be extracted automatically'
+                  style={{ minHeight: 120, resize: "vertical", fontFamily: "monospace", fontSize: 11 }} />
+              </div>
+              <div className="field">
+                <label>Title</label>
+                <input className="admin-input" value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. My API" />
+              </div>
+              <div className="field">
+                <label>Base URL</label>
+                <input className="admin-input" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://api.example.com" />
+              </div>
+              <div className="field">
+                <label>Category <span style={{ fontWeight: 400, color: "var(--text-tertiary)" }}>(optional — type a new name to create one, or pick an existing)</span></label>
+                <input className="admin-input" list="openapi-category-list" value={category} onChange={e => setCategory(e.target.value)} placeholder="e.g. Finance, Weather, Internal" />
+                <datalist id="openapi-category-list">{categories.map(c => <option key={c} value={c} />)}</datalist>
+              </div>
+              <div className="field">
+                <label>Drop response fields <span style={{ fontWeight: 400, color: "var(--text-tertiary)" }}>(optional, comma-separated — removed before the model sees a result; a name like <code>_links</code> matches at any depth, a path like <code>results.geometry</code> only there)</span></label>
+                <input className="admin-input" value={excludeText} onChange={e => setExcludeText(e.target.value)} placeholder="e.g. _links, results.geometry, meta.raw" />
+              </div>
+              <AuthConfigForm auth={auth} onChange={setAuth} />
+              {error && <div style={{ color: "#f87171", fontSize: 12 }}>{error}</div>}
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn" onClick={resetForm}>Cancel</button>
+                <button className="btn primary" onClick={add} disabled={loading || !title.trim() || !baseUrl.trim() || !specJson.trim()}>
+                  {loading ? "Parsing…" : "Add Spec"}
+                </button>
+              </div>
+            </div>
+          </section>
+          </div>
+        )}
+
       {sortedCats.map(cat => {
          const isCollapsed = !q && collapsedCats.has(cat); // searching forces groups open
          return (
@@ -2279,7 +2335,10 @@ export function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; 
                 </div>
                 <div className="admin-row-sub url" title={storedSpec.base_url}>
                   {shortUrl(storedSpec.base_url || "").shown}
-                  {rustSpec ? ` · ${rustSpec.tool_count} tools` : isEnabled ? " · loading…" : " · disabled"}
+                  {!isEnabled ? " · disabled"
+                    : rustSpec ? ` · ${rustSpec.tool_count} tools${inProfile === null ? " · no profile active"
+                        : inProfile && !inProfile.includes(storedSpec.id) ? " · not in this profile" : ""}`
+                    : read ? " · couldn't read this spec" : " · loading…"}
                 </div>
               </div>
               {isBuiltin ? (
@@ -2370,53 +2429,17 @@ export function OpenAPITab({ stored, onChange }: { stored: StoredOpenAPISpec[]; 
          );
         })}
 
-        {showAdd && (
-          <section className="admin-section" style={{ padding: "12px 16px" }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div className="field">
-                <label>OpenAPI JSON Spec</label>
-                <textarea className="admin-input" value={specJson} onChange={e => handleSpecJson(e.target.value)}
-                  placeholder='Paste your OpenAPI JSON spec here — title and base URL will be extracted automatically'
-                  style={{ minHeight: 120, resize: "vertical", fontFamily: "monospace", fontSize: 11 }} />
-              </div>
-              <div className="field">
-                <label>Title</label>
-                <input className="admin-input" value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. My API" />
-              </div>
-              <div className="field">
-                <label>Base URL</label>
-                <input className="admin-input" value={baseUrl} onChange={e => setBaseUrl(e.target.value)} placeholder="https://api.example.com" />
-              </div>
-              <div className="field">
-                <label>Category <span style={{ fontWeight: 400, color: "var(--text-tertiary)" }}>(optional — type a new name to create one, or pick an existing)</span></label>
-                <input className="admin-input" list="openapi-category-list" value={category} onChange={e => setCategory(e.target.value)} placeholder="e.g. Finance, Weather, Internal" />
-                <datalist id="openapi-category-list">{categories.map(c => <option key={c} value={c} />)}</datalist>
-              </div>
-              <div className="field">
-                <label>Drop response fields <span style={{ fontWeight: 400, color: "var(--text-tertiary)" }}>(optional, comma-separated — removed before the model sees a result; a name like <code>_links</code> matches at any depth, a path like <code>results.geometry</code> only there)</span></label>
-                <input className="admin-input" value={excludeText} onChange={e => setExcludeText(e.target.value)} placeholder="e.g. _links, results.geometry, meta.raw" />
-              </div>
-              <AuthConfigForm auth={auth} onChange={setAuth} />
-              {error && <div style={{ color: "#f87171", fontSize: 12 }}>{error}</div>}
-              <div style={{ display: "flex", gap: 8 }}>
-                <button className="btn" onClick={resetForm}>Cancel</button>
-                <button className="btn primary" onClick={add} disabled={loading || !title.trim() || !baseUrl.trim() || !specJson.trim()}>
-                  {loading ? "Parsing…" : "Add Spec"}
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
     </div>
   );
 }
 
 // ── SPARQL tab ────────────────────────────────────────────────────────────────
 
-function SparqlTab({ stored, onChange }: { stored: StoredSparqlEndpoint[]; onChange: (s: StoredSparqlEndpoint[]) => void }) {
+export function SparqlTab({ stored, onChange }: { stored: StoredSparqlEndpoint[]; onChange: (s: StoredSparqlEndpoint[]) => void }) {
   const [infos, setInfos] = useState<SparqlInfo[]>([]);
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const addRef = useScrollToForm(showAdd);
   const [title, setTitle] = useState("");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [prefixes, setPrefixes] = useState("");
@@ -2613,6 +2636,20 @@ function SparqlTab({ stored, onChange }: { stored: StoredSparqlEndpoint[]; onCha
           <div className="admin-empty">No SPARQL endpoints registered. Add one to query linked-data services.</div>
         )}
 
+        {showAdd && (
+          <div ref={addRef}>
+          <section className="admin-section" style={{ padding: "12px 16px" }}>
+            {formBody}
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              <button className="btn" onClick={resetForm}>Cancel</button>
+              <button className="btn primary" onClick={add} disabled={loading || !title.trim() || !endpointUrl.trim()}>
+                {loading ? "Saving…" : "Add Endpoint"}
+              </button>
+            </div>
+          </section>
+          </div>
+        )}
+
         {stored.map(ep => {
           const isBuiltin = BUILTIN_SPARQL_ENDPOINT_IDS.has(ep.id);
           const isEnabled = ep.enabled !== false;
@@ -2715,17 +2752,6 @@ function SparqlTab({ stored, onChange }: { stored: StoredSparqlEndpoint[]; onCha
           );
         })}
 
-        {showAdd && (
-          <section className="admin-section" style={{ padding: "12px 16px" }}>
-            {formBody}
-            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-              <button className="btn" onClick={resetForm}>Cancel</button>
-              <button className="btn primary" onClick={add} disabled={loading || !title.trim() || !endpointUrl.trim()}>
-                {loading ? "Saving…" : "Add Endpoint"}
-              </button>
-            </div>
-          </section>
-        )}
       </div>
       {!showAdd && !editingId && (
         <div className="admin-footer-bar">
@@ -2738,7 +2764,7 @@ function SparqlTab({ stored, onChange }: { stored: StoredSparqlEndpoint[]; onCha
 
 // ── MCP tab ───────────────────────────────────────────────────────────────────
 
-function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s: StoredMCPServer[]) => void }) {
+export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s: StoredMCPServer[]) => void }) {
   const [servers, setServers] = useState<MCPServerInfo[]>([]);
   const [showAdd, setShowAdd] = useState(false);
   const [name, setName] = useState("");
@@ -2748,6 +2774,7 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
   const [enableApps, setEnableApps] = useState(false);
   const [auth, setAuth] = useState<AuthConfig>(DEFAULT_AUTH);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const addRef = useScrollToForm(showAdd, editingId);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -2863,12 +2890,57 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
     onChange(updated);
   };
 
+  const form = (
+          <div ref={addRef}>
+          <section className="admin-section" style={{ padding: "12px 16px" }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="field"><label>Server name</label>
+                <input className="admin-input" value={name} onChange={e => setName(e.target.value)} placeholder="My MCP Server" />
+              </div>
+              <div className="field">
+                <label>Command or URL</label>
+                <input className="admin-input" value={command} onChange={e => setCommand(e.target.value)}
+                  placeholder="https://example.com/mcp  or  npx -y @mcp/server" style={{ fontFamily: "monospace" }} />
+                {command.startsWith("http") && (
+                  <span style={{ fontSize: 10, color: "#4ade80", marginTop: 2 }}>✓ Remote HTTP server</span>
+                )}
+              </div>
+              {!isHttp && (
+                <div className="field"><label>Arguments (space-separated)</label>
+                  <input className="admin-input" value={argsStr} onChange={e => setArgsStr(e.target.value)}
+                    placeholder="-y @modelcontextprotocol/server-filesystem /path" style={{ fontFamily: "monospace" }} />
+                </div>
+              )}
+              <div className="field"><label>Environment variables (KEY=VALUE per line, optional)</label>
+                <textarea className="admin-input" value={envStr} onChange={e => setEnvStr(e.target.value)}
+                  placeholder={"API_KEY=abc123\nBASE_URL=https://..."} rows={3}
+                  style={{ fontFamily: "monospace", fontSize: 11, resize: "vertical" }} />
+              </div>
+              {isHttp && <AuthConfigForm auth={auth} onChange={setAuth} />}
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+                <input type="checkbox" checked={enableApps} onChange={e => setEnableApps(e.target.checked)} />
+                Enable interactive apps (UI) — lets this server render sandboxed HTML in chat
+              </label>
+              {error && <div style={{ color: "#f87171", fontSize: 12 }}>{error}</div>}
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn" onClick={closeForm}>Cancel</button>
+                <button className="btn primary" onClick={add} disabled={loading || !name.trim() || !command.trim()}>
+                  {loading ? "Connecting…" : editingId ? "Save changes" : "Add Server"}
+                </button>
+              </div>
+            </div>
+          </section>
+          </div>
+  );
+
   return (
     <div className="admin-scroll" style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <div style={{ flex: 1 }}>
         {stored.length === 0 && !showAdd && (
           <div className="admin-empty">No MCP servers connected. Add a server to extend LexiChat with custom tools.</div>
         )}
+
+        {showAdd && !editingId && form}
 
         {stored.map(storedSrv => {
           // Overlay runtime connection status from Rust state (may be absent if server
@@ -2911,6 +2983,7 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
                 onClick={() => startEdit(storedSrv)}>Edit</button>
               <button className="icon-btn danger" onClick={() => remove(storedSrv.id)}>✕</button>
             </div>
+            {showAdd && editingId === storedSrv.id && form}
             {expanded.has(storedSrv.id) && (
               <div style={{ paddingLeft: 28 }}>
                 {srvError && <div style={{ fontSize: 11, color: "#f87171", padding: "4px 16px" }}>{srvError}</div>}
@@ -2975,46 +3048,6 @@ function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChange: (s:
           );
         })}
 
-        {showAdd && (
-          <section className="admin-section" style={{ padding: "12px 16px" }}>
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div className="field"><label>Server name</label>
-                <input className="admin-input" value={name} onChange={e => setName(e.target.value)} placeholder="My MCP Server" />
-              </div>
-              <div className="field">
-                <label>Command or URL</label>
-                <input className="admin-input" value={command} onChange={e => setCommand(e.target.value)}
-                  placeholder="https://example.com/mcp  or  npx -y @mcp/server" style={{ fontFamily: "monospace" }} />
-                {command.startsWith("http") && (
-                  <span style={{ fontSize: 10, color: "#4ade80", marginTop: 2 }}>✓ Remote HTTP server</span>
-                )}
-              </div>
-              {!isHttp && (
-                <div className="field"><label>Arguments (space-separated)</label>
-                  <input className="admin-input" value={argsStr} onChange={e => setArgsStr(e.target.value)}
-                    placeholder="-y @modelcontextprotocol/server-filesystem /path" style={{ fontFamily: "monospace" }} />
-                </div>
-              )}
-              <div className="field"><label>Environment variables (KEY=VALUE per line, optional)</label>
-                <textarea className="admin-input" value={envStr} onChange={e => setEnvStr(e.target.value)}
-                  placeholder={"API_KEY=abc123\nBASE_URL=https://..."} rows={3}
-                  style={{ fontFamily: "monospace", fontSize: 11, resize: "vertical" }} />
-              </div>
-              {isHttp && <AuthConfigForm auth={auth} onChange={setAuth} />}
-              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
-                <input type="checkbox" checked={enableApps} onChange={e => setEnableApps(e.target.checked)} />
-                Enable interactive apps (UI) — lets this server render sandboxed HTML in chat
-              </label>
-              {error && <div style={{ color: "#f87171", fontSize: 12 }}>{error}</div>}
-              <div style={{ display: "flex", gap: 8 }}>
-                <button className="btn" onClick={closeForm}>Cancel</button>
-                <button className="btn primary" onClick={add} disabled={loading || !name.trim() || !command.trim()}>
-                  {loading ? "Connecting…" : editingId ? "Save changes" : "Add Server"}
-                </button>
-              </div>
-            </div>
-          </section>
-        )}
       </div>
       {!showAdd && (
         <div className="admin-footer-bar">
@@ -3622,7 +3655,7 @@ export function AdminPanel({ settings, onSave, onClose }: Props) {
           {tab === "images"  && <ImageGenTab settings={draft} onChange={setDraft} />}
           {tab === "skills"  && <SkillsTab  skills={availableSkills} profile={activeProfile} onToggle={toggleSkill} onReload={reloadSkills} />}
           {tab === "models"  && <ModelsTab  settings={draft} onChange={setDraft} />}
-          {tab === "openapi" && <OpenAPITab stored={ctxOpenAPI} onChange={setCtxOpenAPI} />}
+          {tab === "openapi" && <OpenAPITab stored={ctxOpenAPI} onChange={setCtxOpenAPI} inProfile={activeProfile ? activeProfile.enabledOpenapiSpecIds : null} />}
           {tab === "sparql"  && <SparqlTab stored={ctxSparql} onChange={setCtxSparql} />}
           {tab === "mcp"     && <MCPTab stored={ctxMCP} onChange={setCtxMCP} />}
           {tab === "sandbox" && (
