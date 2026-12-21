@@ -2545,6 +2545,22 @@ async fn run_loop<R: tauri::Runtime>(
     // runs exactly once. While true it also grants a small extra budget (below) so a run that spent
     // its allowance can still afford to re-read and confirm.
     let mut verified = false;
+    // The answer the check started from. If the check then runs out of steps or budget, this
+    // answer stands, with a note, instead of the run ending on a limit error.
+    let mut answer_before_check: Option<String> = None;
+    let keep_checked_answer = |answer: &str| {
+        const NOTE: &str = "\n\n(I ran out of steps while double-checking this answer, so the check didn't finish.)";
+        conversation.lock().unwrap().push(WireMessage {
+            role: "assistant".into(), content: Some(format!("{answer}{NOTE}")),
+            tool_calls: None, tool_call_id: None, name: None, images: None,
+        });
+        if shows_progress {
+            let _ = app.emit("agent-token", TokenEvent { delta: NOTE.into() });
+            let _ = app.emit("agent-done", DoneEvent { error: None });
+            emit_run_done(None);
+        }
+        RunOutcome::Completed
+    };
     const VERIFY_PROMPT: &str =
         "Before this is final, verify your answer against what the tools actually returned. Check: \
          (a) did every tool call you relied on SUCCEED — no errors? (b) if you processed a list or \
@@ -2653,6 +2669,9 @@ async fn run_loop<R: tauri::Runtime>(
         // caps, so a run that already spent its budget can still afford to re-read and confirm.
         let elapsed = run.journal.step(step, run_start.elapsed().as_secs());
         if let Some(limit) = budget.spent(verified, elapsed) {
+            if let Some(answer) = answer_before_check.as_deref().filter(|_| !stopped()) {
+                return Ok(keep_checked_answer(answer));
+            }
             // A job too (harness item 23): it used to end with nothing written, losing its work.
             if !streamed_text {
                 ensure_final_answer(backend, model, system_prompt,
@@ -2961,6 +2980,7 @@ async fn run_loop<R: tauri::Runtime>(
             // ensure_final_answer salvage below, which runs without tools.
             if should_verify(mode.unattended(), verify_before_done, verified, any_tool_ran) {
                 verified = true;
+                answer_before_check = Some(full_text.trim().to_string()).filter(|t| !t.is_empty());
                 // Verification must re-read the sources, not the answers it is checking (item 11).
                 read_cache.clear();
                 let _ = app.emit("agent-status", serde_json::json!({ "phase": "Verifying…" }));
@@ -3338,6 +3358,10 @@ async fn run_loop<R: tauri::Runtime>(
         }
         return Ok(if cancel.load(Ordering::SeqCst) { RunOutcome::Cancelled }
                   else { cut_short.unwrap_or(RunOutcome::Completed) });
+    }
+    // The check ran out of steps: the answer it was checking stands.
+    if let Some(answer) = answer_before_check.as_deref() {
+        return Ok(keep_checked_answer(answer));
     }
     // Hit max steps
     let msg = "Stopped: reached maximum steps without a final answer.".to_string();
@@ -5182,6 +5206,37 @@ mod tests {
             vec![], true, 2, no_cancel(), &app).await.unwrap();
         assert_eq!(r, RunOutcome::Completed, "verification gets its own steps, like its call and time allowance");
         assert_eq!(model.received_requests().await.unwrap().len(), 3, "the verification pass ran");
+    }
+
+    /// A check that runs out of its own steps leaves the answer already given standing: no
+    /// step-limit error, and a note that the check didn't finish.
+    #[tokio::test]
+    async fn a_check_that_runs_out_of_steps_keeps_the_answer_given() {
+        use crate::test_rig;
+        use tauri::Listener;
+        let _data = test_rig::TempDataDir::new();
+        let now = |tz: &str| test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({ "timezone": tz }));
+        let model = test_rig::scripted_ollama(vec![
+            now("UTC"),
+            test_rig::ollama_text("It is nine o'clock."),
+            // The check keeps looking and never finishes.
+            now("Europe/London"), now("Europe/Paris"), now("Asia/Tokyo"), now("America/New_York"),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = done.clone();
+        app.listen_any("agent-done", move |e| sink.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+        let conversation = user_says("What time is it?");
+        let r = chat_run(&model.uri(), &conversation, vec![builtin_group(&["get_current_datetime"])],
+            vec![], true, 2, no_cancel(), &app).await.unwrap();
+        assert_eq!(r, RunOutcome::Completed);
+        let done = done.lock().unwrap().clone();
+        assert!(done.iter().all(|d| d["error"].is_null()), "{done:?}");
+        let conv = conversation.lock().unwrap();
+        let last = conv.last().unwrap();
+        assert_eq!(last.role, "assistant");
+        let text = last.content.as_deref().unwrap_or("");
+        assert!(text.starts_with("It is nine o'clock.") && text.contains("double-check"), "{text}");
     }
 
     #[tokio::test]
