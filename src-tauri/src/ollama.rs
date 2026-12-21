@@ -1985,6 +1985,8 @@ struct CallGuards {
     // that because the args differ. Past the cap, further calls are refused, not executed.
     // A call that brought something new is taken off again (see `note_call`).
     tool_name_counts: HashMap<String, usize>,
+    // Whether the call `note_call` last saw brought something new (see `free_steps` in the loop).
+    last_call_progress: bool,
     tool_name_cap: usize,
     web_tool_cap: usize,
     // Arguments and results already seen this run, by tool name (hashed).
@@ -2022,7 +2024,7 @@ impl CallGuards {
             seen_results: Default::default(),
             emitted_artifact_titles: Vec::new(),
             ran_python_code: std::collections::HashSet::new(),
-            tool_name_counts: HashMap::new(),
+            tool_name_counts: HashMap::new(), last_call_progress: false,
             withdrawn: std::collections::HashSet::new(),
             unreachable_counts: HashMap::new(),
         }
@@ -2114,6 +2116,7 @@ impl CallGuards {
     /// offered list now, rather than after one more call has been refused; the note says so.
     /// The turn's overall limits still count every call, so endless "new" calls end there.
     fn note_call(&mut self, name: &str, args: &serde_json::Value, failed: bool, result: &str) -> Option<String> {
+        self.last_call_progress = false;
         if name == "run_python" { return None; }
         let hash = |text: &str| {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2122,6 +2125,8 @@ impl CallGuards {
         };
         let new_args = self.seen_args.insert(hash(&args.to_string()));
         let progress = new_args && !failed && self.seen_results.insert(hash(result));
+        // Not the web tools or the clock either: their answer is new every time.
+        self.last_call_progress = progress && !is_web_tool(name) && name != "get_current_datetime";
         let cap = self.cap_for(name);
         let count = self.tool_name_counts.entry(name.to_string()).or_insert(0);
         // Not the web tools: every search and every page is "new", so their cap would never bite.
@@ -2650,8 +2655,13 @@ async fn run_loop<R: tauri::Runtime>(
     // on the step-limit error. Only usable once verification has started.
     const VERIFY_EXTRA_STEPS: usize = 3;
     let stopped = || cancel.load(Ordering::SeqCst);
-    for step in 0..max_steps.saturating_add(VERIFY_EXTRA_STEPS) {
-        if step >= max_steps && !verified { break; }
+    // Steps that only brought new results don't use up the step limit, up to as many again
+    // (harness item 23 left over): a model looking up 20 things one per step was stopped at 12.
+    // The turn's tool-call and time limits still count every call, so a runaway ends there.
+    let mut free_steps = 0usize;
+    for step in 0.. {
+        let limit = max_steps.saturating_add(free_steps);
+        if step >= limit.saturating_add(if verified { VERIFY_EXTRA_STEPS } else { 0 }) { break; }
         run.journal.stop_point(&cancel);
         // Stop requested — end the run cleanly before doing any more work.
         if cancel.load(Ordering::SeqCst) {
@@ -3052,6 +3062,7 @@ async fn run_loop<R: tauri::Runtime>(
         }
 
         // Dispatch each tool call
+        let mut progress_calls = 0usize;
         for call in &tool_calls {
             // Stop may have been pressed while the step was still streaming, before this loop
             // began. Don't start another outbound call — remaining ones are closed out below.
@@ -3187,6 +3198,7 @@ async fn run_loop<R: tauri::Runtime>(
             }
             let outcome = classify_tool_result(name, &result);
             let at_limit = guards.note_call(name, args, outcome.failed, &result);
+            if guards.last_call_progress { progress_calls += 1; }
             if run.journal.is_on() {
                 let by = if local_error { By::BadArguments } else if cache_hit { By::Cache } else { By::Tool };
                 note_result(by, outcome.failed, &result);
@@ -3333,6 +3345,10 @@ async fn run_loop<R: tauri::Runtime>(
                 images: None,
             });
         }
+
+        // A step whose every call brought something new is progress (updating the plan aside).
+        let counted = tool_calls.iter().filter(|c| c.function.name != crate::task_plan::TOOL).count();
+        if counted > 0 && progress_calls == counted && free_steps < max_steps { free_steps += 1; }
 
         // Any call left unanswered by a Stop gets an explicit cancelled result, so the next
         // user message doesn't make the model re-run it thinking it never returned. Count the
@@ -4516,6 +4532,31 @@ mod tests {
         assert_eq!(fetched, 1);
     }
 
+    /// Harness item 23 left over: steps that each bring something new don't use up the step limit,
+    /// up to as many again. Twenty lookups one per step used to stop at 12.
+    #[tokio::test]
+    async fn twenty_lookups_one_per_step_finish_within_the_default_steps() {
+        use crate::test_rig::{ollama_text, ollama_tool_calls};
+        let one_each = |n: usize| (0..n).map(|i| ollama_tool_calls("postcode_find", postcodes("AB", i..i + 1)))
+            .chain([ollama_text("All of them are above.")]).collect::<Vec<_>>();
+        let (outcome, _, _, fetched) = postcode_run(one_each(20), crate::run::RunMode::Chat, Default::default()).await;
+        assert_eq!(outcome, RunOutcome::Completed);
+        assert_eq!(fetched, 20);
+
+        // Only up to twice the limit, however new each result is.
+        let three = ModelLimits { max_steps: Some(3), ..Default::default() };
+        let (outcome, _, _, fetched) = postcode_run(one_each(10), crate::run::RunMode::Chat, three.clone()).await;
+        assert_eq!(outcome, RunOutcome::OutOfBudget { limit: "steps".into() });
+        assert_eq!(fetched, 6);
+
+        // Lookups that find nothing new are not progress: "nothing found" each time uses up steps.
+        let nothing = (0..10).map(|i| ollama_tool_calls("postcode_find", postcodes("ZZ", i..i + 1)))
+            .chain([ollama_text("None exist.")]).collect();
+        let (outcome, _, _, fetched) = postcode_run(nothing, crate::run::RunMode::Chat, three).await;
+        assert_eq!(outcome, RunOutcome::OutOfBudget { limit: "steps".into() });
+        assert_eq!(fetched, 4, "only the first empty answer was news");
+    }
+
     /// Harness item 23: the tool used to go only after a call over the limit had been refused,
     /// which cost another step.
     #[tokio::test]
@@ -4554,8 +4595,9 @@ mod tests {
             assert_eq!(offered, [true, false]);
             assert_eq!(messages.last().unwrap().content.as_deref(), Some(ANSWER));
 
-            let script = vec![ollama_tool_calls("postcode_find", postcodes("AB", 0..1)),
-                ollama_tool_calls("postcode_find", postcodes("AB", 1..2)), ollama_text(ANSWER)];
+            // New lookups one per step: steps that bring something new may use up to as many again.
+            let script = (0..4).map(|i| ollama_tool_calls("postcode_find", postcodes("AB", i..i + 1)))
+                .chain([ollama_text(ANSWER)]).collect();
             let (outcome, messages, ..) = postcode_run(script, mode, steps.clone()).await;
             assert_eq!(outcome, RunOutcome::OutOfBudget { limit: "steps".into() });
             assert_eq!(messages.last().unwrap().content.as_deref(), Some(ANSWER));
