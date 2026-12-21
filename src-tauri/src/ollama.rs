@@ -1251,11 +1251,36 @@ fn word_match(term: &str, text: &str) -> i32 {
     else { 0 }
 }
 
+/// Everyday words for the same thing (item 24 left over): a model asks about "inventory" where the
+/// service says "stock". Words are compared by their stems; a match through one counts like a partial match,
+/// so the word itself still ranks first.
+const SYNONYMS: &[&[&str]] = &[
+    &["stock", "inventory"], &["customer", "client", "buyer"], &["invoice", "bill", "billing"],
+    &["order", "purchase"], &["message", "email", "mail", "notify", "notification"], &["delete", "remove"],
+    &["employee", "staff", "worker"], &["price", "cost"], &["company", "business", "firm"],
+    &["postcode", "zip", "postal"], &["phone", "telephone", "mobile"], &["film", "movie"],
+    &["car", "vehicle"], &["weather", "forecast"], &["address", "location"], &["event", "meeting", "appointment"],
+];
+
+fn synonyms(term: &str) -> impl Iterator<Item = &'static str> + '_ {
+    let root = stem(term);
+    SYNONYMS.iter().filter(move |g| g.iter().any(|w| stem(w) == root)).flat_map(|g| g.iter().copied())
+        .filter(move |w| stem(w) != root)
+}
+
+/// How well one term matches a text, through a synonym if not directly.
+fn term_match(term: &str, text: &str) -> i32 {
+    match word_match(term, text) {
+        0 => synonyms(term).map(|w| word_match(w, text).min(1)).max().unwrap_or(0),
+        n => n,
+    }
+}
+
 /// How well a tool matches `find_tools` search terms; a hit in the name counts most.
 fn match_score(terms: &[String], t: &ToolSchema) -> i32 {
     let name = t.function.name.to_lowercase();
     let desc = t.function.description.to_lowercase();
-    terms.iter().map(|term| 3 * word_match(term, &name) + word_match(term, &desc)).sum()
+    terms.iter().map(|term| 3 * term_match(term, &name) + term_match(term, &desc)).sum()
 }
 
 /// Deterministic keyword retrieval over the *external* tool groups (built-ins are always present,
@@ -5999,6 +6024,26 @@ mod tests {
         assert_eq!(hits[0].0, "mapbox_search_and_geocode_tool");
     }
 
+    /// Item 24 left over: the model's word for a thing is often not the service's ("inventory" for a
+    /// stock tool). Everyday synonyms match, below a match on the word itself.
+    #[test]
+    fn a_synonym_finds_the_tool_but_the_word_itself_ranks_first() {
+        let office = described("Office", &[
+            ("office_stock_level", "How many of an item one warehouse holds."),
+            ("office_find_customer", "Find customers by name, email or town."),
+            ("office_list_invoices", "List invoices, 10 to a page."),
+            ("office_send_message", "Send a message to one customer."),
+        ]);
+        let other = described("Reports", &[("reports_inventory_audit", "An inventory audit of the shop floor.")]);
+        let groups = [office, other];
+        assert_eq!(found("inventory of kettles", &groups[..1])[0], "office_stock_level");
+        assert_eq!(found("client details for Priya", &groups[..1])[0], "office_find_customer");
+        assert_eq!(found("unpaid bills", &groups[..1])[0], "office_list_invoices");
+        assert!(found("email a customer", &groups[..1]).contains(&"office_send_message".to_string()));
+        let both = found("inventory", &groups);
+        assert_eq!(both, ["reports_inventory_audit", "office_stock_level"], "the word itself first");
+    }
+
     /// Groups as real services describe themselves, for the search tests below.
     fn described(label: &str, tools: &[(&str, &str)]) -> ToolGroup {
         let mut g = group(label, &tools.iter().map(|t| t.0).collect::<Vec<_>>());
@@ -6105,8 +6150,9 @@ mod tests {
         let groups = vec![group(BUILTIN_GROUP, &["read_file"]), group("Office (MCP)", &["office_stock_level", "office_broken"]),
             group("Police API", &["police_forces"])];
         let mut loaded = vec![];
-        let text = find("inventory management", &groups, &["office_broken"], &mut loaded);
-        assert!(text.contains("No tools matched \"inventory management\""), "{text}");
+        // ("inventory management" was the example here until synonyms made it find the stock tool.)
+        let text = find("kettle supplies", &groups, &["office_broken"], &mut loaded);
+        assert!(text.contains("No tools matched \"kettle supplies\""), "{text}");
         assert!(text.contains("- Office (MCP): office_stock_level\n") && text.contains("- Police API: police_forces"), "{text}");
         assert!(!text.contains("read_file") && !text.contains("office_broken"), "{text}");
         assert!(loaded.is_empty(), "naming a tool does not load it");
