@@ -837,10 +837,11 @@ pub fn job_num_ctx(job: &ScheduledJob) -> u32 {
 
 /// The job's report: the longest written reply after the last tool result, so a short sign-off
 /// ("Done.") that follows the report never replaces it. With no tool calls at all, the same rule
-/// applies to the whole run. Saving notes for the next run doesn't count as a tool here: a model
-/// may write its report beside that call and then only sign off.
+/// applies to the whole run. Saving notes for the next run and updating the checklist don't count
+/// as tools here: a model may write its report beside either call and then only sign off.
 pub fn job_report(conv: &[crate::ollama::WireMessage]) -> String {
-    let after_tools = conv.iter().rposition(|m| m.role == "tool" && m.name.as_deref() != Some(crate::job_memory::TOOL)).map(|i| i + 1).unwrap_or(0);
+    let bookkeeping = |name: Option<&str>| name == Some(crate::job_memory::TOOL) || name == Some(crate::task_plan::TOOL);
+    let after_tools = conv.iter().rposition(|m| m.role == "tool" && !bookkeeping(m.name.as_deref())).map(|i| i + 1).unwrap_or(0);
     let pick = |msgs: &[crate::ollama::WireMessage]| msgs.iter()
         .filter(|m| m.role == "assistant")
         .filter_map(|m| m.content.as_deref())
@@ -1113,6 +1114,25 @@ mod tests {
     const REPORT: &str = "Morning report. Sales were up 4% on last week, with the north region \
         leading at 9%. Two suppliers are late on deliveries: Acme (3 days) and Birch (1 day). No \
         action is needed today; the Acme delay should be raised at Thursday's review.";
+
+    /// A report written beside the last checklist update (harness item 27) survives a sign-off.
+    #[test]
+    fn a_report_written_beside_a_plan_update_is_kept() {
+        use crate::ollama::{WireMessage, WireToolCall, WireToolFunction};
+        let msg = |role: &str, text: &str| WireMessage { role: role.into(), content: Some(text.into()),
+            tool_calls: None, tool_call_id: None, name: None, images: None };
+        let call = |name: &str| WireMessage { tool_calls: Some(vec![WireToolCall { id: None,
+            function: WireToolFunction { name: name.into(), arguments: serde_json::json!({}) } }]), ..msg("assistant", "") };
+        let conv = vec![
+            msg("user", "Do the morning report."),
+            call("read_file"),
+            WireMessage { name: Some("read_file".into()), ..msg("tool", "figures") },
+            WireMessage { tool_calls: call(crate::task_plan::TOOL).tool_calls, ..msg("assistant", REPORT) },
+            WireMessage { name: Some(crate::task_plan::TOOL.into()), ..msg("tool", "Plan updated: every step is done.") },
+            msg("assistant", "Done."),
+        ];
+        assert_eq!(job_report(&conv), REPORT);
+    }
 
     #[tokio::test]
     async fn a_long_job_keeps_its_system_prompt_in_every_request() {

@@ -80,6 +80,44 @@ interface ChatMessage {
                              // anchor for edit/regenerate (user messages only)
   summary?: { upto: number; text: string }; // "earlier messages were summarised" notice: what the
                              // model is sent in place of the first `upto` messages of the wire
+  plan?: PlanUpdate;         // the run's checklist (harness item 27)
+}
+
+export interface PlanStep { step: string; status: "pending" | "in_progress" | "completed" }
+export interface PlanUpdate { plan: PlanStep[]; stopped: boolean }
+
+/** Show the run's checklist (harness item 27): one per reply, updated in place as steps finish. */
+export function withPlan(msgs: ChatMessage[], p: PlanUpdate): ChatMessage[] {
+  const turnStart = msgs.map(m => m.role).lastIndexOf("user");
+  const at = msgs.findIndex((m, i) => i > turnStart && m.plan);
+  if (at >= 0) return msgs.map((m, i) => i === at ? { ...m, plan: p } : m);
+  const shown: ChatMessage = { id: uid(), role: "notice", text: "Plan", plan: p };
+  const last = msgs[msgs.length - 1];
+  return last?.role === "assistant" && last.streaming ? [...msgs.slice(0, -1), shown, last] : [...msgs, shown];
+}
+
+function PlanView({ plan, stopped }: PlanUpdate) {
+  const done = plan.filter(s => s.status === "completed").length;
+  const left = plan.length - done;
+  const mark = { completed: "✓", in_progress: "▸", pending: "○" } as const;
+  return (
+    <div style={{ fontSize: 13, padding: "6px 10px", border: "1px solid var(--border, #8884)", borderRadius: 8, maxWidth: 760 }}>
+      <div style={{ fontSize: 12, opacity: 0.75, marginBottom: 4 }}>
+        {stopped && left > 0 ? `Stopped before finishing: ${left} step${left === 1 ? "" : "s"} not done` : `Plan · ${done} of ${plan.length} done`}
+      </div>
+      <ul aria-label="Plan" style={{ listStyle: "none", margin: 0, padding: 0 }}>
+        {plan.map((s, i) => (
+          <li key={i} data-status={s.status} style={{ display: "flex", gap: 8,
+            opacity: s.status === "completed" ? 0.6 : 1, fontWeight: s.status === "in_progress" ? 600 : 400 }}>
+            <span aria-hidden="true" style={{ width: 14 }}>{mark[s.status]}</span>
+            <span style={{ textDecoration: s.status === "completed" ? "line-through" : undefined }}>
+              {s.step}{stopped && s.status !== "completed" ? " — not done" : ""}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 /** Mark where older messages started being sent as a summary (harness item 26). The backend repeats
@@ -2583,6 +2621,11 @@ export default function App() {
       setMessages(prev => withSummaryMarker(prev, e.payload));
     }).then(u => cleanup.push(u));
 
+    listen<PlanUpdate>("agent-plan", e => {
+      if (!streamActive()) return;
+      setMessages(prev => withPlan(prev, e.payload));
+    }).then(u => cleanup.push(u));
+
     listen<{ step: number; total: number; eta_secs: number }>("image-progress", e => {
       if (!streamActive()) return;
       const prog = { step: e.payload.step, total: e.payload.total, etaSecs: e.payload.eta_secs };
@@ -3528,6 +3571,7 @@ export default function App() {
                 />
               );
               else if (msg.role === "error")       el = <div className="msg-error">⚠ {msg.text}</div>;
+              else if (msg.role === "notice" && msg.plan) el = <PlanView {...msg.plan} />;
               else if (msg.role === "notice")      el = (
                 <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, opacity: 0.75, fontStyle: "italic", padding: "4px 8px" }}>
                   {msg.summary ? (

@@ -1715,6 +1715,19 @@ async fn prepare_wire<R: tauri::Runtime>(
     options: Option<&ChatOptions>, keep_alive: Option<&str>, app: &AppHandle<R>,
     run: &crate::run::RunContext, turn_deadline: std::time::Instant, show_progress: bool, may_ask: bool,
 ) -> (Vec<WireMessage>, usize) {
+    let (mut wire, trimmed) = fit_and_summarise(backend, model, system_prompt, tools, options, keep_alive, app,
+        run, turn_deadline, show_progress, may_ask).await;
+    // The run's checklist goes last, after trimming and summarising, so neither can lose it.
+    crate::task_plan::add_to(&mut wire, run.plan.lock().unwrap().as_ref());
+    (wire, trimmed)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fit_and_summarise<R: tauri::Runtime>(
+    backend: &Backend, model: &str, system_prompt: &str, tools: &[ToolSchema],
+    options: Option<&ChatOptions>, keep_alive: Option<&str>, app: &AppHandle<R>,
+    run: &crate::run::RunContext, turn_deadline: std::time::Instant, show_progress: bool, may_ask: bool,
+) -> (Vec<WireMessage>, usize) {
     use crate::compaction::{self, Summary};
     let history = &run.conversation;
     let task = run.task.load(std::sync::atomic::Ordering::Relaxed);
@@ -2454,7 +2467,15 @@ pub async fn agent_loop<R: tauri::Runtime>(
     setup: AgentSetup<'_>, run: &crate::run::RunContext, mode: crate::run::RunMode, app: &AppHandle<R>,
 ) -> anyhow::Result<RunOutcome> {
     crate::journal::record_start(&setup, run, &mode).await;
+    let shows_progress = mode.shows_progress();
     let result = run_loop(setup, run, mode, app).await;
+    // A run that ended without finishing shows the steps of its checklist still to do (harness item 27).
+    if shows_progress && !matches!(result, Ok(RunOutcome::Completed)) {
+        if let Some(plan) = run.plan.lock().unwrap().as_ref().filter(|p| crate::task_plan::unfinished(p)) {
+            use tauri::Emitter;
+            let _ = app.emit("agent-plan", serde_json::json!({ "plan": plan, "stopped": true }));
+        }
+    }
     run.journal.note(crate::journal::Event::End { outcome: match &result {
         Ok(outcome) => outcome.clone(),
         Err(e) => RunOutcome::Failed { error: e.to_string() },
@@ -2590,7 +2611,7 @@ async fn run_loop<R: tauri::Runtime>(
     let mut guards = CallGuards::new(always_tools.iter()
         .chain(tool_groups.iter().flat_map(|g| g.tools.iter()))
         .map(|t| t.function.name.clone())
-        .chain(["find_tools".to_string(), "use_skill".to_string()])
+        .chain(["find_tools".to_string(), "use_skill".to_string(), crate::task_plan::TOOL.to_string()])
         .collect(), web_tool_cap);
     guards.tool_name_cap = own(limits.calls_per_tool).unwrap_or(TOOL_NAME_CALL_CAP);
     // Discovery mode is only meaningful once there are more tools than we'd send wholesale.
@@ -2702,6 +2723,11 @@ async fn run_loop<R: tauri::Runtime>(
         // Skills are always loadable when present (independent of tool discovery/selection).
         if !disable_tools && !skills.is_empty() {
             tools.push(use_skill_schema());
+        }
+        // The checklist tool (harness item 27), once the model is using tools: a quick question
+        // answered in one step never sees it, so it can't waste a step there.
+        if !disable_tools && any_tool_ran {
+            tools.push(crate::task_plan::tool_schema());
         }
 
         let schema_names: Vec<String> = tools.iter().map(|t| t.function.name.clone()).collect();
@@ -3014,8 +3040,10 @@ async fn run_loop<R: tauri::Runtime>(
             let name = &call.function.name;
             let args = &call.function.arguments;
             let pretty_args = serde_json::to_string_pretty(args).unwrap_or_default();
-            // Counted before any guard refuses it (see `TurnBudget::count_call`).
-            budget.count_call();
+            // Counted before any guard refuses it (see `TurnBudget::count_call`). Updating the
+            // checklist is bookkeeping, not work, so it doesn't use up the turn's calls.
+            let is_plan = name == crate::task_plan::TOOL;
+            if !is_plan { budget.count_call(); }
             run.journal.note(Event::Call { name: name.clone(), args: args.clone(), from_code: false });
             let note_result = |by: By, failed: bool, text: &str| {
                 let shown = run.outputs.lock().unwrap();
@@ -3045,6 +3073,23 @@ async fn run_loop<R: tauri::Runtime>(
                     tool_calls: None, tool_call_id: None, name: Some(name.clone()), images: None,
                 });
             };
+
+            // The checklist (harness item 27): held on the run and shown in the chat as it changes.
+            if is_plan {
+                let note = match crate::task_plan::check(args) {
+                    Ok(plan) => {
+                        let note = crate::task_plan::answer(&plan);
+                        if shows_progress {
+                            let _ = app.emit("agent-plan", serde_json::json!({ "plan": &plan, "stopped": false }));
+                        }
+                        *run.plan.lock().unwrap() = Some(plan);
+                        note
+                    }
+                    Err(why) => why,
+                };
+                refuse(Refusal { note, shown: Shown::Nothing }, By::Meta);
+                continue;
+            }
 
             if budget.call_is_over(verified) {
                 refuse(Refusal { shown: Shown::CallAndResult, note: format!("[Not run: this turn has used all {} of \
@@ -4536,6 +4581,110 @@ mod tests {
         let result = conv.iter().find(|m| m.role == "tool").expect("a tool result");
         assert!(result.content.as_deref().unwrap_or("").contains("delete_file"),
             "the refusal names the tool: {:?}", result.content);
+    }
+
+    // ── Harness item 27: a visible task plan ──────────────────────────────────────────────────
+
+    fn plan_args(steps: &[(&str, &str)]) -> serde_json::Value {
+        serde_json::json!({ "plan": steps.iter().map(|(s, st)| serde_json::json!({ "step": s, "status": st })).collect::<Vec<_>>() })
+    }
+
+    /// A chat run with get_current_datetime, recording the requests sent and the `agent-plan` events.
+    async fn run_with_plan(script: Vec<String>, run: &std::sync::Arc<crate::run::RunContext>, options: Option<ChatOptions>,
+        max_steps: usize) -> (anyhow::Result<RunOutcome>, Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        use crate::test_rig;
+        use tauri::Listener;
+        let model = test_rig::scripted_ollama(script).await;
+        let app = test_rig::mock_app_with_state();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        app.listen_any("agent-plan", move |e| sink.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+        let groups = vec![ToolGroup { label: BUILTIN_GROUP.into(), description: "Tools".into(),
+            tools: vec![builtin_schema("get_current_datetime")] }];
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        let r = agent_loop(AgentSetup { tool_groups: &groups, options, max_steps,
+            ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp) }, run, crate::run::RunMode::Chat, app.handle()).await;
+        let bodies = model.received_requests().await.unwrap().iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
+        let events = seen.lock().unwrap().clone();
+        (r, bodies, events)
+    }
+
+    fn offers(body: &serde_json::Value, tool: &str) -> bool {
+        body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"] == tool))
+    }
+
+    /// The checklist is shown as it changes, a run that stops early marks what was left undone, and
+    /// a simple question never sees the tool: it is offered only once the model is using tools.
+    #[tokio::test]
+    async fn a_run_that_stops_early_shows_its_unfinished_steps() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let now = || test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({}));
+        let run = user_says("Check the date three times, then write a report.");
+        let (r, bodies, events) = run_with_plan(vec![
+            now(),
+            test_rig::ollama_tool_call("update_plan", plan_args(&[("Check the date", "completed"),
+                ("Check it again", "in_progress"), ("Write the report", "pending")])),
+            now(), now(), now(),
+            test_rig::ollama_text("Here is what I have so far."),
+        ], &run, None, 4).await;
+
+        assert!(matches!(r, Ok(RunOutcome::OutOfBudget { .. })), "{r:?}");
+        assert!(!offers(&bodies[0], "update_plan"), "not offered before the model has used a tool");
+        assert!(offers(&bodies[1], "update_plan"), "offered once it has");
+        let first = &events[0];
+        assert_eq!(first["stopped"], false);
+        assert_eq!(first["plan"][1]["status"], "in_progress");
+        let last = events.last().unwrap();
+        assert_eq!(last["stopped"], true, "the run stopped early: {events:?}");
+        let undone: Vec<&str> = last["plan"].as_array().unwrap().iter()
+            .filter(|s| s["status"] != "completed").map(|s| s["step"].as_str().unwrap()).collect();
+        assert_eq!(undone, ["Check it again", "Write the report"]);
+        // Updating the plan isn't counted as one of the turn's tool calls.
+        let results: Vec<String> = run.lock().unwrap().iter().filter(|m| m.role == "tool")
+            .filter_map(|m| m.content.clone()).collect();
+        assert!(results.iter().all(|r| !r.contains("[Not run")), "{results:?}");
+    }
+
+    /// The plan is repeated at the end of every request after it is set, so trimming old results to
+    /// fit the context never loses it.
+    #[tokio::test]
+    async fn the_plan_survives_context_trimming() {
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        // An earlier exchange whose tool result is far too big for an 8K context.
+        let msg = |role: &str, text: String| WireMessage { role: role.into(), content: Some(text),
+            tool_calls: None, tool_call_id: None, name: None, images: None };
+        let run = crate::run::RunContext::with_messages(vec![
+            msg("user", "Read the big log.".into()),
+            WireMessage { tool_calls: Some(vec![WireToolCall { id: None, function: WireToolFunction {
+                name: "read_file".into(), arguments: serde_json::json!({ "path": "/log.txt" }) } }]), ..msg("assistant", String::new()) },
+            WireMessage { name: Some("read_file".into()), ..msg("tool", "sales figures and notes ".repeat(2000)) },
+            msg("assistant", "The log is read.".into()),
+            msg("user", "Now check the date twice and report.".into()),
+        ]);
+        run.task.store(4, std::sync::atomic::Ordering::Relaxed);
+        let now = || test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({}));
+        let options = ChatOptions { num_ctx: Some(8192), ..Default::default() };
+        let (r, bodies, _) = run_with_plan(vec![
+            now(),
+            test_rig::ollama_tool_call("update_plan", plan_args(&[("Check the date", "completed"),
+                ("Check it a second time", "in_progress"), ("Write the report", "pending")])),
+            now(),
+            test_rig::ollama_text("The date is the same both times."),
+        ], &run, Some(options), 8).await;
+
+        assert!(matches!(r, Ok(RunOutcome::Completed)), "{r:?}");
+        for (i, body) in bodies.iter().enumerate().skip(2) {
+            let msgs = body["messages"].as_array().unwrap();
+            let all = msgs.iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+            assert!(all.contains("omitted to keep within the context window"), "request {i} was trimmed");
+            let end = msgs.last().unwrap()["content"].as_str().unwrap_or("");
+            assert!(end.contains("Check it a second time") && end.contains("Write the report"),
+                "request {i} ends with the plan: {end}");
+        }
+        assert!(bodies.len() >= 4);
     }
 
     /// Run `agent_loop` (interactive) with the given built-ins while a stand-in user answers every

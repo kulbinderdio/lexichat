@@ -134,3 +134,32 @@ test("a summarised chat shows a marker that opens to what the summary says", asy
   await expect(page.getByText("It is blue.")).toBeVisible();
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
 });
+
+// Harness item 27: the checklist the model keeps is shown, updates in place as steps finish, and
+// marks what a run that stopped early left undone.
+test("a run's checklist updates on screen as steps finish", async ({ page }) => {
+  await page.goto("/");
+  await page.getByPlaceholder("Message…").waitFor();
+  const emit = (event: string, payload: unknown) => page.evaluate(([e, p]) => (window as any).__mockEmit(e, p), [event, payload] as const);
+  const plan = (statuses: string[], stopped = false) => ({ stopped,
+    plan: ["Find the files", "Add up the totals", "Write the report"].map((step, i) => ({ step, status: statuses[i] })) });
+
+  await emit("agent-status", { phase: "Thinking…" });
+  await emit("agent-plan", plan(["in_progress", "pending", "pending"]));
+  const list = page.getByRole("list", { name: "Plan" });
+  await expect(list.getByRole("listitem")).toHaveCount(3);
+  await expect(list.getByRole("listitem").nth(0)).toHaveAttribute("data-status", "in_progress");
+  await expect(page.getByText("0 of 3 done")).toBeVisible();
+
+  await emit("agent-plan", plan(["completed", "in_progress", "pending"]));
+  await expect(list.getByRole("listitem").nth(0)).toHaveAttribute("data-status", "completed");
+  await expect(list.getByRole("listitem").nth(1)).toHaveAttribute("data-status", "in_progress");
+  await expect(page.getByText("1 of 3 done")).toBeVisible();
+  await expect(page.getByRole("list", { name: "Plan" })).toHaveCount(1); // updated, not repeated
+
+  await emit("agent-plan", plan(["completed", "in_progress", "pending"], true));
+  await emit("agent-done", { error: null });
+  await expect(page.getByText("Stopped before finishing: 2 steps not done")).toBeVisible();
+  await expect(list.getByText("not done")).toHaveCount(2);
+  if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+});

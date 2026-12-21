@@ -8,6 +8,7 @@ mod jobs;
 mod job_designer;
 mod compaction;
 mod job_memory;
+mod task_plan;
 mod history;
 mod wiki;
 mod wiki_index;

@@ -84,6 +84,8 @@ pub struct RunContext {
     /// Notes a job's model asked to keep for its next run; saved only if this one succeeds
     /// (`job_memory`).
     pub job_notes: Mutex<Option<String>>,
+    /// The checklist the model keeps with `update_plan` (harness item 27).
+    pub plan: Mutex<Option<crate::task_plan::Plan>>,
     /// Where the request this run is working on sits in the conversation.
     pub task: std::sync::atomic::AtomicUsize,
     /// Used in place of the conversation's summary when making one failed. For this run only:
@@ -106,6 +108,7 @@ impl RunContext {
             image_count: Mutex::new(0),
             code: Mutex::new(CodeAccess::default()),
             job_notes: Mutex::new(None),
+            plan: Mutex::new(None),
             task: Default::default(),
             stopgap: Mutex::new(None),
             journal: Default::default(),
