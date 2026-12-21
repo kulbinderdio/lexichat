@@ -28,6 +28,11 @@ tailwind.config = {
 }
 </script>
 <style>
+  /* Phones: wide code, tables and long links scroll or wrap inside their box, not the page. */
+  @media (max-width: 767px) {
+    pre, table { display: block; max-width: 100%; overflow-x: auto; }
+    .prose-code, a { overflow-wrap: anywhere; }
+  }
   body { font-family: 'Inter', sans-serif; -webkit-font-smoothing: antialiased; }
   .gradient-text { background: linear-gradient(135deg, #6366f1 0%, #a78bfa 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
   .glass { background: rgba(255,255,255,0.85); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); }
@@ -205,5 +210,6 @@ tailwind.config = {
   </article>
 </div>
 
+<script src="../resources/mobile-nav.js" defer></script>
 </body>
 </html>

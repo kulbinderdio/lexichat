@@ -74,9 +74,9 @@ tailwind.config = {
       <svg viewBox="0 0 24 24" fill="currentColor" width="20" height="20"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"/></svg>
     </a>
     <div class="relative group">
-      <button class="bg-accent hover:bg-accent-dark text-white px-5 py-2.5 rounded-xl text-sm font-semibold transition-colors flex items-center gap-2">
+      <button class="bg-accent hover:bg-accent-dark text-white px-4 sm:px-5 py-2.5 rounded-xl text-sm font-semibold transition-colors flex items-center gap-2 whitespace-nowrap">
         <span class="material-symbols-outlined text-base" style="font-size:16px">download</span>
-        Download Free
+        Download<span class="hidden sm:inline">&nbsp;Free</span>
         <span class="material-symbols-outlined text-base" style="font-size:14px">expand_more</span>
       </button>
       <div class="absolute right-0 mt-2 w-56 bg-white rounded-2xl shadow-2xl border border-slate-100 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all duration-150 z-50 p-2">
@@ -753,7 +753,7 @@ tailwind.config = {
         <span class="font-bold text-slate-900">LexiChat</span>
         <span class="text-slate-400 text-sm">— Free &amp; Open Source</span>
       </div>
-      <nav class="flex items-center gap-6 text-sm text-slate-500">
+      <nav class="flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-slate-500">
         <a href="docs/index.html" class="hover:text-accent transition-colors">Documentation</a>
         <a href="docs/getting-started.html" class="hover:text-accent transition-colors">Getting Started</a>
         <a href="#support" class="hover:text-accent transition-colors">Support</a>
@@ -795,5 +795,6 @@ tailwind.config = {
   .arch-tab.active-arch { background: white; color: #6366f1; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
 </style>
 
+<script src="resources/mobile-nav.js" defer></script>
 </body>
 </html>

@@ -141,7 +141,7 @@ ${body}
 <footer class="border-t border-slate-100 py-12 px-6">
   <div class="max-w-5xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6 text-sm text-slate-500">
     <span><span class="font-bold text-slate-900">LexiChat</span>, free and open source</span>
-    <nav class="flex items-center gap-6">
+    <nav class="flex flex-wrap items-center gap-x-6 gap-y-2">
       <a href="${up}docs/index.html" class="hover:text-accent">Documentation</a>
       <a href="${up}index.html#support" class="hover:text-accent">Support</a>
       <a href="mailto:info@lexi-chat.com" class="hover:text-accent">Contact</a>
@@ -149,6 +149,7 @@ ${body}
     </nav>
   </div>
 </footer>
+<script src="${up}resources/mobile-nav.js" defer></script>
 </body>
 </html>
 `;
