@@ -1268,6 +1268,19 @@ fn synonyms(term: &str) -> impl Iterator<Item = &'static str> + '_ {
         .filter(move |w| stem(w) != root)
 }
 
+/// Whether a short tool result says nothing was found ("No record for …", "[]"). Such an answer
+/// repeats the search words, so it looked new every time; and a model told a name didn't match
+/// often gave up instead of trying "Blue Kettle" for "Blue Kettles".
+pub(crate) fn says_nothing_found(text: &str) -> bool {
+    let t = text.trim().to_lowercase();
+    if t.len() > 300 { return false; }
+    // Results start with a status line ("HTTP 200", the MCP failure line); JSON may span lines.
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let empty = compact.ends_with("[]") || compact.ends_with("{}") || compact.ends_with(":[]}");
+    empty || t.lines().map(str::trim).any(|l| l.starts_with("no ") || l.starts_with("0 results")) || ["not found", "no result", "no match", "no record",
+        "no such", "does not exist", "doesn't exist", "nothing found", "there is no", "there are no"].iter().any(|p| t.contains(p))
+}
+
 /// How well one term matches a text, through a synonym if not directly.
 fn term_match(term: &str, text: &str) -> i32 {
     match word_match(term, text) {
@@ -2012,6 +2025,8 @@ struct CallGuards {
     tool_name_counts: HashMap<String, usize>,
     // Whether the call `note_call` last saw brought something new (see `free_steps` in the loop).
     last_call_progress: bool,
+    // Whether a "nothing found" result has been told to try a close variant (once a run).
+    variant_hinted: bool,
     tool_name_cap: usize,
     web_tool_cap: usize,
     // Arguments and results already seen this run, by tool name (hashed).
@@ -2049,7 +2064,7 @@ impl CallGuards {
             seen_results: Default::default(),
             emitted_artifact_titles: Vec::new(),
             ran_python_code: std::collections::HashSet::new(),
-            tool_name_counts: HashMap::new(), last_call_progress: false,
+            tool_name_counts: HashMap::new(), last_call_progress: false, variant_hinted: false,
             withdrawn: std::collections::HashSet::new(),
             unreachable_counts: HashMap::new(),
         }
@@ -2149,16 +2164,21 @@ impl CallGuards {
             std::hash::Hasher::finish(&h)
         };
         let new_args = self.seen_args.insert(hash(&args.to_string()));
-        let progress = new_args && !failed && self.seen_results.insert(hash(result));
+        let nothing = says_nothing_found(result);
+        // Every "nothing found" is the same answer, whatever words it repeats: the first is news.
+        let progress = new_args && !failed && self.seen_results.insert(hash(if nothing { "nothing found" } else { result }));
+        let hint = (nothing && !is_web_tool(name) && !std::mem::replace(&mut self.variant_hinted, true)).then(||
+            "\n[Nothing was found. If the name or word might be written differently, try once more with a close \
+            variant (singular or plural, other capitals, a shorter name) before telling the user it doesn't exist.]".to_string());
         // Not the web tools or the clock either: their answer is new every time.
         self.last_call_progress = progress && !is_web_tool(name) && name != "get_current_datetime";
         let cap = self.cap_for(name);
         let count = self.tool_name_counts.entry(name.to_string()).or_insert(0);
         // Not the web tools: every search and every page is "new", so their cap would never bite.
         if progress && !is_web_tool(name) { *count = count.saturating_sub(1); }
-        if *count < cap || !self.withdrawn.insert(name.to_string()) { return None; }
-        Some(format!("\n[The tool '{name}' has reached its limit for this turn and is no longer available. \
-            Answer using the results you already have, or use a different tool.]"))
+        if *count < cap || !self.withdrawn.insert(name.to_string()) { return hint; }
+        Some(format!("{}\n[The tool '{name}' has reached its limit for this turn and is no longer available. \
+            Answer using the results you already have, or use a different tool.]", hint.unwrap_or_default()))
     }
 
     /// After a call fails: if its server could not be connected to twice, withdraw the tool and
@@ -4580,6 +4600,57 @@ mod tests {
         let (outcome, _, _, fetched) = postcode_run(nothing, crate::run::RunMode::Chat, three).await;
         assert_eq!(outcome, RunOutcome::OutOfBudget { limit: "steps".into() });
         assert_eq!(fetched, 4, "only the first empty answer was news");
+    }
+
+    #[test]
+    fn a_result_that_says_nothing_was_found_is_recognised() {
+        for yes in ["No stock record for \"Blue Kettles\" in \"Leeds\". Names must match exactly.",
+            "No results found for: cats", "Not found", "{\"error\": \"customer not found\"}", "No places match \"Lees\".",
+            "There is no item called Kettles.", "[]", "{\"results\": []}", "0 results"] {
+            assert!(says_nothing_found(yes), "{yes}");
+        }
+        for no in ["Found 3 customers: …", "{\"count\": 37}", "Town of Leeds",
+            &format!("{} not found in one footnote", "a long page of real results ".repeat(30))] {
+            assert!(!says_nothing_found(no), "{no}");
+        }
+    }
+
+    /// Loose ends from items 23 and 31: "nothing found" for a new search word looked like news each
+    /// time, and a model told a name didn't match gave up instead of trying a close variant.
+    #[tokio::test]
+    async fn nothing_found_is_not_progress_and_the_first_one_suggests_a_variant() {
+        use crate::test_rig::{self, ollama_text, ollama_tool_calls};
+        struct Places;
+        impl wiremock::Respond for Places {
+            fn respond(&self, r: &wiremock::Request) -> wiremock::ResponseTemplate {
+                let q = r.url.query_pairs().find(|(k, _)| k == "q").map(|(_, v)| v.to_string()).unwrap_or_default();
+                wiremock::ResponseTemplate::new(200).set_body_string(format!("No places match \"{q}\"."))
+            }
+        }
+        let _data = test_rig::TempDataDir::new();
+        let api = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET")).respond_with(Places).mount(&api).await;
+        let doc = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Places", "version": "1" },
+            "paths": { "/find": { "get": { "operationId": "find", "parameters": [
+                { "name": "q", "in": "query", "schema": { "type": "string" } }] } } } }).to_string();
+        let tools = crate::openapi::parse_spec("Places", &api.uri(), &doc).unwrap();
+        let groups = vec![ToolGroup { label: "Places".into(), description: "Places".into(),
+            tools: vec![serde_json::from_value(tools[0].schema.clone()).unwrap()] }];
+        let spec = crate::openapi::RegisteredSpec { id: "places".into(), title: "Places".into(), base_url: api.uri(),
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
+        let script: Vec<String> = (0..12).map(|i| ollama_tool_calls("places_find", vec![serde_json::json!({ "q": format!("Town{i}") })]))
+            .chain([ollama_text("None of them exist.")]).collect();
+        let model = test_rig::scripted_ollama(script).await;
+        let app = test_rig::mock_app_with_state();
+        let run = user_says("Find these towns.");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        agent_loop(AgentSetup { tool_groups: &groups, openapi_specs: vec![spec], max_steps: 20,
+            ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp) }, &run, crate::run::RunMode::Chat, app.handle()).await.unwrap();
+
+        assert_eq!(api.received_requests().await.unwrap().len(), 9, "the tool's limit of 8 fruitless calls applies after the first, which is news");
+        let results: Vec<String> = run.lock().unwrap().iter().filter(|m| m.role == "tool").filter_map(|m| m.content.clone()).collect();
+        let hinted: Vec<usize> = results.iter().enumerate().filter(|(_, r)| r.contains("close variant")).map(|(i, _)| i).collect();
+        assert_eq!(hinted, [0], "only the first: {results:?}");
     }
 
     /// Harness item 23: the tool used to go only after a call over the limit had been refused,
