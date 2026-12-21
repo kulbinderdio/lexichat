@@ -1268,6 +1268,29 @@ fn synonyms(term: &str) -> impl Iterator<Item = &'static str> + '_ {
         .filter(move |w| stem(w) != root)
 }
 
+/// A note for a list that says it has more pages. Small models read page 1 of 2 and acted on it
+/// as the whole list: message-overdue missed the customer whose invoice was on page 2.
+pub(crate) fn more_pages_note(text: &str) -> Option<String> {
+    let body = &text[text.find('{')?..];
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let o = v.as_object()?;
+    const ACT: &str = "before acting on the whole list or saying how many there are";
+    let num = |k: &str| o.get(k).and_then(|n| n.as_u64());
+    if let (Some(page), Some(pages)) = (num("page"), num("pages").or_else(|| num("total_pages")).or_else(|| num("totalPages"))) {
+        return (page < pages).then(|| format!("\n[This is page {page} of {pages}. Fetch page {} onward {ACT}.]", page + 1));
+    }
+    for key in ["nextPageToken", "next_page_token", "next_cursor", "nextCursor", "next_page"] {
+        let value = match o.get(key) {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => s.clone(),
+            Some(serde_json::Value::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        return Some(format!("\n[There are more results: call again with {key} = {value} {ACT}.]"));
+    }
+    (o.get("has_more").or_else(|| o.get("hasMore")) == Some(&serde_json::Value::Bool(true)))
+        .then(|| format!("\n[There are more results than these. Fetch the next page {ACT}.]"))
+}
+
 /// Whether a short tool result says nothing was found ("No record for …", "[]"). Such an answer
 /// repeats the search words, so it looked new every time; and a model told a name didn't match
 /// often gave up instead of trying "Blue Kettle" for "Blue Kettles".
@@ -3243,6 +3266,7 @@ async fn run_loop<R: tauri::Runtime>(
             }
             let outcome = classify_tool_result(name, &result);
             let at_limit = guards.note_call(name, args, outcome.failed, &result);
+            let more_pages = more_pages_note(&result).filter(|_| crate::tools::registry::find(name).is_none());
             if guards.last_call_progress { progress_calls += 1; }
             if run.journal.is_on() {
                 let by = if local_error { By::BadArguments } else if cache_hit { By::Cache } else { By::Tool };
@@ -3376,6 +3400,11 @@ async fn run_loop<R: tauri::Runtime>(
             } else { conv_text };
             // Outside the label: this part is ours, not the tool's.
             let conv_text = match at_limit {
+                Some(note) => conv_text + &note,
+                None => conv_text,
+            };
+            // A service's list with more pages says so (built-ins: a file may hold such JSON).
+            let conv_text = match more_pages {
                 Some(note) => conv_text + &note,
                 None => conv_text,
             };
@@ -4600,6 +4629,50 @@ mod tests {
         let (outcome, _, _, fetched) = postcode_run(nothing, crate::run::RunMode::Chat, three).await;
         assert_eq!(outcome, RunOutcome::OutOfBudget { limit: "steps".into() });
         assert_eq!(fetched, 4, "only the first empty answer was news");
+    }
+
+    /// Loose end from item 31: small models read page 1 of 2 and acted on it as the whole list
+    /// (message-overdue missed C-02, whose invoice is on page 2, in 4 of 10 glm runs).
+    #[test]
+    fn a_result_with_more_pages_says_so() {
+        let note = |t: &str| more_pages_note(t);
+        let paged = "HTTP 200\n{\n  \"invoices\": [{\"id\": \"INV-1\"}],\n  \"page\": 1,\n  \"pages\": 2,\n  \"total\": 14\n}";
+        let n = note(paged).expect("a note");
+        assert!(n.contains("page 1 of 2") && n.contains("page 2"), "{n}");
+        assert!(note("{\"invoices\": [], \"page\": 2, \"pages\": 2}").is_none(), "the last page");
+        assert!(note("{\"items\": [1], \"has_more\": true}").unwrap().contains("more results"));
+        assert!(note("{\"items\": [1], \"nextPageToken\": \"abc\"}").unwrap().contains("abc"));
+        assert!(note("{\"items\": [1], \"next_cursor\": null}").is_none());
+        assert!(note("{\"items\": [1], \"has_more\": false}").is_none());
+        assert!(note("Page 1 of the manual").is_none(), "not JSON");
+        assert!(note("[1, 2, 3]").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_model_is_told_a_list_has_more_pages() {
+        use crate::test_rig::{self, ollama_text, ollama_tool_calls};
+        use wiremock::matchers::{method, path};
+        let _data = test_rig::TempDataDir::new();
+        let api = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET")).and(path("/invoices")).respond_with(wiremock::ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({ "invoices": [{ "id": "INV-1", "overdue": true }], "page": 1, "pages": 2 })))
+            .mount(&api).await;
+        let doc = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "Shop", "version": "1" },
+            "paths": { "/invoices": { "get": { "operationId": "invoices" } } } }).to_string();
+        let tools = crate::openapi::parse_spec("Shop", &api.uri(), &doc).unwrap();
+        let groups = vec![ToolGroup { label: "Shop".into(), description: "Shop".into(),
+            tools: vec![serde_json::from_value(tools[0].schema.clone()).unwrap()] }];
+        let spec = crate::openapi::RegisteredSpec { id: "shop".into(), title: "Shop".into(), base_url: api.uri(),
+            auth: Default::default(), tools, response_exclude: vec![], read_only_paths: vec![] };
+        let model = test_rig::scripted_ollama(vec![ollama_tool_calls("shop_invoices", vec![serde_json::json!({})]),
+            ollama_text("One is overdue.")]).await;
+        let app = test_rig::mock_app_with_state();
+        let run = user_says("Which invoices are overdue?");
+        let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        agent_loop(AgentSetup { tool_groups: &groups, openapi_specs: vec![spec],
+            ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", "sys", &mcp) }, &run, crate::run::RunMode::Chat, app.handle()).await.unwrap();
+        let result = run.lock().unwrap().iter().find(|m| m.role == "tool").and_then(|m| m.content.clone()).unwrap();
+        assert!(result.contains("page 1 of 2"), "{result}");
     }
 
     #[test]
