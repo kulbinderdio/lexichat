@@ -244,6 +244,7 @@ fn read_pages(root: &Path) -> Vec<(String, String)> {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
+            if crate::wiki::is_hidden(&path) { continue; }
             if path.is_dir() {
                 walk(root, &path, out);
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {

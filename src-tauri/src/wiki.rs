@@ -52,6 +52,9 @@ fn resolve(raw: &str) -> Result<PathBuf, String> {
     if raw.contains("..") {
         return Err("Path must not contain '..'.".into());
     }
+    if raw.split(['/', '\\']).any(|part| part.starts_with('.')) {
+        return Err("Path must not name a hidden folder or file.".into());
+    }
 
     let base = wiki_dir();
     let mut p = base.join(raw);
@@ -91,6 +94,64 @@ fn resolve(raw: &str) -> Result<PathBuf, String> {
     Ok(p)
 }
 
+/// Deleted pages, the `.deleted` folder among them, are kept in hidden folders that no listing,
+/// search, index or graph walks into.
+pub(crate) fn is_hidden(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
+}
+
+/// A page's path inside the wiki, with `/` on every system.
+fn rel(path: &Path) -> String {
+    path.strip_prefix(wiki_dir()).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+// ── What the code keeps for the model (harness item 28) ───────────────────────
+
+/// Kept by the code: every change is logged, and every page is listed in the index. The model
+/// used to be asked to do both, which doubled every log entry.
+const LOG: &str = "log.md";
+const INDEX: &str = "index.md";
+/// Where each page's changes are recorded, dated, with their source. It is kept below the page's
+/// text, and the tools never let the model change it.
+const SOURCES: &str = "## Sources (kept by LexiChat)";
+const DELETED: &str = ".deleted";
+
+fn today() -> String { chrono::Local::now().format("%Y-%m-%d").to_string() }
+
+fn log_refused() -> String {
+    "log.md is kept for you: every change to the wiki is logged automatically. Nothing was changed.".into()
+}
+
+/// A page's text and the lines of its sources section.
+fn split_sources(text: &str) -> (&str, Vec<&str>) {
+    match text.rfind(SOURCES) {
+        Some(i) => (&text[..i], text[i + SOURCES.len()..].lines().filter(|l| l.starts_with("- ")).collect()),
+        None => (text, Vec::new()),
+    }
+}
+
+/// `body`, then the page's earlier sources and one line for this change.
+fn with_source(page: &str, body: &str, old: &[&str], args: &Value, action: &str) -> String {
+    if page == INDEX { return body.to_string(); }
+    let source: String = args["source"].as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty()).unwrap_or_else(|| "source not given".into()).chars().take(200).collect();
+    let mut lines: Vec<String> = old.iter().map(|l| l.to_string()).collect();
+    lines.push(format!("- {}: {source} ({action})", today()));
+    format!("{}\n\n{SOURCES}\n{}\n", body.trim_end(), lines.join("\n"))
+}
+
+/// List a page in the index if it isn't mentioned there yet: one line added at the end. A
+/// hand-made index is never rewritten.
+fn note_in_index(page: &str, text: &str) {
+    if page == INDEX || page == LOG { return; }
+    let path = wiki_dir().join(INDEX);
+    let index = fs::read_to_string(&path).unwrap_or_else(|_| "# Index\n\n".into());
+    let stem = Path::new(page).file_stem().and_then(|s| s.to_str()).unwrap_or(page);
+    if index.contains(page) || index.contains(stem) { return; }
+    let sep = if index.is_empty() || index.ends_with('\n') { "" } else { "\n" };
+    let _ = fs::write(&path, format!("{index}{sep}- [{}]({page})\n", page_title(text, page)));
+}
+
 // ── Tool handlers ─────────────────────────────────────────────────────────────
 
 pub fn wiki_list() -> String {
@@ -108,6 +169,7 @@ fn collect_pages(root: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
+        if is_hidden(&path) { continue; }
         if path.is_dir() {
             collect_pages(root, &path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
@@ -192,6 +254,7 @@ fn search_pages(root: &Path, dir: &Path, query: &str, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
+        if is_hidden(&path) { continue; }
         if path.is_dir() {
             search_pages(root, &path, query, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
@@ -252,14 +315,20 @@ pub fn wiki_write(args: &Value) -> String {
         Ok(p) => p,
         Err(e) => return format!("Error: {e}"),
     };
+    let page = rel(&path);
+    if page == LOG { return log_refused(); }
     if let Some(parent) = path.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             return format!("Error creating directory: {e}");
         }
     }
-    match fs::write(&path, content) {
+    // The model's copy of the sources section is ignored: the record is the one on disk.
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    let text = with_source(&page, split_sources(content).0, &split_sources(&existing).1, args, "written");
+    match fs::write(&path, &text) {
         Ok(()) => {
-            append_log_entry("write", path_str);
+            append_log_entry("write", &page);
+            note_in_index(&page, &text);
             format!("Written {} chars to '{}'.", content.len(), path_str)
         }
         Err(e) => format!("Error writing '{}': {e}", path_str),
@@ -281,17 +350,21 @@ pub fn wiki_patch(args: &Value) -> String {
         Ok(p) => p,
         Err(e) => return format!("Error: {e}"),
     };
+    let page = rel(&path);
+    if page == LOG { return log_refused(); }
     let content = match fs::read_to_string(&path) {
         Ok(c) => c,
         Err(_) => return format!("Page '{}' not found.", path_str),
     };
-    if !content.contains(find) {
+    let (body, sources) = split_sources(&content);
+    if !body.contains(find) {
         return format!("Text not found in '{}'. No changes made.", path_str);
     }
-    let patched = content.replacen(find, replace, 1);
+    let patched = with_source(&page, &body.replacen(find, replace, 1), &sources, args, "edited");
     match fs::write(&path, &patched) {
         Ok(()) => {
-            append_log_entry("patch", path_str);
+            append_log_entry("patch", &page);
+            note_in_index(&page, &patched);
             format!("Patched '{}': replaced first occurrence.", path_str)
         }
         Err(e) => format!("Error writing '{}': {e}", path_str),
@@ -311,14 +384,23 @@ pub fn wiki_append(args: &Value) -> String {
         Ok(p) => p,
         Err(e) => return format!("Error: {e}"),
     };
+    let page = rel(&path);
+    if page == LOG { return log_refused(); }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let existing = fs::read_to_string(&path).unwrap_or_default();
-    let sep = if existing.is_empty() || existing.ends_with('\n') { "" } else { "\n" };
-    let new_content = format!("{existing}{sep}{content}\n");
+    // Added to the page's text, above its sources.
+    let (body, sources) = split_sources(&existing);
+    let body = body.trim_end_matches('\n');
+    let sep = if body.is_empty() { "" } else { "\n" };
+    let new_content = with_source(&page, &format!("{body}{sep}{content}\n"), &sources, args, "added to");
     match fs::write(&path, &new_content) {
-        Ok(()) => format!("Appended {} chars to '{}'.", content.len(), path_str),
+        Ok(()) => {
+            append_log_entry("append", &page);
+            note_in_index(&page, &new_content);
+            format!("Appended {} chars to '{}'.", content.len(), path_str)
+        }
         Err(e) => format!("Error appending to '{}': {e}", path_str),
     }
 }
@@ -426,7 +508,7 @@ pub fn wiki_lint() -> String {
 
 fn append_log_entry(action: &str, detail: &str) {
     let log_path = wiki_dir().join("log.md");
-    let now = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    let now = today();
     let entry = format!("## [{now}] {action} | {detail}\n");
     let existing = fs::read_to_string(&log_path).unwrap_or_default();
     let _ = fs::write(&log_path, format!("{existing}{entry}"));
@@ -444,13 +526,88 @@ pub fn wiki_delete(args: &Value) -> String {
     if !path.exists() {
         return format!("Page '{}' not found.", path_str);
     }
-    match fs::remove_file(&path) {
+    let page = rel(&path);
+    if page == LOG { return log_refused(); }
+    match move_aside(&path, &page) {
         Ok(()) => {
-            append_log_entry("delete", path_str);
-            format!("Deleted '{}'.", path_str)
+            append_log_entry("delete", &page);
+            format!("Deleted '{}'. It can be restored from the wiki panel's Recently deleted list.", path_str)
         }
         Err(e) => format!("Error deleting '{}': {e}", path_str),
     }
+}
+
+// ── Recently deleted ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct DeletedPage {
+    pub id: String,
+    pub path: String,
+    pub deleted_at: String,
+    /// The index lines that pointed at the page, put back when it is restored.
+    #[serde(default)]
+    pub index_lines: Vec<String>,
+}
+
+fn deleted_dir() -> PathBuf { wiki_dir().join(DELETED) }
+
+/// Move a page into its own folder under `.deleted`, with the index lines that linked to it.
+fn move_aside(path: &Path, page: &str) -> std::io::Result<()> {
+    let now = chrono::Local::now();
+    let id = format!("{}-{:09}", now.format("%Y%m%d-%H%M%S"), now.timestamp_subsec_nanos());
+    let dir = deleted_dir().join(&id);
+    fs::create_dir_all(&dir)?;
+    let index_path = wiki_dir().join(INDEX);
+    let index = fs::read_to_string(&index_path).unwrap_or_default();
+    let (gone, kept): (Vec<&str>, Vec<&str>) = index.split_inclusive('\n')
+        .partition(|l| page != INDEX && parse_links(l).iter().any(|to| to == page));
+    let meta = DeletedPage { id, path: page.into(), deleted_at: now.to_rfc3339(),
+        index_lines: gone.iter().map(|l| l.trim_end().to_string()).collect() };
+    fs::write(dir.join("deleted.json"), serde_json::to_string_pretty(&meta).unwrap_or_default())?;
+    fs::rename(path, dir.join("page.md"))?;
+    if !gone.is_empty() { fs::write(&index_path, kept.concat())?; }
+    Ok(())
+}
+
+/// Pages that can be restored, newest first.
+pub fn deleted_pages() -> Vec<DeletedPage> {
+    let Ok(entries) = fs::read_dir(deleted_dir()) else { return Vec::new() };
+    let mut out: Vec<DeletedPage> = entries.flatten()
+        .filter_map(|e| fs::read_to_string(e.path().join("deleted.json")).ok())
+        .filter_map(|t| serde_json::from_str(&t).ok())
+        .collect();
+    out.sort_by(|a, b| b.id.cmp(&a.id));
+    out
+}
+
+/// Put a deleted page back where it was, with the index lines that pointed at it. A page made
+/// since in its place is never overwritten.
+pub fn restore_page(id: &str) -> Result<String, String> {
+    if id.is_empty() || id.contains(['/', '\\', '.']) { return Err("No such deleted page.".into()); }
+    let dir = deleted_dir().join(id);
+    let meta: DeletedPage = fs::read_to_string(dir.join("deleted.json")).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).ok_or("No such deleted page.")?;
+    let target = resolve(&meta.path)?;
+    if target.exists() {
+        return Err(format!("There is a page at '{}' now. Rename or delete it first.", meta.path));
+    }
+    if let Some(parent) = target.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    fs::rename(dir.join("page.md"), &target).map_err(|e| e.to_string())?;
+    if !meta.index_lines.is_empty() {
+        let index_path = wiki_dir().join(INDEX);
+        let mut index = fs::read_to_string(&index_path).unwrap_or_default();
+        for line in &meta.index_lines {
+            if !index.contains(line.as_str()) {
+                if !index.is_empty() && !index.ends_with('\n') { index.push('\n'); }
+                index.push_str(line);
+                index.push('\n');
+            }
+        }
+        let _ = fs::write(&index_path, index);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    append_log_entry("restore", &meta.path);
+    Ok(format!("Restored '{}'.", meta.path))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -542,7 +699,7 @@ pub fn parse_links(text: &str) -> Vec<String> {
 
 /// First `# heading` in a page, or the filename stem if it has none.
 fn page_title(text: &str, path: &str) -> String {
-    for line in text.lines().take(40) {
+    for line in split_sources(text).0.lines().take(40) {
         let level = line.chars().take_while(|c| *c == '#').count();
         if (1..=6).contains(&level) && line.chars().nth(level) == Some(' ') {
             let t = line[level + 1..].trim();
@@ -596,6 +753,7 @@ fn read_all_pages(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
+        if is_hidden(&path) { continue; }
         if path.is_dir() {
             read_all_pages(root, &path, out);
         } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
@@ -749,8 +907,10 @@ mod tests {
     fn wiki_lint_detects_page_missing_from_index() {
         // Previously this deleted the user's real index.md and restored it from a backup —
         // a panic in between would have lost it. On a temp wiki there is simply no index.
-        with_wiki_dir(|_| {
-            let _ = wiki_write(&serde_json::json!({ "path": "orphan", "content": "# Orphan page" }));
+        // The page is made outside the tools (by hand, or synced in): the tools now list every
+        // page they write in the index themselves.
+        with_wiki_dir(|tmp| {
+            fs::write(tmp.path().join("orphan.md"), "# Orphan page").unwrap();
             let result = wiki_lint();
             assert!(result.contains("index.md"), "lint should flag the missing index: {result}");
         });
@@ -810,6 +970,132 @@ mod tests {
             let folder = |p: &str| g.nodes.iter().find(|n| n.path == p).unwrap().folder.clone();
             assert_eq!(folder("people/alice.md"), "people");
             assert_eq!(folder("root_page.md"), "", "a root page has no folder, not a fake one");
+        });
+    }
+
+    // ── Harness item 28: tidier wiki memory ──────────────────────────────────────────────────
+
+    fn log_entries() -> usize {
+        fs::read_to_string(wiki_dir().join("log.md")).unwrap_or_default().lines().filter(|l| l.starts_with("## [")).count()
+    }
+
+    /// The code keeps the log and the index: one write is one log entry even when the model also
+    /// appends one by habit, the prompt no longer asks it to, and a hand-made index is added to,
+    /// never rewritten.
+    #[tokio::test]
+    async fn one_wiki_write_adds_exactly_one_log_entry() {
+        use crate::ollama::{agent_loop, AgentSetup, Backend, ToolGroup, ToolSchema};
+        use crate::test_rig;
+        let _data = test_rig::TempDataDir::new();
+        let tmp = TempDir::new().unwrap();
+        set_test_wiki_dir(Some(tmp.path().to_path_buf()));
+        struct Guard;
+        impl Drop for Guard { fn drop(&mut self) { set_test_wiki_dir(None); } }
+        let _guard = Guard;
+        let index = "# My things\n\nHand-written intro.\n- [Bob](people/bob.md)\n";
+        fs::write(wiki_dir().join("index.md"), index).unwrap();
+
+        let tools: Vec<&str> = crate::tools::registry::BUILTIN_TOOLS.iter().map(|t| t.name).filter(|n| n.starts_with("wiki_")).collect();
+        let prompt = crate::prompt::build(&crate::prompt::PromptInputs { tools: tools.clone(),
+            ..crate::prompt::PromptInputs::new(crate::prompt::Kind::Chat, "You help.") });
+        let model = test_rig::scripted_ollama(vec![
+            test_rig::ollama_tool_call("wiki_write", serde_json::json!({ "path": "people/alice",
+                "content": "# Alice\n\nBirthday: 3 May.", "source": "the user, in chat" })),
+            test_rig::ollama_tool_call("wiki_append", serde_json::json!({ "path": "log.md",
+                "content": "## [2026-01-05] write | people/alice" })),
+            test_rig::ollama_text("Saved."),
+        ]).await;
+        let app = test_rig::mock_app_with_state();
+        let groups = vec![ToolGroup { label: "Wiki".into(), description: "Wiki".into(), tools: tools.iter()
+            .map(|n| serde_json::from_value::<ToolSchema>(crate::tools::registry::find(n).unwrap().schema()).unwrap()).collect() }];
+        let mcp = tokio::sync::Mutex::new(std::collections::HashMap::new());
+        let run = crate::run::RunContext::with_messages(vec![crate::ollama::WireMessage { role: "user".into(),
+            content: Some("Alice's birthday is 3 May.".into()), tool_calls: None, tool_call_id: None, name: None, images: None }]);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(30), agent_loop(
+            AgentSetup { tool_groups: &groups, ..AgentSetup::basic(&Backend::ollama(model.uri()), "m", &prompt, &mcp) },
+            &run, crate::run::RunMode::Chat, app.handle())).await.expect("no prompt to answer");
+        assert!(r.is_ok(), "{r:?}");
+
+        assert!(tmp.path().join("people/alice.md").exists());
+        assert_eq!(log_entries(), 1, "{}", fs::read_to_string(wiki_dir().join("log.md")).unwrap_or_default());
+        let sent: serde_json::Value = serde_json::from_slice(&model.received_requests().await.unwrap()[0].body).unwrap();
+        let system = sent["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("wiki_write"), "the wiki section is in the prompt");
+        assert!(!system.contains("wiki_append(\"log.md\""), "the prompt still asks for a log entry");
+        assert!(!system.contains("Update index.md") && !system.contains("Keep index.md current"), "the prompt still asks for the index");
+        assert_eq!(fs::read_to_string(wiki_dir().join("index.md")).unwrap(), format!("{index}- [Alice](people/alice.md)\n"));
+    }
+
+    /// Each change to a page is recorded on it, dated, with where it came from, and rewriting the
+    /// page can't drop the record.
+    #[test]
+    fn every_saved_fact_has_a_source_and_date() {
+        with_wiki_dir(|_| {
+            let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+            let page = || wiki_read(&serde_json::json!({ "path": "people/alice" }));
+            wiki_write(&serde_json::json!({ "path": "people/alice", "content": "# Alice\n\nBirthday: 3 May.",
+                "source": "the user, in chat" }));
+            wiki_patch(&serde_json::json!({ "path": "people/alice", "find": "3 May", "replace": "4 May",
+                "source": "https://example.org/alice" }));
+            wiki_append(&serde_json::json!({ "path": "people/alice", "content": "Likes: tea.", "source": "notes.txt" }));
+            // A whole-page rewrite that leaves the record out, and gives no source.
+            let body = page().split("## Sources").next().unwrap().to_string();
+            wiki_write(&serde_json::json!({ "path": "people/alice", "content": format!("{body}Lives in York.") }));
+
+            let text = page();
+            let (body, sources) = text.split_once("## Sources (kept by LexiChat)").expect("a sources section");
+            assert!(body.contains("4 May") && body.contains("Likes: tea.") && body.contains("Lives in York."), "{text}");
+            let lines: Vec<&str> = sources.lines().filter(|l| l.starts_with("- ")).collect();
+            assert_eq!(lines, [
+                format!("- {today}: the user, in chat (written)"),
+                format!("- {today}: https://example.org/alice (edited)"),
+                format!("- {today}: notes.txt (added to)"),
+                format!("- {today}: source not given (written)"),
+            ], "{text}");
+            // The record can't be edited through the tools.
+            let r = wiki_patch(&serde_json::json!({ "path": "people/alice", "find": "notes.txt", "replace": "x", "source": "s" }));
+            assert!(r.contains("Text not found"), "{r}");
+        });
+    }
+
+    /// Deleting moves the page aside; restoring brings it back with its links, the index entry
+    /// that pointed at it included.
+    #[test]
+    fn a_deleted_page_can_be_restored_with_its_links() {
+        with_wiki_dir(|tmp| {
+            let index = "# Index\n\n- [Alice](people/alice.md) — my sister\n- [Bob](people/bob.md)\n";
+            fs::write(tmp.path().join("index.md"), index).unwrap();
+            fs::create_dir_all(tmp.path().join("people")).unwrap();
+            let alice = "# Alice\n\nMarried to [[people/bob]].\n";
+            fs::write(tmp.path().join("people/alice.md"), alice).unwrap();
+            fs::write(tmp.path().join("people/bob.md"), "# Bob\n\nMarried to [Alice](people/alice.md).\n").unwrap();
+            let links = || { let mut l: Vec<(String, String)> = wiki_graph(1.0).links.into_iter().map(|l| (l.from, l.to)).collect(); l.sort(); l };
+            let before = links();
+            for pair in [("people/alice.md", "people/bob.md"), ("people/bob.md", "people/alice.md")] {
+                assert!(before.contains(&(pair.0.into(), pair.1.into())), "{before:?}");
+            }
+
+            let r = wiki_delete(&serde_json::json!({ "path": "people/alice" }));
+            assert!(r.contains("can be restored"), "{r}");
+            assert!(!tmp.path().join("people/alice.md").exists());
+            assert!(!wiki_list().contains("alice"), "{}", wiki_list());
+            assert!(!wiki_search(&serde_json::json!({ "query": "Married" })).contains("**people/alice.md**"));
+            assert_eq!(fs::read_to_string(tmp.path().join("index.md")).unwrap(), "# Index\n\n- [Bob](people/bob.md)\n");
+
+            let gone = deleted_pages();
+            assert_eq!(gone.len(), 1);
+            assert_eq!(gone[0].path, "people/alice.md");
+            // A new page in its place isn't overwritten.
+            fs::write(tmp.path().join("people/alice.md"), "new").unwrap();
+            assert!(restore_page(&gone[0].id).is_err());
+            fs::remove_file(tmp.path().join("people/alice.md")).unwrap();
+
+            restore_page(&gone[0].id).unwrap();
+            assert_eq!(fs::read_to_string(tmp.path().join("people/alice.md")).unwrap(), alice);
+            let index_now = fs::read_to_string(tmp.path().join("index.md")).unwrap();
+            assert!(index_now.contains("- [Alice](people/alice.md) — my sister\n"), "{index_now}");
+            assert_eq!(links(), before);
+            assert!(deleted_pages().is_empty());
         });
     }
 }

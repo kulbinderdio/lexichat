@@ -452,9 +452,10 @@ pub static BUILTIN_TOOLS: &[BuiltinTool] = &[
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "Page path e.g. 'people/alice.md'." },
-                "content": { "type": "string", "description": "Full markdown content." }
+                "content": { "type": "string", "description": "Full markdown content." },
+                "source": { "type": "string", "description": "Where this came from: 'the user, in chat', a web address or a file name. Recorded on the page with the date." }
             },
-            "required": ["path", "content"]
+            "required": ["path", "content", "source"]
         }),
     },
     BuiltinTool {
@@ -468,9 +469,10 @@ pub static BUILTIN_TOOLS: &[BuiltinTool] = &[
             "properties": {
                 "path": { "type": "string", "description": "Page path." },
                 "find": { "type": "string", "description": "Exact text to find." },
-                "replace": { "type": "string", "description": "Replacement text." }
+                "replace": { "type": "string", "description": "Replacement text." },
+                "source": { "type": "string", "description": "Where this came from: 'the user, in chat', a web address or a file name. Recorded on the page with the date." }
             },
-            "required": ["path", "find", "replace"]
+            "required": ["path", "find", "replace", "source"]
         }),
     },
     BuiltinTool {
@@ -478,7 +480,7 @@ pub static BUILTIN_TOOLS: &[BuiltinTool] = &[
         risk: Risk::Approve, timeout: Timeout::None, safe_to_repeat: false,
         jobs: Jobs::No, without_profile: false, opt_in: false,
         handler: Handler::Plain(crate::wiki::wiki_delete),
-        description: "Permanently delete a wiki page.",
+        description: "Delete a wiki page. The user can restore it from the wiki panel.",
         parameters: || json!({
             "type": "object",
             "properties": {
@@ -492,14 +494,15 @@ pub static BUILTIN_TOOLS: &[BuiltinTool] = &[
         risk: Risk::Write, timeout: Timeout::None, safe_to_repeat: false,
         jobs: Jobs::Same, without_profile: false, opt_in: false,
         handler: Handler::Plain(crate::wiki::wiki_append),
-        description: "Append content to a wiki page without overwriting it. Use this for log.md entries. Creates the page if it doesn't exist.",
+        description: "Append content to a wiki page without overwriting it. Creates the page if it doesn't exist.",
         parameters: || json!({
             "type": "object",
             "properties": {
-                "path": { "type": "string", "description": "Page path e.g. 'log.md'." },
-                "content": { "type": "string", "description": "Content to append." }
+                "path": { "type": "string", "description": "Page path e.g. 'people/alice.md'." },
+                "content": { "type": "string", "description": "Content to append." },
+                "source": { "type": "string", "description": "Where this came from: 'the user, in chat', a web address or a file name. Recorded on the page with the date." }
             },
-            "required": ["path", "content"]
+            "required": ["path", "content", "source"]
         }),
     },
     BuiltinTool {
@@ -507,7 +510,7 @@ pub static BUILTIN_TOOLS: &[BuiltinTool] = &[
         risk: Risk::Read, timeout: Timeout::None, safe_to_repeat: true,
         jobs: Jobs::No, without_profile: false, opt_in: false,
         handler: Handler::Plain(|_| crate::wiki::wiki_lint()),
-        description: "Run a health check on the wiki: finds empty pages, pages missing from index.md, broken index links, and log.md freshness. Call this periodically.",
+        description: "Run a health check on the wiki: finds empty pages, pages missing from index.md and broken index links. Call this periodically.",
         parameters: || json!({
             "type": "object",
             "properties": {},

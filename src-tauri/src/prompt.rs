@@ -307,23 +307,16 @@ const WIKI: &str = "\n\
     - Use clear structured markdown with ## headings.\n\
     - Paths are relative like \"people/alice.md\" or \"events/birthdays.md\" — no leading slash. \
     .md is optional.\n\
-    - Keep index.md current: after creating or significantly updating a page, update index.md \
-    with a one-line entry for that page.\n\
-    \n\
-    Logging (log.md):\n\
-    - After any wiki_write or wiki_patch, also call wiki_append(\"log.md\", \"## [YYYY-MM-DD] \
-    action | detail\") to record what changed and why.\n\
-    - Use today's date in ISO format. Keep log entries to one short sentence.\n\
+    - Say where each fact came from in the source field (for example \"the user, in chat\", a web \
+    address or a file name). The date and source are recorded on the page for you.\n\
+    - index.md and log.md are kept up to date for you: don't edit them for bookkeeping.\n\
     \n\
     Ingest workflow — when the user shares a large block of information to remember:\n\
     1. wiki_search for each key topic to avoid overwriting existing knowledge.\n\
     2. wiki_write or wiki_patch the relevant pages.\n\
-    3. Update index.md.\n\
-    4. Append a log entry summarising what was ingested.\n\
     \n\
     Maintenance:\n\
-    - Call wiki_lint occasionally (e.g. at the start of a session after reading index.md) to \
-    surface empty pages, missing index entries, or broken links, then fix any issues found.";
+    - Call wiki_lint occasionally to surface empty pages or broken links, then fix any issues found.";
 
 const CODE_TOOLS: &str = "\n\
     \n\

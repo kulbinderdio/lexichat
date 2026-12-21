@@ -38,6 +38,8 @@ const ROOT_COLOR = "#98A0AE";
 const folderColor = (folder: string, folders: string[]) =>
   folder ? FOLDER_COLORS[folders.indexOf(folder) % FOLDER_COLORS.length] : ROOT_COLOR;
 
+interface DeletedPage { id: string; path: string; deleted_at: string }
+
 export function WikiGraphPanel({ onClose }: { onClose: () => void }) {
   const [graph, setGraph] = useState<WikiGraph | null>(null);
   const [error, setError] = useState("");
@@ -45,10 +47,12 @@ export function WikiGraphPanel({ onClose }: { onClose: () => void }) {
   const [selected, setSelected] = useState<WikiNode | null>(null);
   const [pageText, setPageText] = useState("");
   const [hover, setHover] = useState<WikiNode | null>(null);
-  // Right-click menu. `confirming` is a second click before anything is destroyed — deleting
-  // a page removes the file outright, so a single stray click must not be enough.
+  // Right-click menu. `confirming` is a second click before a page is deleted, so a single stray
+  // click is not enough. A deleted page can be restored from the Recently deleted list.
   const [menu, setMenu] = useState<{ node: WikiNode; x: number; y: number; confirming: boolean } | null>(null);
   const [reload, setReload] = useState(0);
+  const [deleted, setDeleted] = useState<DeletedPage[]>([]);
+  const [showDeleted, setShowDeleted] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const bodies = useRef<Map<string, Body>>(new Map());
@@ -67,6 +71,21 @@ export function WikiGraphPanel({ onClose }: { onClose: () => void }) {
       .then(g => { setGraph(g); setError(""); })
       .catch(e => setError(String(e)));
   }, [minScore, reload]);
+
+  useEffect(() => {
+    invoke<DeletedPage[]>("list_deleted_wiki_pages")
+      .then(d => { setDeleted(d ?? []); if (!d?.length) setShowDeleted(false); })
+      .catch(() => setDeleted([]));
+  }, [reload]);
+
+  const restore = async (page: DeletedPage) => {
+    try {
+      await invoke<string>("restore_wiki_page", { args: { id: page.id } });
+      setReload(n => n + 1);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
 
   useEffect(() => {
     if (!selected) { setPageText(""); return; }
@@ -303,6 +322,10 @@ export function WikiGraphPanel({ onClose }: { onClose: () => void }) {
             </span>
           )}
           <div style={{ flex: 1 }} />
+          {deleted.length > 0 && (
+            <button className="btn" style={{ fontSize: 11, padding: "3px 8px" }} aria-expanded={showDeleted}
+              onClick={() => setShowDeleted(v => !v)}>Recently deleted ({deleted.length})</button>
+          )}
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--text-secondary)" }}>
             Relatedness
             <input type="range" min={40} max={90} value={Math.round(minScore * 100)}
@@ -315,6 +338,21 @@ export function WikiGraphPanel({ onClose }: { onClose: () => void }) {
         </div>
 
         {error && <div style={{ padding: 16, color: "#f87171", fontSize: 13 }}>{error}</div>}
+
+        {showDeleted && deleted.length > 0 && (
+          <ul aria-label="Recently deleted" style={{ listStyle: "none", margin: 0, padding: "6px 16px", maxHeight: 160, overflowY: "auto",
+                       borderBottom: "1px solid var(--border-light)", fontSize: 12.5 }}>
+            {deleted.map(d => (
+              <li key={d.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "3px 0" }}>
+                <span className="mono">{d.path}</span>
+                <span style={{ color: "var(--text-tertiary)", fontSize: 11.5 }}>deleted {new Date(d.deleted_at).toLocaleString()}</span>
+                <div style={{ flex: 1 }} />
+                <button className="btn" style={{ fontSize: 11, padding: "2px 8px" }} aria-label={`Restore ${d.path}`}
+                  onClick={() => restore(d)}>Restore</button>
+              </li>
+            ))}
+          </ul>
+        )}
 
         {graph?.unindexed && (
           <div style={{ padding: "9px 16px", fontSize: 12.5, background: "var(--surface-alt, rgba(99,102,241,.07))", color: "var(--text-secondary)", borderBottom: "1px solid var(--border-light)" }}>
@@ -410,7 +448,7 @@ export function WikiGraphPanel({ onClose }: { onClose: () => void }) {
                   ) : (
                     <div style={{ padding: "10px 12px" }}>
                       <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5, marginBottom: 10 }}>
-                        Deletes the file from your wiki folder. This can't be undone.
+                        Moves the page to Recently deleted, where you can restore it.
                         {inbound > 0 && <> <strong>{inbound} page{inbound === 1 ? "" : "s"}</strong> link{inbound === 1 ? "s" : ""} to it — those links will break.</>}
                         {special && <> This is <strong>{special}</strong>.</>}
                       </div>

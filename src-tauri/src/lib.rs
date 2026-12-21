@@ -531,12 +531,29 @@ fn prune_orphan_conversation_files() {
     }
 }
 
-/// Delete one wiki page. Irreversible — the file is removed from disk, not moved to a bin —
-/// so the UI confirms first. Path traversal is rejected by the wiki resolver, and the removal
-/// is appended to log.md like any other change.
+/// Delete one wiki page: it is moved to the wiki's Recently deleted list, with the index lines
+/// that pointed at it, and can be restored. Path traversal is rejected by the wiki resolver, and
+/// the removal is appended to log.md like any other change.
 #[tauri::command]
 fn delete_wiki_page(path: String) -> String {
     wiki::wiki_delete(&serde_json::json!({ "path": path }))
+}
+
+/// Wiki pages that were deleted and can be restored, newest first.
+#[tauri::command]
+fn list_deleted_wiki_pages() -> Vec<wiki::DeletedPage> {
+    wiki::deleted_pages()
+}
+
+#[derive(Deserialize)]
+pub struct RestoreWikiPageArgs {
+    pub id: String,
+}
+
+/// Put a deleted wiki page back, unless a page has been made in its place since.
+#[tauri::command]
+fn restore_wiki_page(args: RestoreWikiPageArgs) -> Result<String, String> {
+    wiki::restore_page(&args.id)
 }
 
 /// The wiki as a graph: pages, the links between them, and pages that are merely about
@@ -3228,6 +3245,8 @@ pub fn run() {
             get_wiki_graph,
             read_wiki_page,
             delete_wiki_page,
+            list_deleted_wiki_pages,
+            restore_wiki_page,
             delete_conversation,
             rename_conversation,
             set_conversation_pinned,

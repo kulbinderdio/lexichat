@@ -27,20 +27,15 @@ Storage rules:
 - Always wiki_search before writing to avoid duplicates — update existing pages with wiki_patch rather than creating a new page.
 - Use clear structured markdown with ## headings.
 - Paths are relative like "people/alice.md" or "events/birthdays.md" — no leading slash. .md is optional.
-- Keep index.md current: after creating or significantly updating a page, update index.md with a one-line entry for that page.
-
-Logging (log.md):
-- After any wiki_write or wiki_patch, also call wiki_append("log.md", "## [YYYY-MM-DD] action | detail") to record what changed and why.
-- Use today's date in ISO format. Keep log entries to one short sentence.
+- Say where each fact came from in the source field (for example "the user, in chat", a web address or a file name). The date and source are recorded on the page for you.
+- index.md and log.md are kept up to date for you: don't edit them for bookkeeping.
 
 Ingest workflow — when the user shares a large block of information to remember:
 1. wiki_search for each key topic to avoid overwriting existing knowledge.
 2. wiki_write or wiki_patch the relevant pages.
-3. Update index.md.
-4. Append a log entry summarising what was ingested.
 
 Maintenance:
-- Call wiki_lint occasionally (e.g. at the start of a session after reading index.md) to surface empty pages, missing index entries, or broken links, then fix any issues found.
+- Call wiki_lint occasionally to surface empty pages or broken links, then fix any issues found.
 
 CODE-MODE TOOLS: inside run_python you can call registered tools directly. ALWAYS call `tools = await list_tools()` FIRST to get the EXACT tool names and their `parameters` schema — never guess a tool name or a group label. Each entry is {name, description, parameters}. Then `data = await call_tool("exact_tool_name", {"arg": "value"})` runs one and returns a dict/list (parsed JSON) or string; build the args from the tool's parameters schema. Both are async — you MUST `await` them. Prefer this for multi-source work: fetch with call_tool, then compute/aggregate/plot with pandas/numpy/matplotlib in the same script, instead of many separate tool-call steps.
 
