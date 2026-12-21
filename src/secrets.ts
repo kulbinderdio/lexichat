@@ -62,3 +62,46 @@ export async function storeSecrets(secrets: Record<string, string>): Promise<Sto
     return { saved: 0, problem };
   }
 }
+
+// ── Naming a key for the person asked for it ─────────────────────────────────────────────────────
+
+const KINDS: Record<string, string> = {
+  mcpServers: "MCP server", openapiSpecs: "OpenAPI service", sparqlEndpoints: "SPARQL endpoint", servers: "model server",
+};
+const FIELDS: Record<string, string> = {
+  bearer_token: "bearer token", api_key_value: "API key", basic_password: "password", client_secret: "client secret",
+  access_token: "access token", refresh_token: "refresh token", apiKey: "API key", api_key: "API key",
+};
+type Named = { id?: string; name?: string; title?: string };
+
+/** "MapBox (MCP server): bearer token" for a settings reference, or null when its owner can't be
+ *  found (the prompt then keeps Rust's short name). References mirror the settings' shape. */
+export function describeSecret(reference: string, settings: unknown): string | null {
+  if (!isRef(reference)) return null;
+  const [root, ...parts] = reference.slice(REF_PREFIX.length).split("/");
+  if (root !== "settings" || parts.length < 3) return null;
+  const s = settings as { profiles?: Named[]; toolRegistry?: Record<string, Named[]>; servers?: Named[] };
+  const field = parts[parts.length - 1];
+  const what = FIELDS[field] ?? field;
+  const name = (x?: Named) => x?.name || x?.title || null;
+  // An item in one of the registry lists, or the model servers.
+  const owner = (kind: string, id: string) => {
+    const list = kind === "servers" ? s.servers : s.toolRegistry?.[kind];
+    const item = list?.find(x => x.id === id);
+    return item && name(item) ? { label: name(item)!, kind: KINDS[kind] } : null;
+  };
+  if (parts[0] === "toolRegistry") {
+    const o = owner(parts[1], parts[2]);
+    return o ? `${o.label} (${o.kind}): ${what}` : null;
+  }
+  if (parts[0] === "servers") {
+    const o = owner("servers", parts[1]);
+    return o ? `${o.label} (${o.kind}): ${what}` : null;
+  }
+  if (parts[0] === "profiles" && parts[2] === "toolAuthOverrides") {
+    const profile = name(s.profiles?.find(p => p.id === parts[1]));
+    const o = ["mcpServers", "openapiSpecs", "sparqlEndpoints"].map(k => owner(k, parts[3])).find(Boolean);
+    return o && profile ? `${o.label} (${o.kind}, ${profile} profile): ${what}` : null;
+  }
+  return null;
+}

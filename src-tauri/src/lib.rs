@@ -54,6 +54,9 @@ pub struct AppState {
     pub sparql_endpoints:     Mutex<Vec<RegisteredSparqlEndpoint>>,
     pub mcp_servers:          Mutex<Vec<MCPServerConfig>>,
     pub mcp_connections:      tokio::sync::Mutex<HashMap<String, MCPConnection>>,
+    /// MCP servers that didn't connect at startup because the keychain couldn't give their key.
+    /// Nobody is asked then; a chat that uses one connects it and asks (see `connect_waiting_mcp`).
+    pub mcp_need_key:         Mutex<std::collections::HashSet<String>>,
     pub allowed_dirs:         Mutex<Vec<String>>,
     /// The active profile may use any file (harness item 2). Off by default and never set by an
     /// import: the frontend sends it only from the global setting, for profiles that inherit it.
@@ -160,6 +163,7 @@ impl Default for AppState {
             sparql_endpoints: Mutex::new(Vec::new()),
             mcp_servers:     Mutex::new(Vec::new()),
             mcp_connections: tokio::sync::Mutex::new(HashMap::new()),
+            mcp_need_key:    Mutex::new(std::collections::HashSet::new()),
             allowed_dirs:    Mutex::new(saved),
             full_disk_access: Mutex::new(false),
             skills:          Mutex::new(skills::load_skills()),
@@ -962,6 +966,8 @@ async fn chat_turn<R: tauri::Runtime>(
             });
         }
     }
+    // A server this chat uses that is still waiting for its key: connect it now, asking for it.
+    connect_waiting_mcp(state, &args.enabled_mcp_server_ids).await;
     // MCP: every registered server sits in the pool regardless of profile, so
     // `enabled_mcp_server_ids` is the authority (strict — empty means none).
     {
@@ -2272,6 +2278,23 @@ async fn list_mcp_servers(state: State<'_, AppState>) -> Result<Vec<MCPServerInf
     }).collect())
 }
 
+/// Connect the servers in `ids` that are waiting for their key (see `AppState::mcp_need_key`),
+/// asking for it. Each is tried once: after a Cancel it isn't asked again for every message, and
+/// the ↻ button in Admin → MCP tries again.
+async fn connect_waiting_mcp(state: &AppState, ids: &[String]) {
+    let waiting: Vec<MCPServerConfig> = {
+        let mut need = state.mcp_need_key.lock().unwrap();
+        let configs = state.mcp_servers.lock().unwrap();
+        configs.iter().filter(|c| ids.contains(&c.id) && need.remove(&c.id)).cloned().collect()
+    };
+    for config in waiting {
+        let id = config.id.clone();
+        if let Ok(conn) = MCPConnection::connect(config).await {
+            state.mcp_connections.lock().await.insert(id, conn);
+        }
+    }
+}
+
 #[tauri::command]
 async fn reconnect_mcp_server(id: String, state: State<'_, AppState>) -> Result<MCPServerInfo, String> {
     let config = {
@@ -2318,6 +2341,7 @@ async fn set_mcp_servers(
     // Drop all existing connections and configs
     state.mcp_connections.lock().await.clear();
     state.mcp_servers.lock().unwrap().clear();
+    state.mcp_need_key.lock().unwrap().clear();
 
     let mut results = Vec::new();
     for srv in servers {
@@ -2329,7 +2353,15 @@ async fn set_mcp_servers(
             trusted: srv.trusted,
         };
         state.mcp_servers.lock().unwrap().push(config.clone());
-        match MCPConnection::connect(config).await {
+        // Every server connects here, whatever the profile, so nobody is asked for a key now:
+        // a server that needs one waits until a chat uses it.
+        let needs_key = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connected = secrets::ASK_LATER.scope(needs_key.clone(), MCPConnection::connect(config)).await;
+        let connected = connected.map_err(|e| if needs_key.load(std::sync::atomic::Ordering::SeqCst) {
+            state.mcp_need_key.lock().unwrap().insert(srv.id.clone());
+            format!("Waiting for its key: you'll be asked for it when a chat uses it. ({e})")
+        } else { e });
+        match connected {
             Ok(conn) => {
                 let tools: Vec<MCPToolInfo> = conn.tools.iter()
                     .map(|t| MCPToolInfo { name: t.name.clone(), description: t.description.clone(), has_ui: t.ui_resource_uri.is_some() })
@@ -2609,7 +2641,8 @@ fn install_secret_asker<R: tauri::Runtime>(app: AppHandle<R>) {
             let (tx, rx) = tokio::sync::oneshot::channel();
             state.pending_secret_asks.lock().unwrap().insert(id, tx);
             let _ = app.emit("secret-needed", serde_json::json!({
-                "id": id, "label": secrets::label(&reference), "reason": why }));
+                // The full reference (a settings path, no secret in it) lets the window name the service.
+                "id": id, "label": secrets::label(&reference), "reference": reference, "reason": why }));
             let _waiting = attention::prompt_waiting(&app, &format!("Enter the key for {}", secrets::label(&reference)));
             let answer = tokio::time::timeout(std::time::Duration::from_secs(300), rx).await;
             state.pending_secret_asks.lock().unwrap().remove(&id);
@@ -3419,6 +3452,55 @@ mod tests {
         assert_eq!(while_waiting, 1, "the prompt is counted while it waits");
         assert_eq!(crate::attention::waiting(app.handle()), 0, "and not once it is answered");
         assert_eq!(crate::attention::take_notified(), ["Move this file to the bin?"]);
+    }
+
+    /// Every saved MCP server connects at startup, whatever the profile. One whose key the keychain
+    /// couldn't give asked for it there and then, in a profile that never used it. It waits until a
+    /// chat uses it, and isn't asked again for every message after that.
+    #[tokio::test]
+    async fn an_mcp_server_asks_for_its_key_only_when_a_chat_uses_it() {
+        use tauri::Manager;
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not available — skipping");
+            return;
+        }
+        let _data = crate::test_rig::TempDataDir::new();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        crate::secrets::install_test_asker({
+            let asked = asked.clone();
+            move |reference| { asked.lock().unwrap().push(reference); Some("the-key".into()) }
+        });
+        let app = crate::test_rig::mock_app_with_state();
+        let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
+        let key = "keychain:settings/toolRegistry/mcpServers/stub/env/STUB_KEY";
+        let srv: super::SyncMCPInput = serde_json::from_value(serde_json::json!({
+            "id": "stub", "name": "Stub", "command": format!("node {stub}"), "args": [],
+            "env": { "STUB_KEY": key }, "trusted": true })).unwrap();
+
+        let infos = super::set_mcp_servers(vec![srv], app.state()).await.unwrap();
+        assert!(asked.lock().unwrap().is_empty(), "startup must not ask");
+        assert!(!infos[0].connected);
+        assert!(infos[0].error.as_deref().unwrap_or("").contains("when a chat uses it"), "{:?}", infos[0].error);
+
+        let chat = |servers: Vec<&str>, url: String| serde_json::from_value::<super::SendMessageArgs>(serde_json::json!({
+            "model": "m", "message": "Hi", "tools": [], "base_url": url, "provider": "ollama",
+            "enabled_mcp_server_ids": servers })).unwrap();
+        let reply = || crate::test_rig::scripted_ollama(vec![crate::test_rig::ollama_text("Hello there, how can I help you?")]);
+        let model = reply().await;
+        super::chat_turn(chat(vec![], model.uri()), &app.state::<super::AppState>(), app.handle()).await.unwrap();
+        assert!(asked.lock().unwrap().is_empty(), "a chat that doesn't use the server must not ask");
+
+        let model = reply().await;
+        super::chat_turn(chat(vec!["stub"], model.uri()), &app.state::<super::AppState>(), app.handle()).await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), [key.to_string()], "a chat that uses it asks once");
+        assert!(app.state::<super::AppState>().mcp_connections.lock().await.contains_key("stub"), "and then connects it");
+        let body: serde_json::Value = serde_json::from_slice(&model.received_requests().await.unwrap()[0].body).unwrap();
+        assert!(body["tools"].as_array().is_some_and(|t| t.iter().any(|t| t["function"]["name"].as_str().is_some_and(|n| n.contains("echo")))),
+            "its tools reach that same chat");
+
+        let model = reply().await;
+        super::chat_turn(chat(vec!["stub"], model.uri()), &app.state::<super::AppState>(), app.handle()).await.unwrap();
+        assert_eq!(asked.lock().unwrap().len(), 1, "not asked again");
     }
 
     /// Harness item 4: code mode offered every tool of every connected MCP server, so a Python

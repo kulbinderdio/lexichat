@@ -20,7 +20,7 @@ import { UsageRail, UsageHistoryModal } from "./UsagePanel";
 import { MaskEditor } from "./MaskEditor";
 import { HistoryPanel, ConversationMeta } from "./HistoryPanel";
 import { WikiGraphPanel } from "./WikiGraphPanel";
-import { externalize, storeSecrets } from "./secrets";
+import { describeSecret, externalize, storeSecrets } from "./secrets";
 import { fileAccessFor } from "./fileAccess";
 import { serverForModel, chosenContextSize } from "./modelLimits";
 import { chatTools, loadBuiltinTools, type ToolSchema } from "./builtinTools";
@@ -2740,8 +2740,10 @@ export default function App() {
       }
       setPermissionRequests(prev => [...prev.filter(r => r.id !== e.payload.id), e.payload]);
     }).then(u => cleanup.push(u));
-    listen<{ id: number; label: string; reason: string }>("secret-needed", e => {
-      setSecretAsks(prev => [...prev.filter(a => a.id !== e.payload.id), e.payload]);
+    listen<{ id: number; label: string; reference?: string; reason: string }>("secret-needed", e => {
+      // Name the service ("MapBox (MCP server): bearer token"), not just the key's last two parts.
+      const label = (e.payload.reference && describeSecret(e.payload.reference, settingsRef.current)) || e.payload.label;
+      setSecretAsks(prev => [...prev.filter(a => a.id !== e.payload.id), { ...e.payload, label }]);
     }).then(u => cleanup.push(u));
     // A prompt that timed out, or whose run was stopped, is withdrawn.
     listen<{ id: number }>("agent-permission-closed", e => {

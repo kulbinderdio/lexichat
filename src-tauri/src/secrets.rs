@@ -270,6 +270,22 @@ static ASKER: std::sync::OnceLock<Asker> = std::sync::OnceLock::new();
 tokio::task_local! {
     /// Set while a scheduled job runs: nobody is there to be asked.
     pub static IN_JOB: bool;
+    /// Set while connecting in the background (MCP servers at startup): don't ask now, just note
+    /// that a key was needed, so it can be asked for when a chat uses that server.
+    pub static ASK_LATER: std::sync::Arc<std::sync::atomic::AtomicBool>;
+}
+
+#[cfg(test)]
+type TestAsker = std::sync::Arc<dyn Fn(String) -> Option<String> + Send + Sync>;
+#[cfg(test)]
+thread_local! {
+    static TEST_ASKER: std::cell::RefCell<Option<TestAsker>> = const { std::cell::RefCell::new(None) };
+}
+/// Stands in for the person asked for a key, on this test's thread only (the real asker is set
+/// once for the whole process).
+#[cfg(test)]
+pub fn install_test_asker(f: impl Fn(String) -> Option<String> + Send + Sync + 'static) {
+    TEST_ASKER.with(|a| *a.borrow_mut() = Some(std::sync::Arc::new(f)));
 }
 
 /// Install how to ask the user for a missing key (set once at app start; see lib.rs).
@@ -281,11 +297,25 @@ pub async fn resolve_or_ask(v: &str) -> Result<String, String> {
     match resolve(v) {
         Ok(s) => Ok(s),
         Err(why) => {
+            if let Ok(later) = ASK_LATER.try_with(|l| l.clone()) {
+                later.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(why);
+            }
             let in_job = IN_JOB.try_with(|j| *j).unwrap_or(false);
-            let Some(ask) = ASKER.get().filter(|_| !in_job) else {
-                return Err(if in_job { format!("{why} A scheduled job can't ask for it.") } else { why });
+            #[cfg(test)]
+            let answer = if in_job { None } else { TEST_ASKER.with(|a| a.borrow().clone()).map(|ask| ask(v.to_string())) };
+            #[cfg(not(test))]
+            let answer: Option<Option<String>> = None;
+            let answer = match answer {
+                Some(a) => a,
+                None => {
+                    let Some(ask) = ASKER.get().filter(|_| !in_job) else {
+                        return Err(if in_job { format!("{why} A scheduled job can't ask for it.") } else { why });
+                    };
+                    ask(v.to_string(), why.clone()).await
+                }
             };
-            match ask(v.to_string(), why.clone()).await {
+            match answer {
                 Some(value) if !value.is_empty() => {
                     vault().session.lock().unwrap().insert(v.to_string(), value.clone());
                     Ok(value)
