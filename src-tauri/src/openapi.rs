@@ -97,6 +97,21 @@ fn build_query_params(params: &[APIParam], args: &Value) -> Vec<(String, String)
 /// Sanitize a string into a valid Ollama tool-name segment: [a-z0-9_], no leading/trailing _.
 pub fn sanitize_tool_name(s: &str) -> String { sanitize_ident(s) }
 
+/// `combined` (already sanitised) cut to 64 characters, which Ollama and the OpenAI API allow, and
+/// not already in `taken`, which it joins. Two names that match in their first 64 characters get
+/// `_2`, `_3`…: a strict server refuses a request with two tools of one name.
+pub fn unique_tool_name(combined: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    let cut = |n: usize| combined[..combined.len().min(n)].trim_end_matches('_').to_string();
+    let mut name = cut(64);
+    let mut i = 2;
+    while !taken.insert(name.clone()) {
+        let suffix = format!("_{i}");
+        name = format!("{}{suffix}", cut(64 - suffix.len()));
+        i += 1;
+    }
+    name
+}
+
 fn sanitize_ident(s: &str) -> String {
     let mut out = String::new();
     let mut last_under = true; // avoid leading underscore
@@ -195,6 +210,7 @@ pub fn parse_spec(title: &str, _base_url: &str, spec_json: &str) -> Result<Vec<A
     let paths = spec["paths"].as_object().ok_or("No 'paths' in spec")?;
     let prefix = tool_prefix(title);
     let mut tools = Vec::new();
+    let mut taken = std::collections::HashSet::new();
 
     for (path_str, path_item) in paths {
         let path_obj = match path_item.as_object() {
@@ -211,9 +227,8 @@ pub fn parse_spec(title: &str, _base_url: &str, spec_json: &str) -> Result<Vec<A
                 .unwrap_or_else(|| sanitize_ident(&format!("{}_{}", method_upper.to_lowercase(),
                     path_str.replace('/', "_").trim_matches('_'))));
             // Prefix with service name so model can distinguish tools from different services.
-            // Cap at 64 chars — Ollama rejects longer names.
-            let combined = format!("{prefix}{raw_op_id}");
-            let op_id = if combined.len() > 64 { combined[..64].trim_end_matches('_').to_string() } else { combined };
+            // Cap at 64 chars — Ollama rejects longer names — and keep each one unique.
+            let op_id = unique_tool_name(&format!("{prefix}{raw_op_id}"), &mut taken);
 
             let description = operation["summary"].as_str()
                 .or_else(|| operation["description"].as_str())
@@ -880,6 +895,24 @@ mod tests {
         let param = tools[0].parameters.iter().find(|p| p.name == "raw").unwrap();
         assert_eq!(param.location, "body");
         assert!(param.required);
+    }
+
+    /// Two operations whose names match in their first 64 characters, after a long service prefix,
+    /// used to get the same tool name. A strict OpenAI-compatible server refuses the whole request
+    /// ("duplicate tool function name"); seen with the House of Commons Oral and Written Questions API.
+    #[test]
+    fn names_cut_to_64_characters_stay_unique() {
+        let spec = serde_json::json!({ "openapi": "3.0.0", "info": { "title": "x", "version": "1" }, "paths": {
+            "/a": { "get": { "operationId": "PublishedEarlyDayMotion_GetPublishedEarlyDayMotionsById" } },
+            "/b": { "get": { "operationId": "PublishedEarlyDayMotion_GetPublishedEarlyDayMotionsList" } },
+            "/c": { "get": { "operationId": "PublishedEarlyDayMotion_GetPublishedEarlyDayMotionsSponsors" } } } }).to_string();
+        let tools = parse_spec("House of Commons Oral and Written Questions API", "https://x", &spec).unwrap();
+        let names: std::collections::HashSet<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        for n in &names {
+            assert!(n.len() <= 64 && n.starts_with("house_of_commons_oral_and_written_questions_"), "{n}");
+            assert!(n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') && !n.ends_with('_'), "{n}");
+        }
     }
 
     #[test]

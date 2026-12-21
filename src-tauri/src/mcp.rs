@@ -939,11 +939,11 @@ fn parse_tools(config: &MCPServerConfig, result: &Value) -> Vec<MCPTool> {
         None    => return Vec::new(),
     };
     let prefix = crate::openapi::tool_prefix(&config.name);
+    let mut taken = std::collections::HashSet::new();
     arr.iter().map(|t| {
         let raw_name = t["name"].as_str().unwrap_or("unknown").to_string();
         let sanitized_raw = crate::openapi::sanitize_tool_name(&raw_name);
-        let combined = format!("{prefix}{sanitized_raw}");
-        let name = if combined.len() > 64 { combined[..64].trim_end_matches('_').to_string() } else { combined };
+        let name = crate::openapi::unique_tool_name(&format!("{prefix}{sanitized_raw}"), &mut taken);
         let description = t["description"].as_str().unwrap_or("").to_string();
         let input_schema = t["inputSchema"].clone();
 
@@ -1291,6 +1291,18 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "filesystem_list_files");
         assert_eq!(tools[0].raw_name, "list_files");
+    }
+
+    /// Names cut to 64 characters stay unique, and each keeps its own raw name for the call.
+    #[test]
+    fn parse_tools_names_cut_to_64_characters_stay_unique() {
+        let config = make_config("House of Commons Oral and Written Questions");
+        let tool = |n: &str| serde_json::json!({ "name": n, "description": "", "inputSchema": { "type": "object" } });
+        let result = serde_json::json!({ "tools": [tool("published_early_day_motions_by_id"), tool("published_early_day_motions_list")] });
+        let tools = parse_tools(&config, &result);
+        assert_ne!(tools[0].name, tools[1].name);
+        assert!(tools.iter().all(|t| t.name.len() <= 64));
+        assert_eq!(tools[1].raw_name, "published_early_day_motions_list");
     }
 
     #[test]
