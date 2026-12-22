@@ -163,3 +163,41 @@ test("a run's checklist updates on screen as steps finish", async ({ page }) => 
   await expect(list.getByText("not done")).toHaveCount(2);
   if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
 });
+
+// Fixed job steps: a tool call with stored arguments, run without the model.
+test("create a job with a fixed step, save it, and reopen it with arguments intact", async ({ page }) => {
+  await page.addInitScript(() => {
+    const tool = (name: string, properties: Record<string, unknown>, required: string[]) => ({
+      name, label: name, icon: "", group: "builtin", risk: "write", without_profile: true, opt_in: false, in_jobs: true,
+      schema: { type: "function", function: { name, description: name, parameters: { type: "object", properties, required } } },
+    });
+    const internals = (window as any).__TAURI_INTERNALS__;
+    const invoke = internals.invoke.bind(internals);
+    internals.invoke = async (cmd: string, args: unknown) => cmd === "list_builtin_tools"
+      ? [tool("write_file", { path: { type: "string" }, content: { type: "string" } }, ["path", "content"])]
+      : invoke(cmd, args);
+  });
+  await page.goto("/");
+  await page.getByPlaceholder("Message…").waitFor();
+  await page.getByTitle("Scheduled Jobs").click();
+  await page.getByRole("button", { name: "+ New Job" }).click();
+  await page.getByPlaceholder("Job name…").fill("Briefing");
+  await page.getByRole("button", { name: "+ Add step" }).click();
+  await page.getByText("Fixed call (no model)").click();
+  await page.getByPlaceholder("Search tools…").click();
+  await page.getByRole("button", { name: /^write_file/ }).click();
+  const args = { path: "/Users/me/Briefings/{{today}}.md", content: "Made on {{now}}" };
+  await page.getByRole("textbox", { name: "Arguments for step 1 (JSON)" }).fill(JSON.stringify(args));
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await page.getByRole("button", { name: "Save Job" }).click();
+
+  const saved = () => page.evaluate(() => (window as any).__mockCalls.filter((c: any) => c.cmd === "save_job")
+    .map((c: any) => c.args.job.steps.map((s: any) => [s.step_type, s.tool_name, s.tool_args])));
+  await expect.poll(saved).toEqual([[["fixed", "write_file", args]]]);
+
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByText("Fixed call (no model)")).toHaveClass(/active/);
+  await expect(page.getByText("write_file", { exact: true })).toBeVisible();
+  const box = page.getByRole("textbox", { name: "Arguments for step 1 (JSON)" });
+  expect(JSON.parse(await box.inputValue())).toEqual(args);
+});

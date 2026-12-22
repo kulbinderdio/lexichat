@@ -1930,6 +1930,7 @@ fn get_spec_tools(specs: Vec<serde_json::Value>) -> Vec<SpecInfo> {
                 description: t.description.clone(),
                 method: t.method.clone(),
                 path: t.path.clone(),
+                parameters: t.schema["function"]["parameters"].clone(),
             }).collect(),
         })
     }).collect()
@@ -1975,6 +1976,8 @@ pub struct ToolInfo {
     pub description: String,
     pub method: String,
     pub path: String,
+    /// The JSON schema of its arguments: the job editor checks a fixed step's arguments with it.
+    pub parameters: serde_json::Value,
 }
 
 #[tauri::command]
@@ -1994,6 +1997,7 @@ async fn register_openapi_spec(
             description: t.description.clone(),
             method: t.method.clone(),
             path: t.path.clone(),
+            parameters: t.schema["function"]["parameters"].clone(),
         }).collect(),
     };
     let spec = RegisteredSpec {
@@ -2028,6 +2032,7 @@ async fn list_openapi_specs(state: State<'_, AppState>) -> Result<Vec<SpecInfo>,
             description: t.description.clone(),
             method: t.method.clone(),
             path: t.path.clone(),
+            parameters: t.schema["function"]["parameters"].clone(),
         }).collect(),
     }).collect())
 }
@@ -2483,6 +2488,7 @@ async fn set_openapi_specs(
                     tools: tools.iter().map(|t| ToolInfo {
                         name: t.name.clone(), description: t.description.clone(),
                         method: t.method.clone(), path: t.path.clone(),
+                        parameters: t.schema["function"]["parameters"].clone(),
                     }).collect(),
                 });
                 registered.push(openapi::RegisteredSpec {

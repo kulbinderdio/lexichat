@@ -12,14 +12,15 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ScheduledJob, JobRun, JobSchedule, TraceStep, JobStep } from "./jobTypes";
-import { describeOutcome, OUTCOME_COLOURS, jobContextSize, type AllowedAction, type FinishCondition, type JobMemoryNotes } from "./jobTypes";
+import { describeOutcome, OUTCOME_COLOURS, jobContextSize, isFixedStep, jobToolNames, stepsWithOutput, fixedStepProblem, DATE_PLACEHOLDERS, type AllowedAction, type FinishCondition, type JobMemoryNotes } from "./jobTypes";
 import { dayKey, keyToDate, prevOccurrence, expectedDays, cellState,
          type CellState } from "./runCalendar";
 
 // Backend response shapes for tool discovery
 interface SpecInfoLocal {
   id: string; title: string; tool_count: number;
-  tools: { name: string; description: string; method: string; path: string }[];
+  /** `parameters`: the tool's arguments schema, for checking a fixed step. */
+  tools: { name: string; description: string; method: string; path: string; parameters?: unknown }[];
 }
 interface MCPServerInfoLocal {
   id: string; name: string; connected: boolean;
@@ -32,11 +33,17 @@ interface ToolOption {
   sourceId?: string;
   /** "POST /send", for an API request that would ask in a chat. MCP tools may ask, so count too. */
   asks?: string;
+  /** Its arguments schema, when known (not for MCP tools): fixed steps are checked against it. */
+  schema?: unknown;
 }
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
 const WEEKDAYS = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+
+function builtinOption(bt: BuiltinTool): ToolOption {
+  return { name: bt.name, label: bt.label, description: bt.label, category: "builtin", schema: bt.schema.function.parameters };
+}
 
 function buildToolOptions(
   builtins: BuiltinTool[],
@@ -48,10 +55,10 @@ function buildToolOptions(
   // Show every built-in tool — the step builder is explicit about which tools to call,
   // so the profile's "enabled" filter doesn't apply here.
   for (const bt of builtins)
-    opts.push({ name: bt.name, label: bt.label, description: bt.label, category: "builtin" });
+    opts.push(builtinOption(bt));
   for (const sp of specs)
     for (const t of sp.tools)
-      opts.push({ name: t.name, label: t.name, description: t.description, category: "openapi", service: sp.title, sourceId: sp.id,
+      opts.push({ name: t.name, label: t.name, description: t.description, category: "openapi", service: sp.title, sourceId: sp.id, schema: t.parameters,
         asks: t.method === "GET" || (t.method === "POST" && readOnlyPaths.get(sp.id)?.includes(t.path)) ? undefined : `${t.method} ${t.path}` });
   for (const srv of mcpServers)
     for (const t of srv.tools)
@@ -59,7 +66,27 @@ function buildToolOptions(
   return opts;
 }
 
-function compileStepsPreview(steps: JobStep[]): string {
+/** The preview of a job's steps. Without fixed steps: the one prompt the model is sent. With them:
+ *  each fixed call, and each run of model steps with the prompt it is sent. */
+export function compileStepsPreview(steps: JobStep[]): string {
+  if (!steps.some(isFixedStep)) return compileModelSteps(steps);
+  const parts: string[] = [];
+  for (let i = 0; i < steps.length;) {
+    if (isFixedStep(steps[i])) {
+      parts.push(`Step ${i + 1} — Runs without the model: \`${steps[i].tool_name || "(no tool chosen)"}\` with ${JSON.stringify(steps[i].tool_args ?? {})}`);
+      i++;
+      continue;
+    }
+    let last = i;
+    while (last + 1 < steps.length && !isFixedStep(steps[last + 1])) last++;
+    const which = i === last ? `Step ${i + 1}` : `Steps ${i + 1}–${last + 1}`;
+    parts.push(`${which} — sent to the model:\n${compileModelSteps(steps.slice(i, last + 1))}`);
+    i = last + 1;
+  }
+  return parts.join("\n\n");
+}
+
+function compileModelSteps(steps: JobStep[]): string {
   if (!steps.length) return "";
   const n = steps.length;
   const lines = [
@@ -770,15 +797,42 @@ function JobsTab({ jobs, models, profiles, globalOpenapiSpecs, globalMcpServers,
 
 // ── Step Builder ──────────────────────────────────────────────────────────────
 
-function StepBuilder({ steps, onChange, toolOptions, toolsLoading }: {
+function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoading, allowCodeExec, onProblemsChange }: {
   steps: JobStep[];
   onChange: (steps: JobStep[]) => void;
   toolOptions: ToolOption[];
+  /** The tools a fixed step may call: the ones this job can run. Empty while they load. */
+  fixedToolOptions: ToolOption[];
   toolsLoading: boolean;
+  allowCodeExec: boolean;
+  /** How many fixed steps have a problem: the job can't be saved until there are none. */
+  onProblemsChange: (count: number) => void;
 }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [searchState, setSearchState] = useState<Record<string, string>>({});
   const [dropdownOpen, setDropdownOpen] = useState<string | null>(null);
+  // A fixed step's arguments as typed: kept here while they aren't a JSON object yet.
+  const [argsText, setArgsText] = useState<Record<string, string>>({});
+  const textOf = (step: JobStep) => argsText[step.id] ?? JSON.stringify(step.tool_args ?? {}, null, 2);
+  const available = fixedToolOptions.length ? new Set(fixedToolOptions.map(t => t.name)) : null;
+  const hasOutput = stepsWithOutput(steps);
+  const problems: Record<string, string> = {};
+  steps.forEach((step, i) => {
+    if (!isFixedStep(step)) return;
+    const problem = fixedStepProblem(steps, i, textOf(step), { available, allowCodeExec,
+      schema: fixedToolOptions.find(t => t.name === step.tool_name)?.schema });
+    if (problem) problems[step.id] = problem;
+  });
+  const problemCount = Object.keys(problems).length;
+  useEffect(() => { onProblemsChange(problemCount); }, [problemCount, onProblemsChange]);
+  const editArgs = (id: string, text: string) => {
+    setArgsText(prev => ({ ...prev, [id]: text }));
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) updateStep(id, { tool_args: parsed });
+    } catch { /* shown as a problem until it parses */ }
+  };
+  const forgetArgs = (id: string) => setArgsText(prev => { const next = { ...prev }; delete next[id]; return next; });
 
   const addStep = () => onChange([...steps, { id: uid(), step_type: "text", instruction: "", tool_name: undefined, tool_hint: undefined }]);
   const deleteStep = (id: string) => onChange(steps.filter(s => s.id !== id));
@@ -790,11 +844,11 @@ function StepBuilder({ steps, onChange, toolOptions, toolsLoading }: {
   };
 
   // Group filtered options for display
-  const getGroups = (id: string) => {
+  const getGroups = (id: string, options: ToolOption[]) => {
     const q = (searchState[id] ?? "").toLowerCase();
     const filtered = q
-      ? toolOptions.filter(t => t.name.toLowerCase().includes(q) || (t.service ?? "").toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
-      : toolOptions;
+      ? options.filter(t => t.name.toLowerCase().includes(q) || (t.service ?? "").toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
+      : options;
     const groups: Record<string, ToolOption[]> = {};
     for (const t of filtered) {
       const key = t.category === "builtin" ? "Built-in" : (t.service ?? t.category);
@@ -810,7 +864,8 @@ function StepBuilder({ steps, onChange, toolOptions, toolsLoading }: {
       )}
 
       {steps.map((step, i) => {
-        const groups = getGroups(step.id);
+        const fixed = isFixedStep(step);
+        const groups = getGroups(step.id, fixed ? fixedToolOptions : toolOptions);
         const isOpen = dropdownOpen === step.id;
 
         return (
@@ -828,19 +883,25 @@ function StepBuilder({ steps, onChange, toolOptions, toolsLoading }: {
               <div className="step-type-row">
                 <label className={`step-type-chip${step.step_type === "text" ? " active" : ""}`}>
                   <input type="radio" name={`t-${step.id}`} checked={step.step_type === "text"}
-                    onChange={() => updateStep(step.id, { step_type: "text", tool_name: undefined, tool_hint: undefined })} />
+                    onChange={() => { forgetArgs(step.id); updateStep(step.id, { step_type: "text", tool_name: undefined, tool_hint: undefined, tool_args: undefined }); }} />
                   Text instruction
                 </label>
                 <label className={`step-type-chip${step.step_type === "tool" ? " active" : ""}`}>
                   <input type="radio" name={`t-${step.id}`} checked={step.step_type === "tool"}
-                    onChange={() => updateStep(step.id, { step_type: "tool" })} />
+                    onChange={() => { forgetArgs(step.id); updateStep(step.id, { step_type: "tool", tool_args: undefined }); }} />
                   Tool call
+                </label>
+                <label className={`step-type-chip${fixed ? " active" : ""}`}
+                  title="LexiChat makes this call itself, with these exact arguments: no model involved">
+                  <input type="radio" name={`t-${step.id}`} checked={fixed}
+                    onChange={() => updateStep(step.id, { step_type: "fixed", tool_hint: undefined, tool_args: step.tool_args ?? {} })} />
+                  Fixed call (no model)
                 </label>
                 <button className="step-delete-btn" onClick={() => deleteStep(step.id)}>✕</button>
               </div>
 
               {/* Tool selector */}
-              {step.step_type === "tool" && (
+              {(step.step_type === "tool" || fixed) && (
                 <div className="step-tool-select" style={{ position: "relative" }}>
                   <div className="step-tool-search-wrap">
                     <input
@@ -895,11 +956,30 @@ function StepBuilder({ steps, onChange, toolOptions, toolsLoading }: {
                 />
               )}
 
+              {/* A fixed step's arguments, exactly as they will be sent */}
+              {fixed && (
+                <>
+                  <textarea className="admin-input step-hint-area" aria-label={`Arguments for step ${i + 1} (JSON)`}
+                    value={textOf(step)} onChange={e => editArgs(step.id, e.target.value)}
+                    placeholder={'{"path": "/Users/me/Briefings/{{today}}.md", "content": "{{step2}}"}'}
+                    rows={4} spellCheck={false} style={{ resize: "vertical", fontFamily: "var(--font-mono, monospace)" }} />
+                  {problems[step.id] && <div role="alert" className="step-error" style={{ fontSize: 11, color: "var(--danger, #c0392b)" }}>{problems[step.id]}</div>}
+                  <div role="note" aria-label={`Placeholders for step ${i + 1}`} style={{ fontSize: 10, color: "var(--text-tertiary)", lineHeight: 1.6 }}>
+                    Placeholders: {DATE_PLACEHOLDERS.map(d => <code key={d} style={{ marginRight: 4 }}>{`{{${d}}}`}</code>)}
+                    {hasOutput.slice(0, i).some(Boolean)
+                      ? <> · earlier output: {hasOutput.slice(0, i).map((has, k) => has &&
+                          <code key={k} style={{ marginRight: 4 }}>{`{{step${k + 1}}}`}</code>)} (add .json.name to read one value from JSON output)</>
+                      : <> · no earlier step has an output yet</>}
+                  </div>
+                </>
+              )}
+
               {/* Instruction */}
               <textarea className="admin-input step-instruction-area"
                 value={step.instruction ?? ""}
                 onChange={e => updateStep(step.id, { instruction: e.target.value || undefined })}
-                placeholder={step.step_type === "tool"
+                placeholder={fixed ? "A label for this step (optional; the model never sees it)"
+                  : step.step_type === "tool"
                   ? "Context for this step (e.g. extract the headline and article URL)"
                   : "Instruction for the LLM (e.g. Write a report using the information gathered above)"}
                 rows={2}
@@ -969,7 +1049,7 @@ function MCPServerToolToggle({ srv, checked, disabledTools, onToggleServer, onTo
   );
 }
 
-function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, servers, onSave, onCancel, error }: {
+export function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcpServers, globalEnabledTools, globalAllowedDirs, globalFullDiskAccess, globalWebReaderFallback, servers, onSave, onCancel, error }: {
   job: ScheduledJob; models: string[]; profiles: Profile[];
   globalOpenapiSpecs: import("./AdminPanel").StoredOpenAPISpec[];
   globalMcpServers: import("./AdminPanel").StoredMCPServer[];
@@ -1096,8 +1176,10 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
     if (path) set({ output_file: path });
   };
 
+  // Fixed steps with a problem (bad JSON, a tool the job can't run, …) block saving.
+  const [stepProblems, setStepProblems] = useState(0);
   const canSave = job.name.trim() && job.model && (
-    promptMode === "freeform" ? job.prompt.trim().length > 0 : (job.steps ?? []).length > 0
+    promptMode === "freeform" ? job.prompt.trim().length > 0 : (job.steps ?? []).length > 0 && stepProblems === 0
   );
 
   const handleSave = () => {
@@ -1136,9 +1218,16 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
     || (job.allowed_actions?.length ?? 0) > 0);
 
   // In steps mode, derive the tool list from the steps themselves
-  const stepsToolNames = promptMode === "steps"
-    ? [...new Set((job.steps ?? []).filter(s => s.step_type === "tool" && s.tool_name).map(s => s.tool_name!))]
-    : null;
+  const stepsToolNames = promptMode === "steps" ? jobToolNames(job.steps ?? []) : null;
+
+  // A fixed step may call what the job can run: built-in tools jobs may have, and the tools of the
+  // APIs and MCP servers in its snapshot (MCP tools switched off there excepted).
+  // Empty until the built-in tools have loaded, which leaves the check for later.
+  const fixedToolOptions: ToolOption[] = builtinTools.length === 0 ? [] : [
+    ...builtinTools.filter(t => t.in_jobs).map(builtinOption),
+    ...toolOptions.filter(t => (t.category === "openapi" && selSpecIds.includes(t.sourceId!))
+      || (t.category === "mcp" && selMcpIds.includes(t.sourceId!) && !disabledMcp.includes(t.name))),
+  ];
 
   // Summary shown in the Advanced accordion header
   const toolSummary = (() => {
@@ -1278,7 +1367,8 @@ function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, globalMcp
               </div>
             )}
             <StepBuilder steps={job.steps ?? []} onChange={s => set({ steps: s })}
-              toolOptions={toolOptions} toolsLoading={toolsLoading} />
+              toolOptions={toolOptions} fixedToolOptions={fixedToolOptions} toolsLoading={toolsLoading}
+              allowCodeExec={!!job.allow_code_exec} onProblemsChange={setStepProblems} />
           </>
         )}
       </div>

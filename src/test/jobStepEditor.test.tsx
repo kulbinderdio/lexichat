@@ -1,0 +1,148 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, fireEvent, within } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
+import { JobForm, compileStepsPreview } from "../JobsPanel";
+import { jobToolNames, type JobStep, type ScheduledJob } from "../jobTypes";
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
+
+const builtin = (name: string, properties: Record<string, unknown> = {}, required: string[] = []) => ({
+  name, label: name, icon: "", group: "builtin", risk: "read", without_profile: true, opt_in: false, in_jobs: true,
+  schema: { type: "function", function: { name, description: name, parameters: { type: "object", properties, required } } },
+});
+const BUILTINS = [
+  builtin("get_current_datetime"),
+  builtin("web_search", { query: { type: "string" } }, ["query"]),
+  builtin("write_file", { path: { type: "string" }, content: { type: "string" } }, ["path", "content"]),
+  builtin("run_python", { code: { type: "string" } }, ["code"]),
+];
+
+const step = (s: Partial<JobStep>): JobStep => ({ id: Math.random().toString(36).slice(2), step_type: "text", instruction: "", ...s });
+
+function renderForm(steps: JobStep[], extra: Partial<ScheduledJob> = {}) {
+  const job = {
+    id: "j1", name: "Daily", enabled: true, schedule: { type: "Manual" }, prompt: "", model: "m",
+    system_prompt: null, enabled_builtin_tools: [], output_file: null, created_at: "", last_run_at: null,
+    steps, ...extra,
+  } as unknown as ScheduledJob;
+  const onSave = vi.fn();
+  render(<JobForm job={job} models={["m"]} profiles={[]} globalOpenapiSpecs={[]} globalMcpServers={[]}
+    globalEnabledTools={{}} globalAllowedDirs={[]} globalFullDiskAccess={false} globalWebReaderFallback={false}
+    servers={[]} onSave={onSave} onCancel={vi.fn()} />);
+  return onSave;
+}
+const argsBox = (n: number) => screen.getByRole("textbox", { name: `Arguments for step ${n} (JSON)` });
+const saveButton = () => screen.getByRole("button", { name: "Save Job" });
+
+describe("the job step editor", () => {
+  beforeEach(() => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_builtin_tools") return BUILTINS;
+      if (cmd === "get_spec_tools" || cmd === "list_mcp_servers") return [];
+      return null;
+    });
+  });
+
+  it("step editor shows a Fixed option", () => {
+    renderForm([step({ instruction: "Say hi" })]);
+    expect(screen.getByRole("radio", { name: /Fixed call/ })).toBeInTheDocument();
+  });
+
+  it("fixed step shows a JSON arguments editor instead of the hint", () => {
+    renderForm([step({ step_type: "tool", tool_name: "web_search", tool_hint: "news" })]);
+    expect(screen.getByPlaceholderText(/Argument hints/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: /Fixed call/ }));
+    expect(screen.queryByPlaceholderText(/Argument hints/)).toBeNull();
+    expect(argsBox(1)).toHaveValue("{}");
+  });
+
+  it("invalid JSON shows an error and disables save", async () => {
+    const onSave = renderForm([step({ step_type: "fixed", tool_name: "get_current_datetime", tool_args: {} })]);
+    await screen.findByText("get_current_datetime");
+    expect(saveButton()).toBeEnabled();
+    fireEvent.change(argsBox(1), { target: { value: "{ \"a\": " } });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/not valid JSON/);
+    expect(saveButton()).toBeDisabled();
+    fireEvent.change(argsBox(1), { target: { value: "{}" } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(saveButton()).toBeEnabled();
+    fireEvent.click(saveButton());
+    expect(onSave.mock.calls[0][0].steps[0].tool_args).toEqual({});
+  });
+
+  it("arguments failing the tool schema show the field error", async () => {
+    renderForm([step({ step_type: "fixed", tool_name: "write_file", tool_args: { path: "/b/{{today}}.md" } })]);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/content/);
+    expect(saveButton()).toBeDisabled();
+    fireEvent.change(argsBox(1), { target: { value: '{"path": 5, "content": "hi"}' } });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/path/);
+    fireEvent.change(argsBox(1), { target: { value: '{"path": "/b/{{today}}.md", "content": "hi"}' } });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("placeholder help lists dates and steps that have output", async () => {
+    renderForm([
+      step({ step_type: "fixed", tool_name: "get_current_datetime", tool_args: {} }),
+      step({ instruction: "a" }), step({ instruction: "b" }),
+      step({ step_type: "fixed", tool_name: "write_file", tool_args: { path: "/b/x.md", content: "{{step3}}" } }),
+    ]);
+    const help = screen.getByRole("note", { name: "Placeholders for step 4" });
+    for (const p of ["{{today}}", "{{yesterday}}", "{{now}}", "{{this_month}}", "{{last_month}}", "{{step1}}", "{{step3}}"])
+      expect(within(help).getByText(p, { exact: false })).toBeInTheDocument();
+    expect(within(help).queryByText("{{step2}}", { exact: false })).toBeNull();
+    // A placeholder pointing at a step with no output of its own is an error.
+    fireEvent.change(argsBox(4), { target: { value: '{"path": "/b/x.md", "content": "{{step2}}"}' } });
+    expect(await screen.findByRole("alert")).toHaveTextContent(/step 2/);
+  });
+
+  it("switching Tool to Fixed keeps the tool name", () => {
+    renderForm([step({ step_type: "tool", tool_name: "web_search" })]);
+    fireEvent.click(screen.getByRole("radio", { name: /Fixed call/ }));
+    expect(screen.getByText("web_search")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: /Tool call/ }));
+    expect(screen.getByText("web_search")).toBeInTheDocument();
+  });
+
+  it("switching to Text clears tool fields", () => {
+    const onSave = renderForm([step({ step_type: "fixed", tool_name: "write_file", tool_args: { path: "/x", content: "y" } })]);
+    fireEvent.click(screen.getByRole("radio", { name: /Text instruction/ }));
+    expect(screen.queryByText("write_file")).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText(/Instruction for the LLM/), { target: { value: "Say hi" } });
+    fireEvent.click(saveButton());
+    const saved = onSave.mock.calls[0][0].steps[0];
+    expect([saved.step_type, saved.tool_name, saved.tool_hint, saved.tool_args]).toEqual(["text", undefined, undefined, undefined]);
+  });
+
+  it("preview shows fixed steps as running without the model", () => {
+    const steps = [
+      step({ step_type: "fixed", tool_name: "get_current_datetime", tool_args: {} }),
+      step({ instruction: "Say what day it is" }),
+      step({ step_type: "tool", tool_name: "web_search", tool_hint: "news" }),
+      step({ step_type: "fixed", tool_name: "write_file", tool_args: { path: "/b/x.md", content: "{{step3}}" } }),
+    ];
+    const preview = compileStepsPreview(steps);
+    expect(preview).toContain("Step 1 — Runs without the model: `get_current_datetime` with {}");
+    expect(preview).toContain('Step 4 — Runs without the model: `write_file` with {"path":"/b/x.md","content":"{{step3}}"}');
+    expect(preview).toContain("Steps 2–3 — sent to the model:");
+    expect(preview).toContain("STEP 1 — Say what day it is");
+    expect(preview).toContain("Call tool: web_search");
+    // Without fixed steps: the same preview as before.
+    expect(compileStepsPreview(steps.slice(1, 3))).toBe(
+      "Execute the following 2 steps IN ORDER. Do not skip any step.\nAfter each step output: ✓ Step N complete: [one line summary]\n\n" +
+      "STEP 1 — Say what day it is\n\nSTEP 2 — \nCall tool: web_search\nArguments hint: news");
+  });
+
+  it("fixed steps' tools are included in the job's tool names", () => {
+    expect(jobToolNames([
+      step({ step_type: "tool", tool_name: "web_search" }), step({ step_type: "fixed", tool_name: "run_python", tool_args: {} }),
+      step({ instruction: "x" }), step({ step_type: "fixed", tool_name: "web_search", tool_args: {} }),
+    ])).toEqual(["web_search", "run_python"]);
+    // The code switch is offered for a fixed run_python step.
+    renderForm([step({ step_type: "fixed", tool_name: "run_python", tool_args: { code: "print(1)" } })]);
+    fireEvent.click(screen.getByRole("button", { name: /Advanced/ }));
+    expect(screen.getByRole("checkbox", { name: /run code/ })).toBeInTheDocument();
+    // The summary of the job's tools names it too.
+    expect(screen.getByRole("button", { name: /Advanced/ })).toHaveTextContent("run_python");
+  });
+});

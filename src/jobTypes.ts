@@ -50,6 +50,96 @@ export function isFixedStep(step: JobStep): boolean {
   return step.step_type === "fixed";
 }
 
+/** The date placeholders a fixed step's arguments may use (local time). */
+export const DATE_PLACEHOLDERS = ["today", "yesterday", "now", "this_month", "last_month"] as const;
+
+/** For each step, whether later steps can use its output (as `job_steps::has_output` in Rust): a
+ *  fixed step's is its tool's result; a run of model steps has one output, its last step's. */
+export function stepsWithOutput(steps: JobStep[]): boolean[] {
+  return steps.map((s, i) => isFixedStep(s) || i + 1 >= steps.length || isFixedStep(steps[i + 1]));
+}
+
+/** Every tool a job's steps name, tool and fixed steps alike, once each, in order. */
+export function jobToolNames(steps: JobStep[]): string[] {
+  return [...new Set(steps.filter(s => (s.step_type === "tool" || isFixedStep(s)) && s.tool_name).map(s => s.tool_name!))];
+}
+
+/** A placeholder: `{{name}}` with letters, digits, `_`, `.` and `-` only, as LexiChat reads them. */
+const PLACEHOLDER = /\{\{([A-Za-z0-9_.-]+)\}\}/g;
+const WHOLE_PLACEHOLDER = /^\{\{[A-Za-z0-9_.-]+\}\}$/;
+
+function placeholderProblem(name: string, stepNo: number, hasOutput: boolean[]): string | null {
+  if ((DATE_PLACEHOLDERS as readonly string[]).includes(name)) return null;
+  const m = /^step(\d+)(?:\.json(?:\.[A-Za-z0-9_-]+)*)?$/.exec(name);
+  if (!m) return `{{${name}}} is not a placeholder LexiChat knows.`;
+  const n = Number(m[1]);
+  if (n === 0) return `{{${name}}} refers to step 0: steps are numbered from 1.`;
+  if (n === stepNo) return `{{${name}}} refers to this step itself.`;
+  if (n > stepNo) return `{{${name}}} refers to step ${n}, a later step.`;
+  if (!hasOutput[n - 1]) return `{{${name}}} refers to step ${n}, which has no output of its own: in a run of model steps, only the last one has one.`;
+  return null;
+}
+
+interface ArgSchema { type?: string | string[]; properties?: Record<string, ArgSchema>; required?: string[] }
+
+function fits(v: unknown, type: string): boolean {
+  const numeric = typeof v === "number" || (typeof v === "string" && v.trim() !== "" && !isNaN(Number(v)));
+  switch (type) {
+    case "string": return typeof v === "string";
+    case "number": return numeric;
+    case "integer": return numeric && Number.isInteger(Number(v));
+    case "boolean": return typeof v === "boolean" || v === "true" || v === "false";
+    case "object": return !!v && typeof v === "object" && !Array.isArray(v);
+    case "array": return Array.isArray(v);
+    default: return true;
+  }
+}
+
+/** The first field that doesn't fit the tool's schema: a missing required one, or one of the wrong
+ *  type. A value that is one placeholder is only known when the job runs, so it passes here;
+ *  LexiChat checks it again on save and before the call. */
+function schemaProblem(args: Record<string, unknown>, schema: ArgSchema): string | null {
+  for (const r of schema.required ?? []) if (args[r] === undefined || args[r] === null) return `“${r}” is required.`;
+  for (const [k, v] of Object.entries(args)) {
+    const p = schema.properties?.[k];
+    if (!p || v === null || (typeof v === "string" && WHOLE_PLACEHOLDER.test(v))) continue;
+    const types = (Array.isArray(p.type) ? p.type : p.type ? [p.type] : []).filter(t => t !== "null");
+    if (types.length && !types.some(t => fits(v, t))) return `“${k}” should be ${types.join(" or ")}.`;
+  }
+  return null;
+}
+
+function strings(v: unknown, out: string[]) {
+  if (typeof v === "string") out.push(v);
+  else if (Array.isArray(v)) v.forEach(x => strings(x, out));
+  else if (v && typeof v === "object") Object.values(v).forEach(x => strings(x, out));
+}
+
+/** What is wrong with the fixed step at `index`, or null. `argsText` is its arguments as typed.
+ *  `available` is the tools this job can run (null while they load); `schema` its tool's
+ *  arguments schema, if known (MCP tools are checked when the job runs). */
+export function fixedStepProblem(steps: JobStep[], index: number, argsText: string,
+  opts: { available: Set<string> | null; schema?: unknown; allowCodeExec: boolean }): string | null {
+  const tool = (steps[index].tool_name ?? "").trim();
+  if (!tool) return "Pick the tool this step calls.";
+  let args: unknown;
+  try { args = JSON.parse(argsText); } catch (e) { return `The arguments are not valid JSON: ${(e as Error).message}`; }
+  if (!args || typeof args !== "object" || Array.isArray(args))
+    return 'The arguments must be a JSON object, such as {"path": "/notes.md"}, or {} for none.';
+  if (opts.available && !opts.available.has(tool)) return `${tool} is not available to this job.`;
+  if (tool === "run_python" && !opts.allowCodeExec)
+    return "run_python only runs in a job with 'Allow this job to run code' switched on (under Permissions).";
+  const hasOutput = stepsWithOutput(steps);
+  const found: string[] = [];
+  strings(args, found);
+  for (const text of found)
+    for (const m of text.matchAll(PLACEHOLDER)) {
+      const problem = placeholderProblem(m[1], index + 1, hasOutput);
+      if (problem) return problem;
+    }
+  return opts.schema ? schemaProblem(args as Record<string, unknown>, opts.schema as ArgSchema) : null;
+}
+
 export interface JobProfileContext {
   ollama_host: string;
   allowed_dirs: string[];
