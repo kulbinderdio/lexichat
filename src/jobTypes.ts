@@ -115,6 +115,21 @@ function strings(v: unknown, out: string[]) {
   else if (v && typeof v === "object") Object.values(v).forEach(x => strings(x, out));
 }
 
+/** The placeholders in a fixed step's arguments: the earlier steps whose output it uses, and the
+ *  other placeholders (dates), each once, in order. */
+export function placeholdersIn(args: unknown): { steps: number[]; other: string[] } {
+  const found: string[] = [];
+  strings(args, found);
+  const steps: number[] = [], other: string[] = [];
+  for (const text of found)
+    for (const m of text.matchAll(PLACEHOLDER)) {
+      const n = /^step(\d+)/.exec(m[1]);
+      if (n) { if (!steps.includes(Number(n[1]))) steps.push(Number(n[1])); }
+      else if (!other.includes(m[0])) other.push(m[0]);
+    }
+  return { steps, other };
+}
+
 /** What is wrong with the fixed step at `index`, or null. `argsText` is its arguments as typed.
  *  `available` is the tools this job can run (null while they load); `schema` its tool's
  *  arguments schema, if known (MCP tools are checked when the job runs). */

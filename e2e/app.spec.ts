@@ -197,7 +197,9 @@ test("create a job with a fixed step, save it, and reopen it with arguments inta
 
   await page.getByRole("button", { name: "Edit" }).click();
   await expect(page.getByText("Fixed call (no model)")).toHaveClass(/active/);
-  await expect(page.getByText("write_file", { exact: true })).toBeVisible();
+  await expect(page.locator(".step-tool-selected-name", { hasText: "write_file" })).toBeVisible();
+  // The steps diagram shows it as a call made without the model.
+  await expect(page.getByRole("list", { name: "How this job runs" })).toContainText("No model");
   const box = page.getByRole("textbox", { name: "Arguments for step 1 (JSON)" });
   expect(JSON.parse(await box.inputValue())).toEqual(args);
 });

@@ -59,7 +59,7 @@ describe("the job step editor", () => {
 
   it("invalid JSON shows an error and disables save", async () => {
     const onSave = renderForm([step({ step_type: "fixed", tool_name: "get_current_datetime", tool_args: {} })]);
-    await screen.findByText("get_current_datetime");
+    await screen.findByText("get_current_datetime", { selector: ".step-tool-selected-name" });
     expect(saveButton()).toBeEnabled();
     fireEvent.change(argsBox(1), { target: { value: "{ \"a\": " } });
     expect(await screen.findByRole("alert")).toHaveTextContent(/not valid JSON/);
@@ -98,10 +98,11 @@ describe("the job step editor", () => {
 
   it("switching Tool to Fixed keeps the tool name", () => {
     renderForm([step({ step_type: "tool", tool_name: "web_search" })]);
+    const picked = () => screen.getByText("web_search", { selector: ".step-tool-selected-name" });
     fireEvent.click(screen.getByRole("radio", { name: /Fixed call/ }));
-    expect(screen.getByText("web_search")).toBeInTheDocument();
+    expect(picked()).toBeInTheDocument();
     fireEvent.click(screen.getByRole("radio", { name: /Tool call/ }));
-    expect(screen.getByText("web_search")).toBeInTheDocument();
+    expect(picked()).toBeInTheDocument();
   });
 
   it("switching to Text clears tool fields", () => {
@@ -166,5 +167,41 @@ describe("a run's trace", () => {
     expect(steps[0]).not.toHaveTextContent("LLM");
     expect(steps[1]).toHaveTextContent("LLM");
     expect(steps[1]).not.toHaveTextContent("Run without the model");
+  });
+});
+
+describe("the steps diagram", () => {
+  it("draws fixed calls and model runs in order, with what each uses", async () => {
+    const { StepFlow } = await import("../JobsPanel");
+    render(<StepFlow steps={[
+      step({ step_type: "fixed", tool_name: "police_crimes", tool_args: { date: "{{last_month}}" }, instruction: "Get crimes" }),
+      step({ instruction: "Write a five-line briefing from the results above." }),
+      step({ step_type: "tool", tool_name: "web_search", tool_hint: "news" }),
+      step({ step_type: "fixed", tool_name: "write_file", tool_args: { path: "/b/{{today}}.md", content: "{{step3}}" } }),
+    ]} />);
+    const diagram = screen.getByRole("list", { name: "How this job runs" });
+    const boxes = within(diagram).getAllByRole("listitem");
+    expect(boxes).toHaveLength(3);
+    expect(boxes[0]).toHaveTextContent("Step 1");
+    expect(boxes[0]).toHaveTextContent("No model");
+    expect(boxes[0]).toHaveTextContent("police_crimes");
+    expect(boxes[0]).toHaveTextContent("Get crimes");
+    expect(boxes[1]).toHaveTextContent("Steps 2–3");
+    expect(boxes[1]).toHaveTextContent("Model");
+    expect(boxes[1]).toHaveTextContent("Write a five-line briefing");
+    expect(boxes[1]).toHaveTextContent("web_search");
+    expect(boxes[1]).toHaveTextContent("Reads the output of step 1");
+    expect(boxes[2]).toHaveTextContent("write_file");
+    expect(boxes[2]).toHaveTextContent("Uses step 3");
+    expect(boxes[2]).toHaveTextContent("{{today}}");
+  });
+
+  it("shows a job without fixed steps as one model run", async () => {
+    const { StepFlow } = await import("../JobsPanel");
+    render(<StepFlow steps={[step({ instruction: "a" }), step({ step_type: "tool", tool_name: "web_search" })]} />);
+    const boxes = within(screen.getByRole("list", { name: "How this job runs" })).getAllByRole("listitem");
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0]).toHaveTextContent("Steps 1–2");
+    expect(boxes[0]).not.toHaveTextContent("Reads the output");
   });
 });

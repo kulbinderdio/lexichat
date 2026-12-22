@@ -12,7 +12,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ScheduledJob, JobRun, JobSchedule, TraceStep, JobStep } from "./jobTypes";
-import { describeOutcome, OUTCOME_COLOURS, jobContextSize, isFixedStep, jobToolNames, stepsWithOutput, fixedStepProblem, DATE_PLACEHOLDERS, type AllowedAction, type FinishCondition, type JobMemoryNotes } from "./jobTypes";
+import { describeOutcome, OUTCOME_COLOURS, jobContextSize, isFixedStep, jobToolNames, stepsWithOutput, fixedStepProblem, placeholdersIn, DATE_PLACEHOLDERS, type AllowedAction, type FinishCondition, type JobMemoryNotes } from "./jobTypes";
 import { dayKey, keyToDate, prevOccurrence, expectedDays, cellState,
          type CellState } from "./runCalendar";
 
@@ -84,6 +84,76 @@ export function compileStepsPreview(steps: JobStep[]): string {
     i = last + 1;
   }
   return parts.join("\n\n");
+}
+
+const listOf = (ns: number[]) => ns.length === 1 ? `step ${ns[0]}`
+  : `steps ${ns.slice(0, -1).join(", ")} and ${ns[ns.length - 1]}`;
+
+/** A picture of how a job runs: each fixed call, and each run of model steps as one box, in order,
+ *  with what each uses from earlier steps. */
+export function StepFlow({ steps }: { steps: JobStep[] }) {
+  const hasOutput = stepsWithOutput(steps);
+  const boxes: { first: number; last: number }[] = [];
+  for (let i = 0; i < steps.length;) {
+    let last = i;
+    if (!isFixedStep(steps[i])) while (last + 1 < steps.length && !isFixedStep(steps[last + 1])) last++;
+    boxes.push({ first: i, last });
+    i = last + 1;
+  }
+  const tag = (text: string, colour: string) => (
+    <span style={{ fontSize: 9, fontWeight: 700, letterSpacing: 0.4, textTransform: "uppercase", padding: "1px 6px",
+      borderRadius: 6, color: colour, border: `1px solid ${colour}`, marginLeft: 6 }}>{text}</span>
+  );
+  return (
+    <ol aria-label="How this job runs" style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column" }}>
+      {boxes.map(({ first, last }, b) => {
+        const fixed = isFixedStep(steps[first]);
+        const which = first === last ? `Step ${first + 1}` : `Steps ${first + 1}–${last + 1}`;
+        const earlier = hasOutput.slice(0, first).flatMap((has, k) => has ? [k + 1] : []);
+        const uses = fixed ? placeholdersIn(steps[first].tool_args ?? {}) : null;
+        return (
+          <li key={steps[first].id} style={{ display: "flex", flexDirection: "column", alignItems: "stretch" }}>
+            {b > 0 && <div aria-hidden style={{ textAlign: "center", color: "var(--text-tertiary)", fontSize: 14, lineHeight: "18px" }}>↓</div>}
+            <div style={{ borderRadius: 8, padding: "8px 10px", fontSize: 11,
+              border: `1px solid ${fixed ? "var(--border)" : "var(--purple-border, var(--border))"}`,
+              background: fixed ? "var(--surface)" : "var(--purple-bg, var(--surface))" }}>
+              <div style={{ display: "flex", alignItems: "center", fontWeight: 600 }}>
+                {which}
+                {fixed ? tag("⚙ No model", "var(--text-secondary)") : tag("✦ Model", "var(--purple, var(--accent))")}
+              </div>
+              {fixed ? (
+                <div style={{ marginTop: 4 }}>
+                  <code>{steps[first].tool_name || "(no tool chosen)"}</code>
+                  {steps[first].instruction?.trim() && <span style={{ color: "var(--text-secondary)" }}> — {steps[first].instruction}</span>}
+                </div>
+              ) : (
+                <div style={{ margin: "4px 0 0" }}>
+                  {steps.slice(first, last + 1).map(s => (
+                    <div key={s.id} style={{ color: "var(--text-secondary)" }}>• {" "}
+                      {s.step_type === "tool" && s.tool_name && <>Calls <code>{s.tool_name}</code>{s.instruction?.trim() ? " — " : ""}</>}
+                      {(s.instruction ?? "").trim().slice(0, 90)}{(s.instruction ?? "").trim().length > 90 ? "…" : ""}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {(() => {
+                const notes: string[] = [];
+                if (!fixed && earlier.length) notes.push(`Reads the output of ${listOf(earlier)}`);
+                if (uses?.steps.length) notes.push(`Uses ${listOf(uses.steps)}`);
+                if (!notes.length && !uses?.other.length) return null;
+                return (
+                  <div style={{ marginTop: 4, fontSize: 10, color: "var(--text-tertiary)" }}>
+                    {notes.join(" · ")}{notes.length && uses?.other.length ? " · " : ""}
+                    {uses?.other.map(p => <code key={p} style={{ marginRight: 4 }}>{p}</code>)}
+                  </div>
+                );
+              })()}
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
 }
 
 function compileModelSteps(steps: JobStep[]): string {
@@ -817,6 +887,7 @@ function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoad
   onProblemsChange: (count: number) => void;
 }) {
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [diagramOpen, setDiagramOpen] = useState(true);
   const [searchState, setSearchState] = useState<Record<string, string>>({});
   const [dropdownOpen, setDropdownOpen] = useState<string | null>(null);
   // A fixed step's arguments as typed: kept here while they aren't a JSON object yet.
@@ -999,6 +1070,16 @@ function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoad
       })}
 
       <button className="btn step-add-btn" onClick={addStep}>+ Add step</button>
+
+      {steps.length > 0 && (
+        <div className="step-preview-section">
+          <button className="job-trace-toggle" onClick={() => setDiagramOpen(o => !o)} aria-expanded={diagramOpen}>
+            <span style={{ fontSize: 11, fontWeight: 600 }}>How this job runs</span>
+            <span style={{ marginLeft: "auto", fontSize: 10, opacity: 0.4 }}>{diagramOpen ? "▲" : "▼"}</span>
+          </button>
+          {diagramOpen && <div style={{ marginTop: 6 }}><StepFlow steps={steps} /></div>}
+        </div>
+      )}
 
       {steps.length > 0 && (
         <div className="step-preview-section">
