@@ -1065,7 +1065,7 @@ fn cap_tool_result(result: String, tool_name: &str, limit: usize) -> String {
 
 /// OpenAPI results are prefixed with a "HTTP <status>\n" line by `openapi::execute`. Return the
 /// body after it (so an offloaded file is parseable JSON); leave other results untouched.
-fn strip_http_status_line(s: &str) -> &str {
+pub(crate) fn strip_http_status_line(s: &str) -> &str {
     if s.starts_with("HTTP ") {
         if let Some(nl) = s.find('\n') {
             let first = &s["HTTP ".len()..nl];
