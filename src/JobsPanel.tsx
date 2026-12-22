@@ -112,16 +112,17 @@ export function StepFlow({ steps, available = null }: {
       borderRadius: 6, color: colour, border: `1px solid ${colour}`, marginLeft: 6 }}>{text}</span>
   );
   return (
-    <ol aria-label="How this job runs" style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexDirection: "column" }}>
+    <ol aria-label="How this job runs" style={{ listStyle: "none", margin: 0, padding: 0, display: "flex", flexWrap: "wrap", alignItems: "stretch", rowGap: 8 }}>
       {boxes.map(({ first, last }, b) => {
         const fixed = isFixedStep(steps[first]);
         const which = first === last ? `Step ${first + 1}` : `Steps ${first + 1}–${last + 1}`;
         const earlier = hasOutput.slice(0, first).flatMap((has, k) => has ? [k + 1] : []);
         const uses = fixed ? placeholdersIn(steps[first].tool_args ?? {}) : null;
         return (
-          <li key={steps[first].id} style={{ display: "flex", flexDirection: "column", alignItems: "stretch" }}>
-            {b > 0 && <div aria-hidden style={{ textAlign: "center", color: "var(--text-tertiary)", fontSize: 14, lineHeight: "18px" }}>↓</div>}
-            <div style={{ borderRadius: 8, padding: "8px 10px", fontSize: 11,
+          <li key={steps[first].id} style={{ display: "flex", alignItems: "center" }}>
+            {b > 0 && <div aria-hidden style={{ color: "var(--text-tertiary)", fontSize: 14, padding: "0 6px" }}>→</div>}
+            <div style={{ borderRadius: 8, padding: "6px 8px", fontSize: 11, width: 180, alignSelf: "stretch", boxSizing: "border-box",
+              overflow: "hidden", overflowWrap: "anywhere",
               border: `1px solid ${fixed ? "var(--border)" : "var(--purple-border, var(--border))"}`,
               background: fixed ? "var(--surface)" : "var(--purple-bg, var(--surface))" }}>
               <div style={{ display: "flex", alignItems: "center", fontWeight: 600 }}>
