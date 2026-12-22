@@ -36,6 +36,13 @@ server, or a spawned stub process:
 - `sparql.rs` — `execute()` (SELECT→table, read-only rejection) and `probe()` (liveness + prefix derivation).
 - `mcp.rs` — **stdio transport** driven end-to-end against `src-tauri/tests/fixtures/mcp-stub.js` (a Node JSON-RPC stub): `connect` handshake, `call_tool`, and the MCP-App path (`call_tool_rich` → `read_resource` fetching a `ui://` resource).
 
+- `jobs.rs` — fixed job steps run for real (`fixed_*`, `mixed_job_end_to_end_with_fake_model`,
+  `all_fixed_job_sends_zero_requests_to_model_server`): a mock API, the MCP stub, temporary folders and
+  a scripted model, through `run_scheduled_job`.
+
+**Fixed job steps** (`job_steps.rs`): placeholders (fixed clock), the checks `save_job` makes, and the
+step runner driven by a fake `ToolDispatcher` and `SegmentRunner`, so no model or tool is needed.
+
 ### 3. Frontend component tests — Vitest + React Testing Library
 `src/**/*.test.tsx`, using the Tauri IPC mocks in `src/test/setup.ts`
 (`invoke`/`listen`/`emit`/`openUrl` are `vi.fn()`s). E.g. `McpAppFrame.test.tsx`
@@ -127,6 +134,8 @@ test's own thread; code spawned onto another runtime falls back to the per-proce
   `TurnBudget::spent`, `RepeatedCalls::record`.
 - **React component** → `src/**/*.test.tsx`; drive `vi.mocked(invoke)` return values.
 - **User flow** → `e2e/*.spec.ts`; use `window.__mockEmit` to simulate backend events.
+- **Job steps** → pure parts in `job_steps.rs` with its fakes; the editor in `src/test/jobStepEditor.test.tsx`
+  (renders `JobForm` with `invoke` mocked) and `src/test/jobSteps.test.ts`.
 
 ## Known gaps / future work
 - **Capturing emitted events** in `agent_loop` tests — runs are asserted through the

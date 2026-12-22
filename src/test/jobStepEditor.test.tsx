@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, within, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { JobForm, compileStepsPreview } from "../JobsPanel";
 import { jobToolNames, type JobStep, type ScheduledJob } from "../jobTypes";
@@ -63,7 +63,7 @@ describe("the job step editor", () => {
     expect(saveButton()).toBeEnabled();
     fireEvent.change(argsBox(1), { target: { value: "{ \"a\": " } });
     expect(await screen.findByRole("alert")).toHaveTextContent(/not valid JSON/);
-    expect(saveButton()).toBeDisabled();
+    await waitFor(() => expect(saveButton()).toBeDisabled());
     fireEvent.change(argsBox(1), { target: { value: "{}" } });
     expect(screen.queryByRole("alert")).toBeNull();
     expect(saveButton()).toBeEnabled();
@@ -74,7 +74,7 @@ describe("the job step editor", () => {
   it("arguments failing the tool schema show the field error", async () => {
     renderForm([step({ step_type: "fixed", tool_name: "write_file", tool_args: { path: "/b/{{today}}.md" } })]);
     expect(await screen.findByRole("alert")).toHaveTextContent(/content/);
-    expect(saveButton()).toBeDisabled();
+    await waitFor(() => expect(saveButton()).toBeDisabled());
     fireEvent.change(argsBox(1), { target: { value: '{"path": 5, "content": "hi"}' } });
     expect(await screen.findByRole("alert")).toHaveTextContent(/path/);
     fireEvent.change(argsBox(1), { target: { value: '{"path": "/b/{{today}}.md", "content": "hi"}' } });
@@ -144,5 +144,27 @@ describe("the job step editor", () => {
     expect(screen.getByRole("checkbox", { name: /run code/ })).toBeInTheDocument();
     // The summary of the job's tools names it too.
     expect(screen.getByRole("button", { name: /Advanced/ })).toHaveTextContent("run_python");
+  });
+});
+
+describe("a run's trace", () => {
+  it("marks fixed steps as run without the model", async () => {
+    const { RunRow } = await import("../JobsPanel");
+    const { container } = render(<RunRow run={{
+      id: "r", job_id: "j", job_name: "Briefing", started_at: "2026-12-18T07:00:00Z", finished_at: "2026-12-18T07:01:00Z",
+      duration_ms: 60000, status: "Success", output: "Done.", error: null, profile_name: null,
+      trace: [
+        { step: 0, llm_text: "Step 1: Get the date", without_model: true,
+          tool_calls: [{ name: "get_current_datetime", args: "{}", result: "2026-12-18 07:00", failed: false, error_kind: null }] },
+        { step: 1, llm_text: "It is Friday.", tool_calls: [] },
+      ],
+    }} />);
+    fireEvent.click(screen.getByTestId("run-outcome"));
+    fireEvent.click(screen.getByRole("button", { name: /Debug trace/ }));
+    const steps = container.querySelectorAll(".job-trace-step");
+    expect(steps[0]).toHaveTextContent("Run without the model");
+    expect(steps[0]).not.toHaveTextContent("LLM");
+    expect(steps[1]).toHaveTextContent("LLM");
+    expect(steps[1]).not.toHaveTextContent("Run without the model");
   });
 });

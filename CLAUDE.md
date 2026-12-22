@@ -85,6 +85,12 @@ Built-in tools: `list_files`, `read_file`, `get_file_info`, `search_files`, `sea
   On profile switch `syncServers()` pushes only the active profile's enabled subset to Rust.
 - Scheduled jobs (`jobs.rs`) run in isolated conversations and can opt in to `run_python`
   with `allow_code_exec`; otherwise code execution is refused.
+- A job's steps are `text` or `tool` (instructions for the model, compiled into one prompt by
+  `jobs::compile_steps`) or `fixed`: a tool call with JSON arguments that LexiChat makes itself,
+  without the model (`job_steps.rs`). Fixed arguments may hold placeholders (`{{today}}`,
+  `{{stepN}}`, `{{stepN.json.path}}`), checked by `save_job`. A job with a fixed step runs its steps
+  in order: fixed calls through the agent loop's dispatch under the job's grants, and each run of
+  model steps as its own agent loop. A job without fixed steps runs exactly as before.
 - Settings live in `localStorage`; jobs, runs, chats, skills and allowed folders live in the
   data folder (`lib.rs dirs_path()`).
 

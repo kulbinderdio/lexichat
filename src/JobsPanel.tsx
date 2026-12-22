@@ -1842,7 +1842,7 @@ function buildDebugReport(run: JobRun): string {
       lines.push("");
       lines.push(`STEP ${step.step + 1}`);
       if (step.llm_text) {
-        lines.push("  LLM:");
+        lines.push(step.without_model ? "  FIXED (run without the model):" : "  LLM:");
         for (const l of step.llm_text.split("\n")) lines.push(`    ${l}`);
       }
       for (const tc of step.tool_calls) {
@@ -2011,12 +2011,13 @@ function TraceStepView({ step }: { step: TraceStep }) {
     <div className="job-trace-step">
       <div className="job-trace-step-header">
         <span className="job-trace-step-num">Step {step.step + 1}</span>
+        {step.without_model && <span style={{ fontSize: 10, color: "var(--text-tertiary)", marginLeft: 6 }}>Run without the model</span>}
       </div>
 
-      {/* LLM text */}
+      {/* LLM text, or a fixed step's label */}
       {step.llm_text && (
         <div className="job-trace-llm">
-          <span className="job-trace-tag llm">LLM</span>
+          <span className="job-trace-tag llm">{step.without_model ? "FIXED" : "LLM"}</span>
           <span className="job-trace-llm-text">{step.llm_text}</span>
         </div>
       )}
