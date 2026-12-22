@@ -67,6 +67,8 @@ tailwind.config = {
       <div class="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">The nine tabs</div>
       <a href="#profiles" class="block text-sm text-slate-600 hover:text-accent py-1 transition-colors">🤖 Profiles</a>
       <a href="#tools" class="block text-sm text-slate-600 hover:text-accent py-1 transition-colors">⚡ Tools</a>
+      <a href="#images" class="block text-sm text-slate-600 hover:text-accent py-1 transition-colors">🎨 Images</a>
+      <a href="#skills" class="block text-sm text-slate-600 hover:text-accent py-1 transition-colors">📚 Skills</a>
       <a href="#models" class="block text-sm text-slate-600 hover:text-accent py-1 transition-colors">🖥 Models</a>
       <a href="#openapi" class="block text-sm text-slate-600 hover:text-accent py-1 transition-colors">🌐 OpenAPI</a>
       <a href="#sparql" class="block text-sm text-slate-600 hover:text-accent py-1 transition-colors">🔗 SPARQL</a>
@@ -86,18 +88,18 @@ tailwind.config = {
     </div>
 
     <h1 class="text-3xl md:text-4xl font-bold tracking-tight mb-3">Settings, tab by tab</h1>
-    <p class="text-lg text-slate-600 mb-6">Open Settings with the <strong>gear icon (⚙)</strong> in the top-right toolbar. The dialog has nine tabs — this page walks through each one with a screenshot and what it does.</p>
+    <p class="text-lg text-slate-600 mb-6">Open Settings with the <strong>gear icon (⚙)</strong> in the top-right toolbar. The dialog has up to eleven tabs (Images appears once image generation is switched on) — this page walks through each one with a screenshot and what it does.</p>
 
     <div class="bg-indigo-50 border border-indigo-100 rounded-xl p-4 mb-12 text-sm text-slate-700 flex items-start gap-2">
       <span class="material-symbols-outlined text-accent text-lg flex-shrink-0">info</span>
-      <span>Most tabs are <strong>scoped to the active profile</strong> — when a profile is selected (shown as <em>Profile: Teacher</em> under the tab bar), you're editing that profile's tools and integrations. The <strong>Server</strong>, <strong>Models</strong>, and <strong>Defaults</strong> tabs are global.</span>
+      <span>Most tabs are <strong>scoped to the active profile</strong> — when a profile is selected (shown as <em>Profile: Research</em> under the tab bar), you're editing that profile's tools and integrations. The <strong>Server</strong>, <strong>Models</strong>, and <strong>Defaults</strong> tabs are global.</span>
     </div>
 
     <!-- Profiles -->
     <section id="profiles" class="mb-16 scroll-mt-24">
       <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">person</span> Profiles</h2>
       <p class="text-slate-600 mb-5">Profiles are saved personas you switch between instantly. Each bundles a <strong>model</strong>, a <strong>system prompt</strong>, a set of enabled <strong>built-in tools</strong>, and which <strong>OpenAPI / SPARQL / MCP</strong> integrations it may use — plus its own file sandbox. The active profile is marked, and the detail pane shows everything it has enabled.</p>
-      <figure class="mb-5"><img src="../resources/settings/settings-profiles.png" alt="Profiles tab showing a list of profiles and the Teacher profile detail" class="w-full shot" loading="lazy"/></figure>
+      <figure class="mb-5"><img src="../resources/settings/settings-profiles.png" alt="Profiles tab listing four profiles, with the active Research profile showing its model, system prompt, enabled tools, OpenAPI services and SPARQL endpoints" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Click a profile to make it <strong>Active</strong>; the whole app (model, tools, integrations, sandbox) switches with it.</li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Export / Import</strong> a profile as JSON to move it between machines or share it — re-enter any credentials after import.</li>
@@ -111,7 +113,7 @@ tailwind.config = {
     <section id="tools" class="mb-16 scroll-mt-24">
       <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">bolt</span> Tools</h2>
       <p class="text-slate-600 mb-5">The built-in tool catalogue — file operations, web search, fetch a page, date/time, and the Python code sandbox. Tick a tool to let the current profile use it. Read-only tools (list, read, search) are safe to leave on; mutating ones (write, move, delete) and <strong>Run&nbsp;Python</strong> are opt-in.</p>
-      <figure class="mb-5"><img src="../resources/settings/settings-tools.png" alt="Tools tab with built-in tools and checkboxes" class="w-full shot" loading="lazy"/></figure>
+      <figure class="mb-5"><img src="../resources/settings/settings-tools.png" alt="Tools tab listing the built-in tools with a checkbox each; Move / Rename File and Delete File are off" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Every file tool is still bound by the <a href="#sandbox" class="text-accent hover:underline">Sandbox</a> — it can only touch the folders you've granted.</li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Run Python has an extra global master switch and asks for approval before each run.</li>
@@ -119,11 +121,33 @@ tailwind.config = {
       </ul>
     </section>
 
+    <!-- Images -->
+    <section id="images" class="mb-16 scroll-mt-24">
+      <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">palette</span> Images</h2>
+      <p class="text-slate-600 mb-5">This tab appears once <strong>Generate Images (offline)</strong> is ticked on the Tools tab. It sets up image generation on your own machine: install the engine once, then pick a model and download it. Nothing is sent to a cloud service.</p>
+      <figure class="mb-5"><img src="../resources/settings/settings-images.png" alt="Images tab showing the image engine installed, a model picker with Download and use, and two installed models, one of them in use" class="w-full shot" loading="lazy"/></figure>
+      <ul class="space-y-2 text-slate-600 text-sm">
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span><span><strong>Installed models</strong> lists what's on disk; <strong>Use</strong> switches to one, and the one in use is marked.</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span><span><strong>Advanced settings</strong> hold steps, size and guidance, and the VAE and text encoder for models that come as separate files. See <a href="image-generation.html" class="text-accent hover:underline">Image generation</a>.</span></li>
+      </ul>
+    </section>
+
+    <!-- Skills -->
+    <section id="skills" class="mb-16 scroll-mt-24">
+      <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">school</span> Skills</h2>
+      <p class="text-slate-600 mb-5">Skills are recipes the model loads only when a task calls for one, such as a slide deck, a dashboard or a map. Only their one-line descriptions sit in the prompt. Tick the skills this profile offers.</p>
+      <figure class="mb-5"><img src="../resources/settings/settings-skills.png" alt="Skills tab with the built-in skills grouped by category, each with a checkbox, a needs Python tag where it applies, and View and Duplicate links" class="w-full shot" loading="lazy"/></figure>
+      <ul class="space-y-2 text-slate-600 text-sm">
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span><span>Skills marked <strong>needs Python</strong> work only when Run Python is on for the profile.</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span><span><strong>View</strong> shows a skill's instructions; <strong>Duplicate</strong> copies a built-in one so you can change it; <strong>+ New skill</strong> writes your own. See <a href="skills.html" class="text-accent hover:underline">Skills</a>.</span></li>
+      </ul>
+    </section>
+
     <!-- Models -->
     <section id="models" class="mb-16 scroll-mt-24">
       <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">monitor</span> Models</h2>
       <p class="text-slate-600 mb-5">Choose which models appear in the chat dropdown, per server. Each server shows an <strong>enabled&nbsp;/&nbsp;available</strong> count. Small local lists (your Ollama) auto-enable; large catalogues (OpenRouter's hundreds) get a <strong>search box</strong> and start empty so you pick just the ones you use. <strong>Embedding</strong> models are tagged and left off — they can't chat.</p>
-      <figure class="mb-5"><img src="../resources/settings/settings-models.png" alt="Models tab showing per-server model lists for Ollama and OpenRouter" class="w-full shot" loading="lazy"/></figure>
+      <figure class="mb-5"><img src="../resources/settings/settings-models.png" alt="Models tab: Ollama with three chat models enabled and an embedding model left off, and OpenRouter with two of seven models enabled" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Refresh</strong> re-fetches a server's model list; <strong>Enable all chat</strong> / <strong>Disable all</strong> act on what's shown.</li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Add a model by name</strong> for endpoints that don't publish a list (e.g. <code class="bg-slate-100 px-1 rounded text-xs">claude-opus-4-8</code>).</li>
@@ -134,7 +158,7 @@ tailwind.config = {
     <section id="openapi" class="mb-16 scroll-mt-24">
       <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">public</span> OpenAPI</h2>
       <p class="text-slate-600 mb-5">Turn any REST API into tools by pasting its OpenAPI (Swagger) spec — each operation becomes a callable tool. LexiChat ships with built-ins for Wikipedia, Companies House, Postcodes, UK Police, UK Parliament, openFDA, RxNorm and more. Expand a row to see its generated tools; <strong>Edit</strong> to change the base URL or auth.</p>
-      <figure class="mb-5"><img src="../resources/settings/settings-openapi.png" alt="OpenAPI tab listing registered REST API specs" class="w-full shot" loading="lazy"/></figure>
+      <figure class="mb-5"><img src="../resources/settings/settings-openapi.png" alt="OpenAPI tab with five REST API services grouped into Business, Places and Weather, each with its tool count" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> One spec = one host; the base URL is applied to every operation.</li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Enable per profile — a profile only sees the APIs it opts into.</li>
@@ -145,7 +169,7 @@ tailwind.config = {
     <section id="sparql" class="mb-16 scroll-mt-24">
       <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">link</span> SPARQL</h2>
       <p class="text-slate-600 mb-5">Linked-data endpoints. Each one becomes two tools — a <strong>query</strong> tool and a <strong>schema</strong> tool. Built-ins cover HM Land Registry and OpenDataCommunities; add your own (like Wikidata). Expanding a row reveals the generated tools, a <em>when-to-use</em> hint, read-only status, and the prefixes / example query that steer the model.</p>
-      <figure class="mb-5"><img src="../resources/settings/settings-sparql.png" alt="SPARQL tab with an expanded Wikidata endpoint showing its tools and prefixes" class="w-full shot" loading="lazy"/></figure>
+      <figure class="mb-5"><img src="../resources/settings/settings-sparql.png" alt="SPARQL tab listing Wikidata and the two built-in endpoints, HM Land Registry and OpenDataCommunities" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Read-only</strong> — update queries (INSERT/DELETE) are rejected.</li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> The schema hint and example query dramatically improve how well a model queries the endpoint.</li>
