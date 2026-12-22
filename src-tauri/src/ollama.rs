@@ -3503,6 +3503,26 @@ pub async fn call_one_tool<R: tauri::Runtime>(
     result
 }
 
+/// A fixed job step's call (`job_steps`): the same routing as the model's calls, so folder checks
+/// and the approval policy still apply, but anything needing approval is decided by the job's
+/// grants, as for its model: run_python, for one, only runs with 'Allow this job to run code'.
+/// `call_one_tool` is code mode's, where the user is there to ask.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_job_tool<R: tauri::Runtime>(
+    name: &str,
+    args: &serde_json::Value,
+    openapi_specs: &[RegisteredSpec],
+    mcp_connections: &tokio::sync::Mutex<HashMap<String, MCPConnection>>,
+    allowed_dirs: &[String],
+    web: crate::tools::WebOptions,
+    grants: crate::policy::JobGrants,
+    run: &crate::run::RunContext,
+    app: &AppHandle<R>,
+) -> String {
+    dispatch_tool(name, args, openapi_specs, &[], mcp_connections, allowed_dirs, &[], web,
+        /*shows_progress*/ false, /*python_reset*/ true, crate::policy::Asker::Job(grants), run, app).await
+}
+
 /// Order-independent hash of a step's tool calls (name + arguments), used to detect a model that
 /// keeps re-issuing the identical set of calls step after step (a no-progress loop).
 fn tool_call_signature(calls: &[WireToolCall]) -> u64 {
