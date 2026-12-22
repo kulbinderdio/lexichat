@@ -781,6 +781,13 @@ pub async fn execute_job<R: tauri::Runtime>(
         }, mcp_names)
     };
 
+    // A step naming a tool this job can't run stops it here, before the model is asked.
+    let runnable: std::collections::HashSet<&str> = job_builtins.iter().chain(&env.spec_tools).chain(&env.mcp_tools)
+        .map(|t| t.function.name.as_str()).collect();
+    if let Some(error) = crate::job_steps::unavailable_tool_step(&job.steps, |n| runnable.contains(n)) {
+        return (started_at, String::new(), Vec::new(), RunOutcome::Failed { error });
+    }
+
     let (output, trace, result, notes) = if fixed_steps {
         // ── Fixed steps: called here, in order; each run of model steps is one agent loop ──
         let mut tools = crate::job_steps::JobTools::default();
@@ -1434,6 +1441,24 @@ mod tests {
             job.steps = steps;
             let (run, _) = run_job_without_model(job).await;
             assert!(run.error.unwrap_or_default().contains("MCP server 'Playwright' could not connect"));
+        }
+    }
+
+    /// A step naming a tool the job can't run fails the job before the model is asked, with or
+    /// without fixed steps, instead of the model writing that it couldn't and the job "finishing".
+    #[tokio::test]
+    async fn a_step_naming_a_tool_the_job_cannot_run_fails_before_the_model() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let missing = || serde_json::from_value::<super::JobStep>(serde_json::json!({ "id": "2", "step_type": "tool",
+            "tool_name": "police_crime_crimecategories", "instruction": "Get the categories" })).unwrap();
+        for steps in [vec![text_step("Start."), missing()],
+                      vec![fixed_step("get_current_datetime", serde_json::json!({})), missing(), text_step("Write it.")]] {
+            let job = fixed_job(vec![], None, steps);
+            let (run, bodies) = run_job_without_model(job).await;
+            let error = run.error.unwrap_or_default();
+            assert!(matches!(run.status, super::RunStatus::Error));
+            assert!(error.contains("Step 2") && error.contains("police_crime_crimecategories"), "{error}");
+            assert!(bodies.is_empty(), "the model was not asked");
         }
     }
 

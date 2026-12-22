@@ -289,6 +289,14 @@ fn with_stand_ins(args: &Value, schema: &Value, step_no: usize, has_output: &[bo
 /// tool steps are left to the model, as before. `Err` is the message to show, naming the step.
 pub fn validate_steps(steps: &[crate::jobs::JobStep], allow_code_exec: bool, tools: &JobTools) -> Result<(), String> {
     let outputs = has_output(steps);
+    // A tool step's tool must be one the job can run: the model is offered no other.
+    for (i, step) in steps.iter().enumerate().filter(|(_, s)| s.step_type == "tool") {
+        let tool = step.tool_name.as_deref().map(str::trim).unwrap_or("");
+        if !tool.is_empty() && tools.lookup(tool).is_none() {
+            return Err(format!("Step {}: the tool '{tool}' is not available to this job. It must be a built-in tool \
+                jobs can use, or come from one of the job's profile's APIs or MCP servers and be switched on.", i + 1));
+        }
+    }
     for (i, step) in steps.iter().enumerate().filter(|(_, s)| !is_model_step(s)) {
         let no = i + 1;
         let tool = step.tool_name.as_deref().map(str::trim).unwrap_or("");
@@ -317,9 +325,21 @@ pub fn validate_steps(steps: &[crate::jobs::JobStep], allow_code_exec: bool, too
     Ok(())
 }
 
-/// The check `save_job` makes. A job without fixed steps is saved as before, unchecked.
+/// The tool step whose tool the job can't run, if any, as the job's error. Checked before the model
+/// is asked: it would only be able to say it couldn't, and the job would look finished.
+pub fn unavailable_tool_step(steps: &[crate::jobs::JobStep], available: impl Fn(&str) -> bool) -> Option<String> {
+    steps.iter().enumerate()
+        .filter(|(_, s)| s.step_type == "tool")
+        .find_map(|(i, s)| s.tool_name.as_deref().map(str::trim).filter(|t| !t.is_empty() && !available(t)).map(|t| (i + 1, t)))
+        .map(|(no, tool)| format!("Step {no}: the tool '{tool}' is not available to this job, so the job stopped \
+            before asking the model. Edit the job and pick a tool from its profile."))
+}
+
+/// The check `save_job` makes, for a job whose steps name tools. Any other job is saved as before.
 pub fn check_job(job: &crate::jobs::ScheduledJob, state: &crate::AppState) -> Result<(), String> {
-    if job.steps.iter().all(is_model_step) { return Ok(()); }
+    let names_a_tool = job.steps.iter().any(|s| !is_model_step(s)
+        || (s.step_type == "tool" && s.tool_name.as_deref().is_some_and(|t| !t.trim().is_empty())));
+    if !names_a_tool { return Ok(()); }
     validate_steps(&job.steps, job.allow_code_exec, &JobTools::for_job(job, state)?)
 }
 
@@ -837,10 +857,18 @@ STEP 1 — Look at the inbox");
         assert_eq!(validate_steps(&steps, true, &tools()), Ok(()));
     }
 
+    /// A tool step naming a tool the job can't run (one from another profile) used to be saved,
+    /// and its model then reported that it couldn't do it while the job showed as finished.
     #[test]
-    fn text_and_tool_steps_are_not_checked_here() {
-        // Only fixed steps are validated: a tool step's name is the model's business, as before.
-        assert_eq!(check(&[step("a", "tool", None, Some("anything_at_all"), None), text("x")]), Ok(()));
+    fn a_tool_step_must_name_a_tool_the_job_can_run() {
+        let e = check(&[text("x"), step("a", "tool", None, Some("police_crime_crimecategories"), None)]).unwrap_err();
+        assert!(e.contains("Step 2") && e.contains("police_crime_crimecategories") && e.contains("not available"), "{e}");
+        assert_eq!(check(&[step("a", "tool", None, Some("web_search"), None), text("x")]), Ok(()));
+        assert_eq!(check(&[step("a", "tool", None, Some("office_list_orders"), None)]), Ok(()), "an MCP tool, by its server");
+        assert_eq!(check(&[step("a", "tool", None, None, None), text("x")]), Ok(()), "no tool chosen: as before");
+        assert_eq!(super::unavailable_tool_step(&[text("x"), step("a", "tool", None, Some("nope"), None)], |n| n == "web_search").as_deref(),
+            Some("Step 2: the tool 'nope' is not available to this job, so the job stopped before asking the model. \
+                Edit the job and pick a tool from its profile."));
     }
 
     // ── Phase 4: the step runner, with fakes ──────────────────────────────────

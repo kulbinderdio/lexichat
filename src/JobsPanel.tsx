@@ -897,6 +897,11 @@ function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoad
   const hasOutput = stepsWithOutput(steps);
   const problems: Record<string, string> = {};
   steps.forEach((step, i) => {
+    // A tool step's tool must be one the job can run: the model is offered no other.
+    if (step.step_type === "tool" && step.tool_name && available && !available.has(step.tool_name)) {
+      problems[step.id] = `${step.tool_name} is not available to this job: it isn't in the job's profile. Pick another tool.`;
+      return;
+    }
     if (!isFixedStep(step)) return;
     const problem = fixedStepProblem(steps, i, textOf(step), { available, allowCodeExec,
       schema: fixedToolOptions.find(t => t.name === step.tool_name)?.schema });
@@ -1042,7 +1047,6 @@ function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoad
                     value={textOf(step)} onChange={e => editArgs(step.id, e.target.value)}
                     placeholder={'{"path": "/Users/me/Briefings/{{today}}.md", "content": "{{step2}}"}'}
                     rows={4} spellCheck={false} style={{ resize: "vertical", fontFamily: "var(--font-mono, monospace)" }} />
-                  {problems[step.id] && <div role="alert" className="step-error" style={{ fontSize: 11, color: "var(--danger, #c0392b)" }}>{problems[step.id]}</div>}
                   <div role="note" aria-label={`Placeholders for step ${i + 1}`} style={{ fontSize: 10, color: "var(--text-tertiary)", lineHeight: 1.6 }}>
                     Placeholders: {DATE_PLACEHOLDERS.map(d => <code key={d} style={{ marginRight: 4 }}>{`{{${d}}}`}</code>)}
                     {hasOutput.slice(0, i).some(Boolean)
@@ -1052,6 +1056,8 @@ function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoad
                   </div>
                 </>
               )}
+
+              {problems[step.id] && <div role="alert" className="step-error" style={{ fontSize: 11, color: "var(--danger, #c0392b)" }}>{problems[step.id]}</div>}
 
               {/* Instruction */}
               <textarea className="admin-input step-instruction-area"
@@ -1311,11 +1317,14 @@ export function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, gl
 
   // A fixed step may call what the job can run: built-in tools jobs may have, and the tools of the
   // APIs and MCP servers in its snapshot (MCP tools switched off there excepted).
+  // Tool steps: the same, without opt-in built-ins (those are given to the whole job instead).
+  const inJob = (t: ToolOption) => (t.category === "openapi" && selSpecIds.includes(t.sourceId!))
+    || (t.category === "mcp" && selMcpIds.includes(t.sourceId!) && !disabledMcp.includes(t.name));
+  const stepToolOptions = toolOptions.filter(t => t.category === "builtin" || inJob(t));
   // Empty until the built-in tools have loaded, which leaves the check for later.
   const fixedToolOptions: ToolOption[] = builtinTools.length === 0 ? [] : [
     ...builtinTools.filter(t => t.in_jobs).map(builtinOption),
-    ...toolOptions.filter(t => (t.category === "openapi" && selSpecIds.includes(t.sourceId!))
-      || (t.category === "mcp" && selMcpIds.includes(t.sourceId!) && !disabledMcp.includes(t.name))),
+    ...toolOptions.filter(inJob),
   ];
 
   // Summary shown in the Advanced accordion header
@@ -1456,7 +1465,7 @@ export function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, gl
               </div>
             )}
             <StepBuilder steps={job.steps ?? []} onChange={s => set({ steps: s })}
-              toolOptions={toolOptions} fixedToolOptions={fixedToolOptions} toolsLoading={toolsLoading}
+              toolOptions={stepToolOptions} fixedToolOptions={fixedToolOptions} toolsLoading={toolsLoading}
               allowCodeExec={!!job.allow_code_exec} onProblemsChange={setStepProblems} />
           </>
         )}

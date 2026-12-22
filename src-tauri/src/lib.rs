@@ -3312,6 +3312,13 @@ mod tests {
         assert!(!data.path().join("scheduled_jobs.json").exists(), "not written");
 
         super::save_job(job(serde_json::json!({ "path": "/x/{{today}}.md" })), app.state(), app.handle().clone()).unwrap();
+
+        // A job with only model steps is checked too: a tool step must name a tool it can run.
+        let mut only_model = job(serde_json::json!({}));
+        only_model.id = "j2".into();
+        only_model.steps = vec![serde_json::from_value(serde_json::json!({ "id": "s1", "step_type": "tool", "tool_name": "police_crime_crimecategories" })).unwrap()];
+        let err = super::save_job(only_model, app.state(), app.handle().clone()).unwrap_err();
+        assert!(err.contains("Step 1") && err.contains("police_crime_crimecategories"), "{err}");
         assert_eq!(app.state::<crate::AppState>().jobs.lock().unwrap().len(), 1);
     }
     use std::sync::{Arc, Mutex};

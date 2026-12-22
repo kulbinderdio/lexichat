@@ -148,6 +148,41 @@ describe("the job step editor", () => {
   });
 });
 
+describe("tools from another profile", () => {
+  const spec = (id: string) => ({ id, title: id.toUpperCase(), base_url: "https://x", spec_json: "{}", enabled: true });
+  const SPECS = [spec("a"), spec("b")];
+  const general = { id: "p", name: "General", enabledOpenapiSpecIds: ["a"], enabledMcpServerIds: [], enabledTools: {} };
+  function renderWithProfile(steps: JobStep[]) {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "list_builtin_tools") return BUILTINS;
+      if (cmd === "get_spec_tools") return SPECS.map(s => ({ id: s.id, title: s.title, tool_count: 1,
+        tools: [{ name: `${s.id}_get`, description: `${s.title} lookup`, method: "GET", path: "/x", parameters: { type: "object" } }] }));
+      if (cmd === "list_mcp_servers") return [];
+      return null;
+    });
+    const job = { id: "j1", name: "Daily", enabled: true, schedule: { type: "Manual" }, prompt: "", model: "m", profile_id: "p",
+      system_prompt: null, enabled_builtin_tools: [], output_file: null, created_at: "", last_run_at: null, steps } as unknown as ScheduledJob;
+    render(<JobForm job={job} models={["m"]} profiles={[general] as never} globalOpenapiSpecs={SPECS as never} globalMcpServers={[]}
+      globalEnabledTools={{}} globalAllowedDirs={[]} globalFullDiskAccess={false} globalWebReaderFallback={false}
+      servers={[]} onSave={vi.fn()} onCancel={vi.fn()} />);
+  }
+
+  it("the tool picker only offers tools the job's profile has", async () => {
+    renderWithProfile([step({ step_type: "tool" })]);
+    fireEvent.focus(screen.getByPlaceholderText(/Search tools…|Loading tools…/));
+    expect(await screen.findByRole("button", { name: /^a_get/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^web_search/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^b_get/ })).toBeNull();
+  });
+
+  it("a tool step naming a tool the job can't run shows why and disables save", async () => {
+    renderWithProfile([step({ step_type: "tool", tool_name: "b_get" }), step({ instruction: "Write it up" })]);
+    expect(await screen.findByRole("alert")).toHaveTextContent("b_get is not available to this job");
+    await waitFor(() => expect(saveButton()).toBeDisabled());
+  });
+});
+
 describe("a run's trace", () => {
   it("marks fixed steps as run without the model", async () => {
     const { RunRow } = await import("../JobsPanel");
