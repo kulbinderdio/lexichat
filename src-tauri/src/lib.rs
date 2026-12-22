@@ -2748,7 +2748,9 @@ async fn draft_job_from_goal(
 }
 
 #[tauri::command]
-fn save_job(job: jobs::ScheduledJob, state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+fn save_job<R: tauri::Runtime>(job: jobs::ScheduledJob, state: State<'_, AppState>, app: AppHandle<R>) -> Result<(), String> {
+    // A fixed step that can't run is refused now, with the reason, not when the job next runs.
+    job_steps::check_job(&job, &state)?;
     let mut stored = state.jobs.lock().unwrap();
     if let Some(pos) = stored.iter().position(|j| j.id == job.id) {
         stored[pos] = job.clone();
@@ -3274,6 +3276,29 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::supersede_run;
+
+    /// Fixed job steps: a job whose fixed step can't run is refused on save, with the reason the
+    /// editor shows, and is not stored.
+    #[test]
+    fn save_job_command_returns_the_validation_message() {
+        use tauri::Manager;
+        let data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        let job = |args: serde_json::Value| -> crate::jobs::ScheduledJob { serde_json::from_value(serde_json::json!({
+            "id": "j1", "name": "Fixed", "enabled": true, "schedule": { "type": "Manual" }, "prompt": "",
+            "model": "m", "system_prompt": null, "enabled_builtin_tools": [], "output_file": null,
+            "created_at": "2026-12-01T08:00:00Z", "last_run_at": null,
+            "steps": [{ "id": "s1", "step_type": "fixed", "tool_name": "read_file", "tool_args": args }],
+        })).unwrap() };
+
+        let err = super::save_job(job(serde_json::json!("path=/x")), app.state(), app.handle().clone()).unwrap_err();
+        assert!(err.contains("Step 1") && err.contains("JSON object"), "{err}");
+        assert!(app.state::<crate::AppState>().jobs.lock().unwrap().is_empty(), "not kept");
+        assert!(!data.path().join("scheduled_jobs.json").exists(), "not written");
+
+        super::save_job(job(serde_json::json!({ "path": "/x/{{today}}.md" })), app.state(), app.handle().clone()).unwrap();
+        assert_eq!(app.state::<crate::AppState>().jobs.lock().unwrap().len(), 1);
+    }
     use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 

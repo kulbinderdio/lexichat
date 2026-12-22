@@ -359,6 +359,20 @@ mod tests {
         assert!(d.warnings.iter().any(|w| w.contains("wiki_write")));
     }
 
+    /// Fixed job steps are made by hand in the editor, never by the designer: a "fixed" step from
+    /// the model becomes a text step, like any other unexpected type, and keeps no arguments.
+    #[test]
+    fn designer_turns_a_fixed_step_into_text() {
+        let d = assemble(spec(r#"{
+            "name":"x","schedule":{"type":"Manual"},
+            "steps":[
+              {"step_type":"fixed","instruction":"date","tool_name":"get_current_datetime","tool_args":{"a":1}},
+              {"step_type":"text","instruction":"done"}
+            ]}"#), &args()).unwrap();
+        assert_eq!(d.job.steps[0].step_type, "text");
+        assert!(d.job.steps[0].tool_args.is_none());
+    }
+
     #[test]
     fn warns_on_path_outside_sandbox_and_tool_last() {
         let d = assemble(spec(r#"{

@@ -77,13 +77,8 @@ fn value_of(ph: &Placeholder, step_no: usize, outputs: &[Option<String>], now: c
         Placeholder::Date(d) => return Ok(Value::String(date_value(d, now))),
         Placeholder::Step { n, path } => (*n, path),
     };
-    if n == step_no { return Err("refers to the step itself: a step can only use earlier steps' output".into()); }
-    if n > step_no { return Err(format!("refers to step {n}, a later step: a step can only use earlier steps' output")); }
-    let text = match outputs.get(n - 1) {
-        Some(Some(text)) => text,
-        _ => return Err(format!("refers to step {n}, which has no output of its own: in a run of model \
-            steps, only the last one has an output")),
-    };
+    check_ref(n, step_no, |k| matches!(outputs.get(k - 1), Some(Some(_))))?;
+    let Some(Some(text)) = outputs.get(n - 1) else { unreachable!("checked just above") };
     let Some(path) = path else { return Ok(Value::String(text.clone())) };
     let doc: Value = serde_json::from_str(crate::ollama::strip_http_status_line(text).trim())
         .map_err(|_| format!("reads step {n}'s output as JSON, but it is not JSON"))?;
@@ -97,6 +92,17 @@ fn value_of(ph: &Placeholder, step_no: usize, outputs: &[Option<String>], now: c
         v = next.ok_or_else(|| format!("finds nothing at `{}` in step {n}'s output", path[..=i].join(".")))?;
     }
     Ok(v.clone())
+}
+
+/// Whether step `step_no` may use step `n`'s output; `has_output(k)` says whether step k has one.
+fn check_ref(n: usize, step_no: usize, has_output: impl Fn(usize) -> bool) -> Result<(), String> {
+    if n == step_no { return Err("refers to the step itself: a step can only use earlier steps' output".into()); }
+    if n > step_no { return Err(format!("refers to step {n}, a later step: a step can only use earlier steps' output")); }
+    if !has_output(n) {
+        return Err(format!("refers to step {n}, which has no output of its own: in a run of model \
+            steps, only the last one has an output"));
+    }
+    Ok(())
 }
 
 /// One string with its placeholders filled in. A string that is exactly one placeholder takes the
@@ -135,6 +141,186 @@ pub fn resolve_args(args: &Value, step_no: usize, outputs: &[Option<String>], no
             .map(|(k, v)| Ok((k.clone(), resolve_args(v, step_no, outputs, now)?))).collect::<Result<_, String>>()?),
         other => other.clone(),
     })
+}
+
+// ── Which steps have an output ────────────────────────────────────────────────
+
+/// A step the model carries out: `text`, `tool`, or a type this version doesn't know, which the
+/// model has always been given.
+pub fn is_model_step(step: &crate::jobs::JobStep) -> bool { step.step_type != "fixed" }
+
+/// For each step, whether it has an output later steps can use. A fixed step's output is its
+/// tool's result. Consecutive model steps run as one segment, whose only output is its final text,
+/// given to its last step.
+pub fn has_output(steps: &[crate::jobs::JobStep]) -> Vec<bool> {
+    (0..steps.len()).map(|i| !is_model_step(&steps[i]) || steps.get(i + 1).is_none_or(|next| !is_model_step(next))).collect()
+}
+
+// ── Checking a job when it is saved ───────────────────────────────────────────
+
+/// The tools a job can run, by name, with their argument schemas.
+#[derive(Debug, Default)]
+pub struct JobTools {
+    schemas: std::collections::HashMap<String, Value>,
+    /// MCP servers whose tool lists are only known once the job connects to them: a tool whose
+    /// name starts with one of these prefixes is accepted on save and checked when it runs.
+    pub mcp_prefixes: Vec<String>,
+    /// MCP tools switched off in the job's profile.
+    pub disabled: Vec<String>,
+}
+
+impl JobTools {
+    /// The built-in tools a job may have.
+    pub fn builtins() -> Self {
+        let mut t = Self::default();
+        for tool in crate::tools::registry::BUILTIN_TOOLS {
+            if let Some(schema) = tool.job_schema() { t.add_function(&schema); }
+        }
+        t
+    }
+
+    pub fn add(&mut self, name: &str, arguments_schema: Value) {
+        self.schemas.insert(name.to_string(), arguments_schema);
+    }
+
+    /// Add a tool from its function schema, as sent to the model.
+    pub fn add_function(&mut self, schema: &Value) {
+        if let Some(name) = schema["function"]["name"].as_str() {
+            self.add(name, schema["function"]["parameters"].clone());
+        }
+    }
+
+    /// `None`: not available. `Some(None)`: an MCP tool, known only by its server's prefix.
+    pub fn lookup(&self, name: &str) -> Option<Option<&Value>> {
+        if self.disabled.iter().any(|d| d == name) { return None; }
+        if let Some(schema) = self.schemas.get(name) { return Some(Some(schema)); }
+        self.mcp_prefixes.iter().any(|p| name.len() > p.len() && name.starts_with(p.as_str())).then_some(None)
+    }
+
+    /// What `job` can run, as far as can be known without connecting to its MCP servers: built-in
+    /// tools, plus its profile's APIs and MCP servers (or, for a job without a profile, the ones
+    /// LexiChat has now, as it would use when the job runs).
+    pub fn for_job(job: &crate::jobs::ScheduledJob, state: &crate::AppState) -> Result<Self, String> {
+        let mut t = Self::builtins();
+        if let Some(ctx) = &job.profile_context {
+            for spec in crate::jobs::load_job_specs(&ctx.openapi_specs)? {
+                for tool in &spec.tools { t.add_function(&tool.schema); }
+            }
+            t.mcp_prefixes = ctx.mcp_servers.iter().map(|s| crate::openapi::tool_prefix(&s.name)).collect();
+            t.disabled = ctx.disabled_mcp_tools.clone();
+        } else {
+            for spec in state.openapi_specs.lock().unwrap().iter() {
+                for tool in &spec.tools { t.add_function(&tool.schema); }
+            }
+            if let Ok(conns) = state.mcp_connections.try_lock() {
+                for c in conns.values() {
+                    for tool in c.tools.iter() { t.add_function(&tool.schema); }
+                    t.mcp_prefixes.push(crate::openapi::tool_prefix(&c.config.name));
+                }
+            }
+        }
+        Ok(t)
+    }
+}
+
+/// A stand-in for a whole-string placeholder when checking arguments against a schema: a value
+/// of the type the schema wants, since the real one is only known when the job runs.
+fn stand_in(schema: &Value) -> Value {
+    if let Some(first) = schema["enum"].as_array().and_then(|e| e.first()) { return first.clone(); }
+    let wanted = match &schema["type"] {
+        Value::String(t) => Some(t.as_str()),
+        Value::Array(ts) => ts.iter().filter_map(Value::as_str).find(|t| *t != "null"),
+        _ => None,
+    };
+    match wanted {
+        Some("integer" | "number") => serde_json::json!(1),
+        Some("boolean") => Value::Bool(true),
+        Some("object") => serde_json::json!({}),
+        Some("array") => serde_json::json!([]),
+        _ => Value::String("x".into()),
+    }
+}
+
+/// `args` with every placeholder checked and replaced by a stand-in: a date placeholder by a date,
+/// a step's output by a value of the type the schema wants there (or "x" inside longer text).
+fn with_stand_ins(args: &Value, schema: &Value, step_no: usize, has_output: &[bool]) -> Result<Value, String> {
+    let sample = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap().and_hms_opt(9, 0, 0).unwrap();
+    Ok(match args {
+        Value::String(s) => {
+            let found = find(s);
+            let checked = |name: &str| parse(name)
+                .and_then(|ph| match &ph {
+                    Placeholder::Step { n, .. } => check_ref(*n, step_no, |k| has_output[k - 1]).map(|_| ph),
+                    Placeholder::Date(_) => Ok(ph),
+                })
+                .map_err(|why| format!("Step {step_no}: {{{{{name}}}}} {why}"));
+            if let [(0, end, name)] = found.as_slice() {
+                if *end == s.len() {
+                    return Ok(match checked(name)? {
+                        Placeholder::Date(d) => Value::String(date_value(d, sample)),
+                        Placeholder::Step { .. } => stand_in(schema),
+                    });
+                }
+            }
+            let (mut out, mut last) = (String::new(), 0);
+            for (start, end, name) in found {
+                out.push_str(&s[last..start]);
+                match checked(name)? {
+                    Placeholder::Date(d) => out.push_str(&date_value(d, sample)),
+                    Placeholder::Step { .. } => out.push('x'),
+                }
+                last = end;
+            }
+            out.push_str(&s[last..]);
+            Value::String(out)
+        }
+        Value::Array(items) => Value::Array(items.iter()
+            .map(|v| with_stand_ins(v, &schema["items"], step_no, has_output)).collect::<Result<_, _>>()?),
+        Value::Object(map) => Value::Object(map.iter()
+            .map(|(k, v)| Ok((k.clone(), with_stand_ins(v, &schema["properties"][k], step_no, has_output)?)))
+            .collect::<Result<_, String>>()?),
+        other => other.clone(),
+    })
+}
+
+/// Check a job's fixed steps before it is saved: each names a tool the job can run, its arguments
+/// are a JSON object that fits the tool's schema (placeholders standing in for their values), and
+/// every placeholder is well formed and refers to an earlier step that has an output. Text and
+/// tool steps are left to the model, as before. `Err` is the message to show, naming the step.
+pub fn validate_steps(steps: &[crate::jobs::JobStep], allow_code_exec: bool, tools: &JobTools) -> Result<(), String> {
+    let outputs = has_output(steps);
+    for (i, step) in steps.iter().enumerate().filter(|(_, s)| !is_model_step(s)) {
+        let no = i + 1;
+        let tool = step.tool_name.as_deref().map(str::trim).unwrap_or("");
+        if tool.is_empty() { return Err(format!("Step {no}: a fixed step needs a tool.")); }
+        let Some(args @ Value::Object(_)) = &step.tool_args else {
+            return Err(format!("Step {no}: the arguments for {tool} must be a JSON object, such as \
+                {{\"path\": \"/notes.md\"}}, or {{}} for none."));
+        };
+        let Some(schema) = tools.lookup(tool) else {
+            return Err(format!("Step {no}: the tool '{tool}' is not available to this job. It must be a \
+                built-in tool jobs can use, or come from one of the job's profile's APIs or MCP servers \
+                and be switched on."));
+        };
+        if tool == "run_python" && !allow_code_exec {
+            return Err(format!("Step {no}: run_python only runs in a job with 'Allow this job to run code' switched on."));
+        }
+        let stood_in = with_stand_ins(args, schema.unwrap_or(&Value::Null), no, &outputs)?;
+        if let Some(schema) = schema {
+            let coerced = crate::mcp::coerce_args_to_schema(&stood_in, schema);
+            crate::mcp::validate_args_against_schema(tool, &coerced, schema).map_err(|msg| {
+                let problems = msg.split_once('\n').map(|(_, rest)| rest).unwrap_or(&msg);
+                format!("Step {no}: the arguments don't fit {tool}:\n{problems}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The check `save_job` makes. A job without fixed steps is saved as before, unchecked.
+pub fn check_job(job: &crate::jobs::ScheduledJob, state: &crate::AppState) -> Result<(), String> {
+    if job.steps.iter().all(is_model_step) { return Ok(()); }
+    validate_steps(&job.steps, job.allow_code_exec, &JobTools::for_job(job, state)?)
 }
 
 #[cfg(test)]
@@ -355,5 +541,106 @@ STEP 1 — Look at the inbox");
     fn multiple_placeholders_in_one_string_all_resolve() {
         let r = resolve(json!({ "p": "/b/{{today}}-{{step1}}-{{step1.json.k}}.md" }), 2, &[Some(r#"{"k":"v"}"#)]).unwrap();
         assert_eq!(r["p"], r#"/b/2026-12-22-{"k":"v"}-v.md"#);
+    }
+
+    // ── Phase 3: validation on save ───────────────────────────────────────────
+
+    use super::{validate_steps, JobTools};
+
+    fn fixed(tool: Option<&str>, args: Option<serde_json::Value>) -> JobStep {
+        serde_json::from_value(json!({ "id": "f", "step_type": "fixed", "tool_name": tool, "tool_args": args })).unwrap()
+    }
+    fn text(instruction: &str) -> JobStep { step("t", "text", Some(instruction), None, None) }
+    /// Built-in tools plus one API tool with a number field and one MCP server known only by name.
+    fn tools() -> JobTools {
+        let mut t = JobTools::builtins();
+        t.add("counts_get", json!({ "type": "object", "properties": {
+            "count": { "type": "integer" }, "when": { "type": "string" }, "on": { "type": "boolean" } },
+            "required": ["count"] }));
+        t.mcp_prefixes.push("office_".into());
+        t.disabled.push("office_delete_all".into());
+        t
+    }
+    fn check(steps: &[JobStep]) -> Result<(), String> { validate_steps(steps, false, &tools()) }
+
+    #[test]
+    fn fixed_step_without_tool_is_rejected() {
+        let e = check(&[fixed(None, Some(json!({})))]).unwrap_err();
+        assert!(e.contains("Step 1") && e.contains("tool"), "{e}");
+        assert!(check(&[fixed(Some("  "), Some(json!({})))]).is_err());
+    }
+
+    #[test]
+    fn fixed_step_args_must_be_an_object() {
+        for args in [None, Some(json!([1])), Some(json!("path=/x")), Some(json!(null))] {
+            let e = check(&[fixed(Some("get_current_datetime"), args.clone())]).unwrap_err();
+            assert!(e.contains("Step 1") && e.contains("JSON object"), "{args:?}: {e}");
+        }
+        assert_eq!(check(&[fixed(Some("get_current_datetime"), Some(json!({})))]), Ok(()));
+    }
+
+    #[test]
+    fn fixed_step_unknown_tool_is_rejected() {
+        let e = check(&[text("hi"), fixed(Some("no_such_tool"), Some(json!({})))]).unwrap_err();
+        assert!(e.contains("Step 2") && e.contains("no_such_tool"), "{e}");
+    }
+
+    #[test]
+    fn fixed_step_tool_not_available_to_job_is_rejected() {
+        // A built-in jobs can't use, an MCP tool switched off in the profile, an API not in it.
+        for name in ["create_artifact", "office_delete_all", "other_api_get"] {
+            let e = check(&[fixed(Some(name), Some(json!({})))]).unwrap_err();
+            assert!(e.contains("Step 1") && e.contains(name) && e.contains("not available"), "{e}");
+        }
+        // An MCP tool is known by its server's prefix until the job runs.
+        assert_eq!(check(&[fixed(Some("office_list_orders"), Some(json!({ "any": 1 })))]), Ok(()));
+    }
+
+    #[test]
+    fn fixed_step_args_failing_schema_are_rejected() {
+        let e = check(&[fixed(Some("counts_get"), Some(json!({ "when": "today" })))]).unwrap_err();
+        assert!(e.contains("Step 1") && e.contains("counts_get") && e.contains("count"), "{e}");
+        let e = check(&[fixed(Some("counts_get"), Some(json!({ "count": "many" })))]).unwrap_err();
+        assert!(e.contains("count"), "{e}");
+        assert!(check(&[fixed(Some("read_file"), Some(json!({})))]).is_err(), "read_file needs a path");
+        // Numbers written as text are fixed up, as they are for the model.
+        assert_eq!(check(&[fixed(Some("counts_get"), Some(json!({ "count": "7" })))]), Ok(()));
+    }
+
+    #[test]
+    fn placeholder_values_satisfy_schema_types_during_validation() {
+        let steps = [
+            fixed(Some("get_current_datetime"), Some(json!({}))),
+            fixed(Some("counts_get"), Some(json!({ "count": "{{step1.json.count}}", "on": "{{step1.json.on}}",
+                "when": "{{today}} at {{step1.json.time}}" }))),
+        ];
+        assert_eq!(check(&steps), Ok(()));
+        // Placeholders are still checked: a later step, itself, a step with no output, a bad name.
+        let model_pair = [text("a"), text("b")];
+        for (bad, why) in [("{{step3}}", "later"), ("{{step2}}", "itself"), ("{{tomorrow}}", "not a placeholder")] {
+            let steps = [fixed(Some("get_current_datetime"), Some(json!({}))),
+                fixed(Some("counts_get"), Some(json!({ "count": 1, "when": bad })))];
+            let e = check(&steps).unwrap_err();
+            assert!(e.contains("Step 2") && e.contains(bad) && e.contains(why), "{e}");
+        }
+        let steps = [model_pair[0].clone(), model_pair[1].clone(), fixed(Some("counts_get"), Some(json!({ "count": 1, "when": "{{step1}}" })))];
+        let e = check(&steps).unwrap_err();
+        assert!(e.contains("Step 3") && e.contains("{{step1}}") && e.contains("no output"), "{e}");
+        let steps = [model_pair[0].clone(), model_pair[1].clone(), fixed(Some("counts_get"), Some(json!({ "count": 1, "when": "{{step2}}" })))];
+        assert_eq!(check(&steps), Ok(()));
+    }
+
+    #[test]
+    fn fixed_run_python_requires_allow_code_exec() {
+        let steps = [fixed(Some("run_python"), Some(json!({ "code": "print(1)" })))];
+        let e = validate_steps(&steps, false, &tools()).unwrap_err();
+        assert!(e.contains("Step 1") && e.contains("run_python") && e.contains("Allow this job to run code"), "{e}");
+        assert_eq!(validate_steps(&steps, true, &tools()), Ok(()));
+    }
+
+    #[test]
+    fn text_and_tool_steps_are_not_checked_here() {
+        // Only fixed steps are validated: a tool step's name is the model's business, as before.
+        assert_eq!(check(&[step("a", "tool", None, Some("anything_at_all"), None), text("x")]), Ok(()));
     }
 }
