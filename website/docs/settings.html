@@ -156,7 +156,7 @@ tailwind.config = {
     <section id="mcp" class="mb-16 scroll-mt-24">
       <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">cable</span> MCP</h2>
       <p class="text-slate-600 mb-5">Connect <strong>Model Context Protocol</strong> servers — either a local command (stdio) or an HTTP URL — to plug in external tool suites like Mapbox or an n8n gateway. Each row shows its connection status and, when active, a tool count. <strong>Edit</strong> to change the command / URL / env / auth, or use the refresh button to reconnect.</p>
-      <figure class="mb-5"><img src="../resources/settings/settings-mcp.png" alt="MCP tab listing connected MCP servers with status and tool counts" class="w-full shot" loading="lazy"/></figure>
+      <figure class="mb-5"><img src="../resources/settings/settings-mcp.png" alt="MCP tab listing three MCP servers, Filesystem, GitHub and Playwright, with their tool counts and status" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> A green <strong>✓ N tools</strong> badge means the server connected and advertised that many tools.</li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Enabled per profile, like the other integrations.</li>
@@ -167,7 +167,7 @@ tailwind.config = {
     <section id="sandbox" class="mb-16 scroll-mt-24">
       <h2 class="text-xl font-semibold mb-2 flex items-center gap-2"><span class="material-symbols-outlined text-accent">lock</span> Sandbox</h2>
       <p class="text-slate-600 mb-5">The folder allowlist for file tools. File operations can <strong>only</strong> touch folders listed here — nothing else on your disk is reachable, even if the model asks. Click <strong>Add Folder</strong> and pick a directory to grant access.</p>
-      <figure class="mb-5"><img src="../resources/settings/settings-sandbox.png" alt="Sandbox tab showing an allowed folder" class="w-full shot" loading="lazy"/></figure>
+      <figure class="mb-5"><img src="../resources/settings/settings-sandbox.png" alt="Sandbox tab showing two allowed folders and the Full disk access switch" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Paths are canonicalised and checked on every file call — a hard boundary, not a suggestion.</li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Can be set per profile, so a "Research" persona and a "Finance" persona see different folders.</li>
