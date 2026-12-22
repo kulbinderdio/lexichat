@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { RunRow } from "../JobsPanel";
 import type { JobRun } from "../jobTypes";
@@ -40,5 +40,16 @@ describe("Job run outcomes", () => {
   it("falls back to the status for runs saved by older versions", () => {
     render(<RunRow run={{ ...base, status: "Error", error: "HTTP 500" }} />);
     expect(screen.getByTestId("run-outcome")).toHaveTextContent("Failed");
+  });
+});
+
+describe("deleting one run", () => {
+  it("removes just that run from the history", async () => {
+    const { fireEvent } = await import("@testing-library/react");
+    const onDelete = vi.fn();
+    render(<RunRow run={{ ...base, id: "run-7" }} onDelete={onDelete} />);
+    fireEvent.click(screen.getByTestId("run-outcome"));
+    fireEvent.click(screen.getByRole("button", { name: "Delete this run" }));
+    expect(onDelete).toHaveBeenCalledWith("run-7");
   });
 });

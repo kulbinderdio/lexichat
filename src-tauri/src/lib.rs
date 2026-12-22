@@ -2807,6 +2807,14 @@ fn get_job_runs(job_id: Option<String>) -> Vec<jobs::JobRun> {
 }
 
 #[tauri::command]
+fn delete_job_run(args: DeleteJobRunArgs) -> Result<(), String> {
+    jobs::delete_run(&args.id).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct DeleteJobRunArgs { id: String }
+
+#[tauri::command]
 fn clear_job_runs(job_id: Option<String>) -> Result<(), String> {
     jobs::clear_runs(job_id.as_deref()).map_err(|e| e.to_string())
 }
@@ -3240,6 +3248,7 @@ pub fn run() {
             run_job_now,
             get_job_runs,
             clear_job_runs,
+            delete_job_run,
             get_job_memory,
             clear_job_memory,
             journal_status,

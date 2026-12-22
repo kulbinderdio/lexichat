@@ -458,6 +458,18 @@ pub fn append_run(run: JobRun) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Remove one run's record. False if there was none. (Its journal stays until it ages out: journal
+/// files are named by time, not by run.)
+pub fn delete_run(id: &str) -> anyhow::Result<bool> {
+    let _held = crate::store::lock(&runs_path());
+    let mut runs = load_runs();
+    let before = runs.len();
+    runs.retain(|r| r.id != id);
+    if runs.len() == before { return Ok(false); }
+    crate::store::write_atomic(&runs_path(), serde_json::to_string_pretty(&runs)?.as_bytes(), true)?;
+    Ok(true)
+}
+
 /// Remove the run records of one job, or all of them.
 pub fn clear_runs(job_id: Option<&str>) -> anyhow::Result<()> {
     let _held = crate::store::lock(&runs_path());
@@ -1140,6 +1152,21 @@ mod tests {
         }).collect();
         for t in threads { t.join().unwrap(); }
         assert_eq!(super::load_runs().len(), 40, "every run record is kept");
+    }
+
+    /// One run can be deleted from the history; the job's other runs and other jobs' stay.
+    #[test]
+    fn deleting_one_run_keeps_the_others() {
+        let _data = crate::test_rig::TempDataDir::new();
+        for id in ["a", "b", "c"] {
+            let mut run = finished_run(if id == "b" { "other-job" } else { "job" });
+            run.id = id.into();
+            super::append_run(run).unwrap();
+        }
+        assert!(super::delete_run("b").unwrap());
+        let left: Vec<String> = super::load_runs().into_iter().map(|r| r.id).collect();
+        assert_eq!(left, vec!["c", "a"]);
+        assert!(!super::delete_run("b").unwrap(), "already gone");
     }
 
     fn test_job(name: &str) -> super::ScheduledJob {

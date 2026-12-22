@@ -535,6 +535,13 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
     setRuns(filterJobId ? runs.filter(r => r.job_id !== filterJobId) : []);
   };
 
+  const deleteRun = async (id: string) => {
+    try {
+      await invoke("delete_job_run", { args: { id } });
+      setRuns(prev => prev.filter(r => r.id !== id));
+    } catch (e) { setError(String(e)); }
+  };
+
   const filteredRuns = filterJobId ? runs.filter(r => r.job_id === filterJobId) : runs;
 
   return (
@@ -619,6 +626,7 @@ export function JobsPanel({ models, profiles, activeProfileId, globalOpenapiSpec
             filterJobId={filterJobId}
             onFilterChange={setFilterJobId}
             onClear={clearRuns}
+            onDeleteRun={deleteRun}
           />
         )}
       </div>
@@ -1552,13 +1560,14 @@ export function JobForm({ job: initial, models, profiles, globalOpenapiSpecs, gl
 
 // ── History tab ───────────────────────────────────────────────────────────────
 
-function HistoryTab({ runs, allRuns, jobs, filterJobId, onFilterChange, onClear }: {
+function HistoryTab({ runs, allRuns, jobs, filterJobId, onFilterChange, onClear, onDeleteRun }: {
   runs: JobRun[];
   allRuns: JobRun[];
   jobs: ScheduledJob[];
   filterJobId: string | null;
   onFilterChange: (id: string | null) => void;
   onClear: () => void;
+  onDeleteRun: (id: string) => void;
 }) {
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
@@ -1582,7 +1591,7 @@ function HistoryTab({ runs, allRuns, jobs, filterJobId, onFilterChange, onClear 
         {runs.length === 0 && (
           <div className="admin-empty">No run history yet. Run a job to see results here.</div>
         )}
-        {runs.map(run => <RunRow key={run.id} run={run} />)}
+        {runs.map(run => <RunRow key={run.id} run={run} onDelete={onDeleteRun} />)}
       </div>
     </div>
   );
@@ -1872,7 +1881,7 @@ function buildDebugReport(run: JobRun): string {
   return lines.join("\n");
 }
 
-export function RunRow({ run }: { run: JobRun }) {
+export function RunRow({ run, onDelete }: { run: JobRun; onDelete?: (id: string) => void }) {
   const [expanded,  setExpanded]  = useState(false);
   const [showTrace, setShowTrace] = useState(false);
   const [copied,    setCopied]    = useState(false);
@@ -1943,7 +1952,13 @@ export function RunRow({ run }: { run: JobRun }) {
         <div style={{ paddingTop: 8 }} onClick={e => e.stopPropagation()}>
 
           {/* Copy full debug report — prominent, always visible when expanded */}
-          <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginBottom: 8 }}>
+            {onDelete && (
+              <button className="copy-btn" style={{ fontSize: 11, color: "#f87171" }} aria-label="Delete this run"
+                title="Remove this run from the history" onClick={() => onDelete(run.id)}>
+                ✕ Delete run
+              </button>
+            )}
             <button
               className={`copy-btn${copiedDebug ? " copied" : ""}`}
               style={{ fontSize: 11, gap: 5 }}
