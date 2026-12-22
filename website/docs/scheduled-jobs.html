@@ -207,6 +207,8 @@ tailwind.config = {
         </div>
       </div>
 
+      <figure class="mb-6"><img src="../resources/scheduledTasksFixedSteps.png" alt="The Step builder with four steps: a fixed fetch_webpage call with its JSON arguments, a web_search tool call, a text instruction to write a five-point briefing, and a fixed write_file call saving {{step3}} to a file named with {{today}}, followed by the How this job runs diagram" class="w-full shot" loading="lazy"/></figure>
+
       <h3 class="font-semibold text-slate-800 mb-3">Placeholders in fixed calls</h3>
       <p class="text-slate-600 mb-3">A fixed call's arguments can hold placeholders, filled in when the job runs:</p>
       <div class="bg-white border border-slate-200 rounded-xl overflow-hidden mb-4">
@@ -225,6 +227,7 @@ tailwind.config = {
 
       <h3 class="font-semibold text-slate-800 mb-3">How this job runs</h3>
       <p class="text-slate-600 mb-3">Under the steps, a diagram shows how the job will run: small boxes, left to right, wrapping onto a new line when the row is full. Each fixed call is a box marked <strong>No model</strong>; each run of model steps is one shaded box marked <strong>Model</strong>. Each box notes what it uses from earlier steps.</p>
+      <figure class="mb-4"><img src="../resources/scheduledTasksStepDiagram.png" alt="The How this job runs diagram: Step 1, fetch_webpage, no model; then Steps 2 to 3 run by the model, reading the output of step 1; then Step 4, write_file, no model, using step 3 and {{today}}" class="w-full shot" loading="lazy"/></figure>
       <p class="text-slate-600 mb-6">Problems show before you save: a tool the job can't run is shown in red, an empty text step is flagged, and invalid JSON or a placeholder that points at a later step is explained under the step. <strong>Save</strong> stays disabled until they are fixed.</p>
 
       <h3 class="font-semibold text-slate-800 mb-3">Example workflow: Daily AI Research Brief</h3>
