@@ -90,7 +90,8 @@ Built-in tools: `list_files`, `read_file`, `get_file_info`, `search_files`, `sea
   without the model (`job_steps.rs`). Fixed arguments may hold placeholders (`{{today}}`,
   `{{stepN}}`, `{{stepN.json.path}}`), checked by `save_job`. A job with a fixed step runs its steps
   in order: fixed calls through the agent loop's dispatch under the job's grants, and each run of
-  model steps as its own agent loop. A job without fixed steps runs exactly as before.
+  model steps as its own agent loop. A job without fixed steps runs exactly as before. A step job
+  that names tools connects only the MCP servers those tools come from (by name prefix).
 - Settings live in `localStorage`; jobs, runs, chats, skills and allowed folders live in the
   data folder (`lib.rs dirs_path()`).
 

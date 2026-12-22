@@ -710,7 +710,16 @@ pub async fn execute_job<R: tauri::Runtime>(
         // Connect MCP servers on-demand — isolated, dropped (and killed) after run
         let mut temp_conns: std::collections::HashMap<String, crate::mcp::MCPConnection> = Default::default();
         let mut mcp_tools: Vec<ToolSchema> = Vec::new();
-        for srv in &ctx.mcp_servers {
+        // A step job that names its tools only needs the servers they come from (each MCP tool's
+        // name starts with its server's prefix), so a server that is down stops only the jobs
+        // that use it. A job that names no tool may use any, so it connects them all.
+        let named: Vec<&str> = job.steps.iter()
+            .filter(|s| s.step_type == "tool" || s.step_type == "fixed")
+            .filter_map(|s| s.tool_name.as_deref())
+            .collect();
+        let needed = |srv: &&JobMCPServer| named.is_empty()
+            || named.iter().any(|n| n.starts_with(&crate::openapi::tool_prefix(&srv.name)));
+        for srv in ctx.mcp_servers.iter().filter(needed) {
             let cfg = crate::mcp::MCPServerConfig { call_timeout_secs: srv.call_timeout_secs,
                 id:      srv.id.clone(),
                 name:    srv.name.clone(),
@@ -1346,6 +1355,59 @@ mod tests {
         let offered: Vec<&str> = bodies[0]["tools"].as_array().map(|t| t.iter().filter_map(|t| t["function"]["name"].as_str()).collect()).unwrap_or_default();
         assert!(!offered.iter().any(|n| *n == "police_crimes" || *n == "stub_echo"), "{offered:?}");
         api.verify().await;
+    }
+
+    /// A server that can't start: its command doesn't exist.
+    fn broken_server(name: &str) -> super::JobMCPServer {
+        serde_json::from_value(serde_json::json!({ "id": name, "name": name,
+            "command": "/nonexistent/lexichat-test-mcp-server", "args": [], "env": {} })).unwrap()
+    }
+
+    /// A step job names its tools, so a server none of them comes from is never started: one
+    /// that is down (a Playwright server not running) used to fail every job in the profile.
+    #[tokio::test]
+    async fn a_step_job_skips_mcp_servers_its_steps_do_not_use() {
+        let _data = crate::test_rig::TempDataDir::new();
+        let mut job = fixed_job(vec![], None, vec![fixed_step("get_current_datetime", serde_json::json!({}))]);
+        job.profile_context.as_mut().unwrap().mcp_servers.push(broken_server("Playwright"));
+        let (run, _) = run_job_without_model(job).await;
+        assert!(matches!(run.status, super::RunStatus::Success), "{:?}", run.error);
+
+        let mut job = test_job("Tool steps");
+        job.profile_context = Some(profile_context(vec![]));
+        job.profile_context.as_mut().unwrap().mcp_servers.push(broken_server("Playwright"));
+        job.steps = vec![serde_json::from_value(serde_json::json!({ "id": "1", "step_type": "tool", "tool_name": "get_current_datetime" })).unwrap(),
+            text_step("Say the time.")];
+        let (run, _) = run_job(job, vec![crate::test_rig::ollama_text("It is morning.")]).await;
+        assert!(matches!(run.status, super::RunStatus::Success), "{:?}", run.error);
+    }
+
+    #[tokio::test]
+    async fn a_step_job_still_fails_when_a_server_it_uses_cannot_connect() {
+        let _data = crate::test_rig::TempDataDir::new();
+        for kind in ["fixed", "tool"] {
+            let mut job = fixed_job(vec![], None, vec![serde_json::from_value(serde_json::json!({ "id": "1",
+                "step_type": kind, "tool_name": "playwright_browser_navigate", "tool_args": { "url": "https://example.com" } })).unwrap()]);
+            job.profile_context.as_mut().unwrap().mcp_servers.push(broken_server("Playwright"));
+            let (run, bodies) = run_job_without_model(job).await;
+            let error = run.error.unwrap_or_default();
+            assert!(error.contains("MCP server 'Playwright' could not connect"), "{kind}: {error}");
+            assert!(bodies.is_empty(), "failed before any model call");
+        }
+    }
+
+    /// A job without steps, or with only text steps, may use any tool: it still connects them all.
+    #[tokio::test]
+    async fn a_job_that_names_no_tools_still_connects_every_server() {
+        let _data = crate::test_rig::TempDataDir::new();
+        for steps in [vec![], vec![text_step("Do the usual.")]] {
+            let mut job = test_job("Free");
+            job.profile_context = Some(profile_context(vec![]));
+            job.profile_context.as_mut().unwrap().mcp_servers.push(broken_server("Playwright"));
+            job.steps = steps;
+            let (run, _) = run_job_without_model(job).await;
+            assert!(run.error.unwrap_or_default().contains("MCP server 'Playwright' could not connect"));
+        }
     }
 
     /// A job without fixed steps still sends today's prompt and tools, in one model call.
