@@ -1052,7 +1052,7 @@ const PASSTHROUGH_TOOLS: [&str; 1] = ["compose_email"];
 /// Truncate a tool result to `limit` characters (0 → default). Passthrough tools whose full
 /// output must reach the next call are left intact. Char-based so it never splits a multibyte
 /// sequence (a byte slice at a fixed offset can panic).
-fn cap_tool_result(result: String, tool_name: &str, limit: usize) -> String {
+pub(crate) fn cap_tool_result(result: String, tool_name: &str, limit: usize) -> String {
     let limit = if limit == 0 { DEFAULT_TOOL_RESULT_LIMIT } else { limit };
     let total = result.chars().count();
     if !PASSTHROUGH_TOOLS.contains(&tool_name) && total > limit {
