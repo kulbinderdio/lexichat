@@ -157,8 +157,8 @@ tailwind.config = {
     <!-- App screenshot -->
     <div class="relative max-w-5xl mx-auto">
       <div class="bg-slate-900 rounded-2xl p-1.5 screen-shadow ring-1 ring-white/10">
-        <img src="resources/Screenshot 2026-04-17 at 11.57.38.png"
-          alt="LexiChat interface" class="w-full rounded-xl"/>
+        <img src="resources/chatWelcome.png"
+          alt="LexiChat's welcome screen with suggestions: search the web, analyse and chart data, make a presentation, draft an email" class="w-full rounded-xl"/>
       </div>
       <div class="absolute -z-10 inset-0 bg-accent/20 blur-[80px] rounded-full scale-75"></div>
     </div>
@@ -640,7 +640,7 @@ tailwind.config = {
     </div>
     <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
       <div class="bg-slate-900 rounded-2xl p-2 screen-shadow ring-1 ring-white/5">
-        <img src="resources/Screenshot 2026-04-17 at 11.57.38.png" alt="LexiChat chat interface" class="rounded-xl w-full"/>
+        <img src="resources/chatTools.png" alt="A chat asking whether it will rain in Lisbon this weekend: LexiChat calls web_search and fetch_webpage, then answers with a forecast table" class="rounded-xl w-full"/>
         <p class="text-center text-slate-400 text-xs py-3">Chat interface with tool results</p>
       </div>
       <div class="bg-slate-900 rounded-2xl p-2 screen-shadow ring-1 ring-white/5">
@@ -648,12 +648,12 @@ tailwind.config = {
         <p class="text-center text-slate-400 text-xs py-3">File tools — list, summarise and open your files from the chat</p>
       </div>
       <div class="bg-slate-900 rounded-2xl p-2 screen-shadow ring-1 ring-white/5 md:col-span-2">
-        <img src="resources/Screenshot 2026-04-17 at 11.58.57.png" alt="LexiChat tools panel" class="rounded-xl w-full"/>
-        <p class="text-center text-slate-400 text-xs py-3">Extensible tools panel</p>
+        <img src="resources/debugPanel.png" alt="The same chat with the debug panel open, showing each step's context size, the tools offered, every tool call with its result, and token counts" class="rounded-xl w-full"/>
+        <p class="text-center text-slate-400 text-xs py-3">Debug panel — every step, tool call and token count</p>
       </div>
       <div class="bg-slate-900 rounded-2xl p-2 screen-shadow ring-1 ring-white/5 md:col-span-2">
-        <img src="resources/workflow.png" alt="LexiChat Step Builder workflow" class="rounded-xl w-full"/>
-        <p class="text-center text-slate-400 text-xs py-3">Step Builder — design multi-step workflows with chained tool calls</p>
+        <img src="resources/workflow.png" alt="The Step Builder: a text instruction, a fixed write_file call with JSON arguments and placeholders, and the How this job runs diagram showing which steps run with and without the model" class="rounded-xl w-full"/>
+        <p class="text-center text-slate-400 text-xs py-3">Step Builder — mix model steps with fixed tool calls, and see how the job runs</p>
       </div>
     </div>
   </div>
