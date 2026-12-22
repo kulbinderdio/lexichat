@@ -6,6 +6,7 @@ mod sparql;
 mod mcp;
 mod jobs;
 mod job_designer;
+mod job_steps;
 mod compaction;
 mod job_memory;
 mod task_plan;

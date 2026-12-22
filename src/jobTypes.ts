@@ -32,12 +32,22 @@ export interface JobMCPServer {
   call_timeout_secs?: number | null;
 }
 
+/** `text` and `tool` steps go to the model; a `fixed` step is a tool call LexiChat makes itself,
+ * with its arguments stored as JSON (placeholders allowed), and no model involved. */
 export interface JobStep {
   id: string;
-  step_type: "text" | "tool";
+  step_type: "text" | "tool" | "fixed";
+  /** For a fixed step, only a label. */
   instruction?: string;
   tool_name?: string;
+  /** Tool steps only. */
   tool_hint?: string;
+  /** Fixed steps only: the call's arguments, a JSON object. Absent in jobs saved before fixed steps. */
+  tool_args?: Record<string, unknown> | null;
+}
+
+export function isFixedStep(step: JobStep): boolean {
+  return step.step_type === "fixed";
 }
 
 export interface JobProfileContext {
@@ -140,6 +150,8 @@ export interface TraceStep {
   step: number;
   llm_text: string | null;
   tool_calls: TraceToolCall[];
+  /** A fixed step, run by LexiChat without the model. Absent in older runs. */
+  without_model?: boolean;
 }
 
 export interface JobRun {

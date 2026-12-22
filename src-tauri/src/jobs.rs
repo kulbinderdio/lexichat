@@ -16,17 +16,21 @@ pub enum JobSchedule {
     Manual,
 }
 
-/// A single step in a structured job. Compiles to one numbered section in the prompt.
+/// A single step in a structured job. A `text` or `tool` step compiles to one numbered section in
+/// the prompt; a `fixed` step is a tool call LexiChat makes itself, without the model (`job_steps`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobStep {
     pub id: String,
-    pub step_type: String,             // "text" or "tool"
+    pub step_type: String,             // "text", "tool" or "fixed"
     #[serde(default)]
     pub instruction: Option<String>,   // LLM instruction for this step
     #[serde(default)]
     pub tool_name: Option<String>,     // exact tool name (tool steps only)
     #[serde(default)]
     pub tool_hint: Option<String>,     // argument hints (tool steps only)
+    /// A fixed step's arguments: a JSON object that may hold placeholders (`job_steps`).
+    #[serde(default)]
+    pub tool_args: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +271,9 @@ pub struct TraceStep {
     pub step: usize,
     pub llm_text: Option<String>,
     pub tool_calls: Vec<TraceToolCall>,
+    /// A fixed step, which LexiChat ran itself without the model. Absent in older runs.
+    #[serde(default)]
+    pub without_model: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +350,7 @@ pub fn build_trace(conv: &[crate::ollama::WireMessage]) -> Vec<TraceStep> {
             step: steps.len(),
             llm_text,
             tool_calls,
+            without_model: false,
         });
     }
 
@@ -1237,9 +1245,9 @@ mod tests {
         let mut job = test_job("Steps");
         job.steps = vec![
             super::JobStep { id: "1".into(), step_type: "tool".into(), instruction: None,
-                tool_name: Some("get_current_datetime".into()), tool_hint: None },
+                tool_name: Some("get_current_datetime".into()), tool_hint: None, tool_args: None },
             super::JobStep { id: "2".into(), step_type: "tool".into(), instruction: None,
-                tool_name: Some("get_current_datetime".into()), tool_hint: None },
+                tool_name: Some("get_current_datetime".into()), tool_hint: None, tool_args: None },
         ];
         let (run, bodies) = run_job(job, vec![
             crate::test_rig::ollama_tool_call("get_current_datetime", serde_json::json!({ "step": 1 })),
@@ -2005,10 +2013,10 @@ mod tests {
     fn compile_steps_numbers_sections() {
         let steps = vec![
             JobStep { id: "1".into(), step_type: "text".into(),
-                      instruction: Some("First thing".into()), tool_name: None, tool_hint: None },
+                      instruction: Some("First thing".into()), tool_name: None, tool_hint: None, tool_args: None },
             JobStep { id: "2".into(), step_type: "tool".into(),
                       instruction: Some("Second thing".into()),
-                      tool_name: Some("read_file".into()), tool_hint: Some("path=/tmp/x".into()) },
+                      tool_name: Some("read_file".into()), tool_hint: Some("path=/tmp/x".into()), tool_args: None },
         ];
         let out = compile_steps(&steps);
         assert!(out.contains("STEP 1"));

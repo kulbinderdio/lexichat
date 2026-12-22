@@ -189,6 +189,7 @@ fn assemble(spec: DraftSpec, args: &DraftJobArgs) -> Result<DraftedJob, String> 
             instruction: ds.instruction.clone(),
             tool_name,
             tool_hint: ds.tool_hint.clone(),
+            tool_args: None, // the designer never makes fixed steps
         });
     }
 
