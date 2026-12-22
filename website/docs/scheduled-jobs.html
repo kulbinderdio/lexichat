@@ -190,7 +190,7 @@ tailwind.config = {
         <span class="material-symbols-outlined text-accent">account_tree</span> Step Builder — Build Your Own Workflow
       </h2>
       <p class="text-slate-600 mb-4">The <strong>Step Builder</strong> lets you design a precise, repeatable multi-step workflow for a job. Instead of writing a single prompt and letting the agent decide how to proceed, you choreograph each step yourself — specifying both the instruction and the exact tool call to make at every stage.</p>
-      <p class="text-slate-600 mb-6">Click <strong>Step builder</strong> in the job form to open the visual workflow editor. Each step has two parts:</p>
+      <p class="text-slate-600 mb-6">Click <strong>Step builder</strong> in the job form to open the visual workflow editor. Each step is one of three kinds:</p>
 
       <div class="space-y-3 mb-6">
         <div class="bg-white border border-slate-200 rounded-xl p-4">
@@ -199,9 +199,33 @@ tailwind.config = {
         </div>
         <div class="bg-white border border-slate-200 rounded-xl p-4">
           <div class="font-semibold text-sm mb-1 flex items-center gap-2"><span class="material-symbols-outlined text-accent text-base">build</span> Tool Call</div>
-          <p class="text-sm text-slate-600">Select the specific tool this step must invoke (e.g. <code class="bg-slate-100 px-1 rounded text-xs">get_current_datetime</code>, <code class="bg-slate-100 px-1 rounded text-xs">web_search</code>, <code class="bg-slate-100 px-1 rounded text-xs">read_file</code>). You can also supply argument hints — the model will use them as defaults. A step with no tool selected is a pure reasoning step.</p>
+          <p class="text-sm text-slate-600">Select the specific tool this step must invoke (e.g. <code class="bg-slate-100 px-1 rounded text-xs">get_current_datetime</code>, <code class="bg-slate-100 px-1 rounded text-xs">web_search</code>, <code class="bg-slate-100 px-1 rounded text-xs">read_file</code>). You can also supply argument hints — the model will use them as defaults. A step with no tool selected is a pure reasoning step. The tool list shows only the tools this job can run: built-in tools jobs may use, and the APIs and MCP servers in the job's profile.</p>
+        </div>
+        <div class="bg-white border border-slate-200 rounded-xl p-4">
+          <div class="font-semibold text-sm mb-1 flex items-center gap-2"><span class="material-symbols-outlined text-accent text-base">settings</span> Fixed Call (no model)</div>
+          <p class="text-sm text-slate-600">A tool call LexiChat makes itself, with arguments you write as JSON — the model is not involved, so it can't pick the wrong tool or change the arguments. Use it for anything that should happen exactly the same way every run: fetching data, writing a file, sending a message. The label is for you; the model never sees it.</p>
         </div>
       </div>
+
+      <h3 class="font-semibold text-slate-800 mb-3">Placeholders in fixed calls</h3>
+      <p class="text-slate-600 mb-3">A fixed call's arguments can hold placeholders, filled in when the job runs:</p>
+      <div class="bg-white border border-slate-200 rounded-xl overflow-hidden mb-4">
+        <table class="w-full text-sm">
+          <tbody class="divide-y divide-slate-100">
+            <tr><td class="px-4 py-3 prose-code"><code class="bg-slate-100 px-1 rounded text-xs">{{today}}</code> <code class="bg-slate-100 px-1 rounded text-xs">{{yesterday}}</code> <code class="bg-slate-100 px-1 rounded text-xs">{{now}}</code></td><td class="px-4 py-3 text-slate-600">Today's date, yesterday's date, the date and time now</td></tr>
+            <tr><td class="px-4 py-3 prose-code"><code class="bg-slate-100 px-1 rounded text-xs">{{this_month}}</code> <code class="bg-slate-100 px-1 rounded text-xs">{{last_month}}</code></td><td class="px-4 py-3 text-slate-600">The month, e.g. 2026-12</td></tr>
+            <tr><td class="px-4 py-3 prose-code"><code class="bg-slate-100 px-1 rounded text-xs">{{step2}}</code></td><td class="px-4 py-3 text-slate-600">The output of an earlier step: a fixed call's result, or what the model wrote for a run of model steps</td></tr>
+            <tr><td class="px-4 py-3 prose-code"><code class="bg-slate-100 px-1 rounded text-xs">{{step1.json.items.0.name}}</code></td><td class="px-4 py-3 text-slate-600">One value from an earlier step's JSON output</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="text-slate-600 mb-3">For example, a fixed <code class="bg-slate-100 px-1 rounded text-xs">write_file</code> step that saves what the model wrote in step 3:</p>
+      <pre class="bg-slate-900 text-slate-100 rounded-xl p-4 text-xs mb-4 overflow-x-auto">{ "path": "/Users/me/Briefings/{{today}}.md", "content": "{{step3}}" }</pre>
+      <p class="text-slate-600 mb-6">Consecutive text and tool steps run together as one model run, which sees the output of the steps before it. A job with fixed steps runs them all in order; if a fixed call fails, the job stops there and the run is marked failed.</p>
+
+      <h3 class="font-semibold text-slate-800 mb-3">How this job runs</h3>
+      <p class="text-slate-600 mb-3">Under the steps, a diagram shows how the job will run: small boxes, left to right, wrapping onto a new line when the row is full. Each fixed call is a box marked <strong>No model</strong>; each run of model steps is one shaded box marked <strong>Model</strong>. Each box notes what it uses from earlier steps.</p>
+      <p class="text-slate-600 mb-6">Problems show before you save: a tool the job can't run is shown in red, an empty text step is flagged, and invalid JSON or a placeholder that points at a later step is explained under the step. <strong>Save</strong> stays disabled until they are fixed.</p>
 
       <h3 class="font-semibold text-slate-800 mb-3">Example workflow: Daily AI Research Brief</h3>
       <div class="space-y-3 mb-6">
@@ -241,7 +265,7 @@ tailwind.config = {
         </div>
         <div class="bg-white border border-slate-200 rounded-xl p-4 flex items-start gap-3">
           <span class="material-symbols-outlined text-blue-500 flex-shrink-0">info</span>
-          <div class="text-sm text-slate-600">Tools used in steps must be enabled for the job in the <strong>Tools</strong> panel — step builder tool hints are ignored if the tool is not selected.</div>
+          <div class="text-sm text-slate-600">A step may only name a tool the job can run. A job saved earlier that names another profile's tool stops before asking the model, and the run is marked failed with the step and tool named.</div>
         </div>
       </div>
     </section>
@@ -370,9 +394,10 @@ tailwind.config = {
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">smart_toy</span><span>Each agent <strong>step</strong> numbered sequentially</span></li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">chat</span><span>The LLM's text response at each step (what the model "thought" before calling a tool)</span></li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">build</span><span>Each <strong>tool call</strong> with its name, expandable JSON arguments, and the raw result returned</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">settings</span><span>Fixed calls tagged <strong>FIXED</strong> and marked <em>Run without the model</em></span></li>
       </ul>
       <p class="text-slate-600 mb-3">Below the trace, the <strong>Output</strong> section shows the final assistant response rendered as Markdown. A <strong>⧉ Copy output</strong> button copies the raw text.</p>
-      <p class="text-slate-500 text-sm">Run history is stored per-job (up to 100 entries). Use the filter dropdown to view runs for a specific job. The <strong>Clear</strong> button removes all runs for the selected filter.</p>
+      <p class="text-slate-500 text-sm">Run history is stored per-job (up to 100 entries). Use the filter dropdown to view runs for a specific job. The <strong>Clear</strong> button removes all runs for the selected filter. To remove just one run, expand it and click <strong>✕ Delete run</strong>.</p>
     </section>
 
     <!-- Output Files -->
