@@ -101,11 +101,11 @@ tailwind.config = {
       <p class="text-slate-600 mb-5">Profiles are saved personas you switch between instantly. Each bundles a <strong>model</strong>, a <strong>system prompt</strong>, a set of enabled <strong>built-in tools</strong>, and which <strong>OpenAPI / SPARQL / MCP</strong> integrations it may use — plus its own file sandbox. The active profile is marked, and the detail pane shows everything it has enabled.</p>
       <figure class="mb-5"><img src="../resources/settings/settings-profiles.png" alt="Profiles tab listing four profiles, with the active Research profile showing its model, system prompt, enabled tools, OpenAPI services and SPARQL endpoints" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Click a profile to make it <strong>Active</strong>; the whole app (model, tools, integrations, sandbox) switches with it.</li>
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Export / Import</strong> a profile as JSON to move it between machines or share it — re-enter any credentials after import.</li>
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> With <strong>no profile</strong> selected, chats fall back to a conservative safe default (read-only file tools + web, no integrations).</li>
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Context Variables</strong> — name/value facts about you (location, timezone, occupation) added to every conversation this profile has, so you don't repeat them. See <a href="memory.html#context-vars" class="text-accent hover:underline">Memory &amp; Context</a>.</li>
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Memory</strong> — whether this profile uses the persistent wiki, overriding the global default on the Tools tab. See <a href="memory.html" class="text-accent hover:underline">Memory &amp; Context</a>.</li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span>Click a profile to make it <strong>Active</strong>; the whole app (model, tools, integrations, sandbox) switches with it.</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span><strong>Export / Import</strong> a profile as JSON to move it between machines or share it — re-enter any credentials after import.</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span>With <strong>no profile</strong> selected, chats fall back to a conservative safe default (read-only file tools + web, no integrations).</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span><strong>Context Variables</strong> — name/value facts about you (location, timezone, occupation) added to every conversation this profile has, so you don't repeat them. See <a href="memory.html#context-vars" class="text-accent hover:underline">Memory &amp; Context</a>.</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span><strong>Memory</strong> — whether this profile uses the persistent wiki, overriding the global default on the Tools tab. See <a href="memory.html" class="text-accent hover:underline">Memory &amp; Context</a>.</span></li>
       </ul>
     </section>
 
@@ -115,9 +115,9 @@ tailwind.config = {
       <p class="text-slate-600 mb-5">The built-in tool catalogue — file operations, web search, fetch a page, date/time, and the Python code sandbox. Tick a tool to let the current profile use it. Read-only tools (list, read, search) are safe to leave on; mutating ones (write, move, delete) and <strong>Run&nbsp;Python</strong> are opt-in.</p>
       <figure class="mb-5"><img src="../resources/settings/settings-tools.png" alt="Tools tab listing the built-in tools with a checkbox each; Move / Rename File and Delete File are off" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Every file tool is still bound by the <a href="#sandbox" class="text-accent hover:underline">Sandbox</a> — it can only touch the folders you've granted.</li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span>Every file tool is still bound by the <a href="#sandbox" class="text-accent hover:underline">Sandbox</a> — it can only touch the folders you've granted.</span></li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Run Python has an extra global master switch and asks for approval before each run.</li>
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>🧠 Persistent Wiki Memory</strong> is the global default for long-term memory — it adds the eight <span class="prose-code">wiki_*</span> tools so the model can store and recall knowledge across conversations. Any profile can override it. See <a href="memory.html" class="text-accent hover:underline">Memory &amp; Context</a>.</li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span><strong>🧠 Persistent Wiki Memory</strong> is the global default for long-term memory — it adds the eight <span class="prose-code">wiki_*</span> tools so the model can store and recall knowledge across conversations. Any profile can override it. See <a href="memory.html" class="text-accent hover:underline">Memory &amp; Context</a>.</span></li>
       </ul>
     </section>
 
@@ -149,8 +149,8 @@ tailwind.config = {
       <p class="text-slate-600 mb-5">Choose which models appear in the chat dropdown, per server. Each server shows an <strong>enabled&nbsp;/&nbsp;available</strong> count. Small local lists (your Ollama) auto-enable; large catalogues (OpenRouter's hundreds) get a <strong>search box</strong> and start empty so you pick just the ones you use. <strong>Embedding</strong> models are tagged and left off — they can't chat.</p>
       <figure class="mb-5"><img src="../resources/settings/settings-models.png" alt="Models tab: Ollama with three chat models enabled and an embedding model left off, and OpenRouter with two of seven models enabled" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Refresh</strong> re-fetches a server's model list; <strong>Enable all chat</strong> / <strong>Disable all</strong> act on what's shown.</li>
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Add a model by name</strong> for endpoints that don't publish a list (e.g. <code class="bg-slate-100 px-1 rounded text-xs">claude-opus-4-8</code>).</li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span><strong>Refresh</strong> re-fetches a server's model list; <strong>Enable all chat</strong> / <strong>Disable all</strong> act on what's shown.</span></li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span><strong>Add a model by name</strong> for endpoints that don't publish a list (e.g. <code class="bg-slate-100 px-1 rounded text-xs">claude-opus-4-8</code>).</span></li>
       </ul>
     </section>
 
@@ -171,7 +171,7 @@ tailwind.config = {
       <p class="text-slate-600 mb-5">Linked-data endpoints. Each one becomes two tools — a <strong>query</strong> tool and a <strong>schema</strong> tool. Built-ins cover HM Land Registry and OpenDataCommunities; add your own (like Wikidata). Expanding a row reveals the generated tools, a <em>when-to-use</em> hint, read-only status, and the prefixes / example query that steer the model.</p>
       <figure class="mb-5"><img src="../resources/settings/settings-sparql.png" alt="SPARQL tab listing Wikidata and the two built-in endpoints, HM Land Registry and OpenDataCommunities" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <strong>Read-only</strong> — update queries (INSERT/DELETE) are rejected.</li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span><strong>Read-only</strong> — update queries (INSERT/DELETE) are rejected.</span></li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> The schema hint and example query dramatically improve how well a model queries the endpoint.</li>
       </ul>
     </section>
@@ -182,7 +182,7 @@ tailwind.config = {
       <p class="text-slate-600 mb-5">Connect <strong>Model Context Protocol</strong> servers — either a local command (stdio) or an HTTP URL — to plug in external tool suites like Mapbox or an n8n gateway. Each row shows its connection status and, when active, a tool count. <strong>Edit</strong> to change the command / URL / env / auth, or use the refresh button to reconnect.</p>
       <figure class="mb-5"><img src="../resources/settings/settings-mcp.png" alt="MCP tab listing three MCP servers, Filesystem, GitHub and Playwright, with their tool counts and status" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> A green <strong>✓ N tools</strong> badge means the server connected and advertised that many tools.</li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> <span>A green <strong>✓ N tools</strong> badge means the server connected and advertised that many tools.</span></li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> Enabled per profile, like the other integrations.</li>
       </ul>
     </section>
@@ -204,7 +204,7 @@ tailwind.config = {
       <p class="text-slate-600 mb-5">Add any <strong>Ollama</strong> or <strong>OpenAI-compatible</strong> endpoint — OpenAI, Anthropic, Groq, OpenRouter, Together, Mistral, or a local server (LM Studio, llama.cpp, vLLM). Give it a name, pick a provider or preset, paste the URL and (for cloud) an API key, and hit <strong>Test</strong>. Models from every server appear together in the chat dropdown, prefixed by server name, and each chat is routed to its model's server.</p>
       <figure class="mb-5"><img src="../resources/settings/settings-server.png" alt="Server tab with an Ollama and an OpenRouter inference server configured" class="w-full shot" loading="lazy"/></figure>
       <ul class="space-y-2 text-slate-600 text-sm">
-        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">shield</span> <strong>Private by default:</strong> a local Ollama server keeps everything on your machine. A cloud server only sends the chats you point at it, using your own key.</li>
+        <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">shield</span> <span><strong>Private by default:</strong> a local Ollama server keeps everything on your machine. A cloud server only sends the chats you point at it, using your own key.</span></li>
         <li class="flex items-start gap-2"><span class="material-symbols-outlined text-accent text-base flex-shrink-0 mt-0.5">check_circle</span> API keys are stored locally on your device — never uploaded anywhere by LexiChat.</li>
       </ul>
     </section>
