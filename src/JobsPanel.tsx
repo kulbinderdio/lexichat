@@ -91,7 +91,14 @@ const listOf = (ns: number[]) => ns.length === 1 ? `step ${ns[0]}`
 
 /** A picture of how a job runs: each fixed call, and each run of model steps as one box, in order,
  *  with what each uses from earlier steps. */
-export function StepFlow({ steps }: { steps: JobStep[] }) {
+export function StepFlow({ steps, available = null }: {
+  steps: JobStep[];
+  /** The tools this job can run, if known: any other is marked. */
+  available?: Set<string> | null;
+}) {
+  const toolName = (name: string) => available && !available.has(name)
+    ? <><code style={{ color: "var(--danger, #c0392b)" }}>{name}</code><span style={{ color: "var(--danger, #c0392b)" }}> (not available to this job)</span></>
+    : <code>{name}</code>;
   const hasOutput = stepsWithOutput(steps);
   const boxes: { first: number; last: number }[] = [];
   for (let i = 0; i < steps.length;) {
@@ -123,15 +130,16 @@ export function StepFlow({ steps }: { steps: JobStep[] }) {
               </div>
               {fixed ? (
                 <div style={{ marginTop: 4 }}>
-                  <code>{steps[first].tool_name || "(no tool chosen)"}</code>
+                  {steps[first].tool_name ? toolName(steps[first].tool_name) : <code>(no tool chosen)</code>}
                   {steps[first].instruction?.trim() && <span style={{ color: "var(--text-secondary)" }}> — {steps[first].instruction}</span>}
                 </div>
               ) : (
                 <div style={{ margin: "4px 0 0" }}>
                   {steps.slice(first, last + 1).map(s => (
                     <div key={s.id} style={{ color: "var(--text-secondary)" }}>• {" "}
-                      {s.step_type === "tool" && s.tool_name && <>Calls <code>{s.tool_name}</code>{s.instruction?.trim() ? " — " : ""}</>}
+                      {s.step_type === "tool" && s.tool_name && <>Calls {toolName(s.tool_name)}{s.instruction?.trim() ? " — " : ""}</>}
                       {(s.instruction ?? "").trim().slice(0, 90)}{(s.instruction ?? "").trim().length > 90 ? "…" : ""}
+                      {!(s.instruction ?? "").trim() && !(s.step_type === "tool" && s.tool_name) && <em>(no instruction yet)</em>}
                     </div>
                   ))}
                 </div>
@@ -902,6 +910,11 @@ function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoad
       problems[step.id] = `${step.tool_name} is not available to this job: it isn't in the job's profile. Pick another tool.`;
       return;
     }
+    // A text step with nothing in it would still be sent to the model.
+    if (step.step_type === "text" && !(step.instruction ?? "").trim()) {
+      problems[step.id] = `Step ${i + 1} has no instruction yet: write one, or delete the step.`;
+      return;
+    }
     if (!isFixedStep(step)) return;
     const problem = fixedStepProblem(steps, i, textOf(step), { available, allowCodeExec,
       schema: fixedToolOptions.find(t => t.name === step.tool_name)?.schema });
@@ -1083,7 +1096,7 @@ function StepBuilder({ steps, onChange, toolOptions, fixedToolOptions, toolsLoad
             <span style={{ fontSize: 11, fontWeight: 600 }}>How this job runs</span>
             <span style={{ marginLeft: "auto", fontSize: 10, opacity: 0.4 }}>{diagramOpen ? "▲" : "▼"}</span>
           </button>
-          {diagramOpen && <div style={{ marginTop: 6 }}><StepFlow steps={steps} /></div>}
+          {diagramOpen && <div style={{ marginTop: 6 }}><StepFlow steps={steps} available={available} /></div>}
         </div>
       )}
 

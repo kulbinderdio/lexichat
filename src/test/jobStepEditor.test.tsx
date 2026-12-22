@@ -148,6 +148,20 @@ describe("the job step editor", () => {
   });
 });
 
+describe("an empty text step", () => {
+  it("is flagged and blocks saving until it has an instruction", async () => {
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => cmd === "list_builtin_tools" ? BUILTINS
+      : cmd === "get_spec_tools" || cmd === "list_mcp_servers" ? [] : null);
+    renderForm([step({ instruction: "Say hi" }), step({ instruction: "" })]);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Step 2 has no instruction yet");
+    await waitFor(() => expect(saveButton()).toBeDisabled());
+    fireEvent.change(screen.getAllByPlaceholderText(/Instruction for the LLM/)[1], { target: { value: "Write it up" } });
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(saveButton()).toBeEnabled();
+  });
+});
+
 describe("tools from another profile", () => {
   const spec = (id: string) => ({ id, title: id.toUpperCase(), base_url: "https://x", spec_json: "{}", enabled: true });
   const SPECS = [spec("a"), spec("b")];
@@ -229,6 +243,21 @@ describe("the steps diagram", () => {
     expect(boxes[2]).toHaveTextContent("write_file");
     expect(boxes[2]).toHaveTextContent("Uses step 3");
     expect(boxes[2]).toHaveTextContent("{{today}}");
+  });
+
+  it("marks a tool the job can't run, and an empty step", async () => {
+    const { StepFlow } = await import("../JobsPanel");
+    render(<StepFlow available={new Set(["get_current_datetime", "write_file"])} steps={[
+      step({ step_type: "fixed", tool_name: "get_current_datetime", tool_args: {} }),
+      step({ step_type: "tool", tool_name: "police_crime_crimecategories" }),
+      step({ step_type: "fixed", tool_name: "write_file", tool_args: { path: "/b/x.md", content: "{{step2}}" } }),
+      step({ instruction: "  " }),
+    ]} />);
+    const boxes = within(screen.getByRole("list", { name: "How this job runs" })).getAllByRole("listitem");
+    expect(boxes[1]).toHaveTextContent("police_crime_crimecategories (not available to this job)");
+    expect(boxes[0]).not.toHaveTextContent("not available");
+    expect(boxes[2]).not.toHaveTextContent("not available");
+    expect(boxes[3]).toHaveTextContent("(no instruction yet)");
   });
 
   it("shows a job without fixed steps as one model run", async () => {
