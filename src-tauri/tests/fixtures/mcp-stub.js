@@ -38,6 +38,10 @@ function handle(msg) {
       { name: "show_ui", description: "Show a UI", inputSchema: { type: "object" }, _meta: { ui: { resourceUri: "ui://stub/app" } } },
       { name: "whoami", description: "This process's id (tells a restarted server from the same one)", inputSchema: { type: "object" } },
       { name: "quit", description: "Exits the process (a server that died)", inputSchema: { type: "object" } },
+      // Like FilmCraft's command_list: the schema doesn't forbid other arguments, but the server
+      // refuses them with JSON-RPC -32602.
+      { name: "strict_list", description: "Lists things; refuses unknown arguments",
+        inputSchema: { type: "object", properties: { filter: { type: ["string", "null"] }, enabled_only: { type: ["boolean", "null"] } } } },
     ] }});
   }
   if (method === "tools/call") {
@@ -55,6 +59,12 @@ function handle(msg) {
       return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: String(process.pid) }] } });
     }
     if (name === "quit") process.exit(0);
+    if (name === "strict_list") {
+      const extra = Object.keys((params && params.arguments) || {}).find(k => k !== "filter" && k !== "enabled_only");
+      if (extra) return send({ jsonrpc: "2.0", id, error: { code: -32602,
+        message: `unknown argument "${extra}" for strict_list; expected: enabled_only, filter` } });
+      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "a, b" }] } });
+    }
     if (name === "fail") {
       return send({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "disk full" }] } });
     }

@@ -268,6 +268,23 @@ fn call_failure(server: &str, e: &str) -> Option<(&'static str, String)> {
     })
 }
 
+/// The server refused the call's arguments (JSON-RPC -32602, invalid params): nothing ran.
+/// FilmCraft's `command_list` refused `"compact"` this way, and calling that "the tool failed"
+/// left the model to guess. It is reported as bad arguments, with the server's reason and the
+/// arguments the tool's schema lists, so the next call can be put right.
+fn arguments_refused(server: &str, tool: &str, e: &str, schema: &Value) -> Option<(&'static str, String)> {
+    let err: Value = serde_json::from_str(e.strip_prefix("MCP error: ")?).ok()?;
+    if err["code"].as_i64() != Some(-32602) { return None; }
+    let reason = err["message"].as_str().unwrap_or("invalid arguments");
+    let mut text = format!("the MCP server '{server}' refused the arguments for {tool}, so nothing was run: {reason}.");
+    if let Some(props) = schema["properties"].as_object() {
+        let names: Vec<&str> = props.keys().map(String::as_str).collect();
+        if !names.is_empty() { text.push_str(&format!(" {tool} takes: {}.", names.join(", "))); }
+    }
+    text.push_str(" Fix exactly what it names and call it again.");
+    Some(("bad_arguments", text))
+}
+
 // ── Transports ────────────────────────────────────────────────────────────────
 
 /// Replies a stdio server still owes, by request id. The background reader hands each reply to
@@ -753,7 +770,8 @@ impl MCPConnection {
         let resp = match result {
             Ok(r) => r,
             Err(e) => {
-                let (failure_kind, text) = match call_failure(&self.config.name, &e) {
+                let (failure_kind, text) = match call_failure(&self.config.name, &e)
+                    .or_else(|| arguments_refused(&self.config.name, tool_name, &e, &input_schema)) {
                     Some((kind, text)) => (Some(kind), text),
                     None => (None, format!("MCP tool error: {e}")),
                 };

@@ -5373,6 +5373,38 @@ mod tests {
         assert!(out.starts_with("Refused:"), "{out}");
     }
 
+    /// FilmCraft refused `"compact"` with JSON-RPC -32602 (invalid params), and LexiChat called it
+    /// "the tool failed". It is the arguments that were wrong and nothing ran: say so, with what
+    /// the tool takes, so the model fixes the call instead of giving up or working around it.
+    #[tokio::test]
+    async fn a_server_refusing_the_arguments_is_reported_as_bad_arguments() {
+        use crate::test_rig;
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not available — skipping"); return;
+        }
+        let _data = test_rig::TempDataDir::new();
+        let app = test_rig::mock_app_with_state();
+        let mcp = tokio::sync::Mutex::new(HashMap::from([("film".to_string(), stub_server("Film").await)]));
+        let grants = crate::policy::Asker::Job(crate::policy::JobGrants { changes: true, ..Default::default() });
+        let call = |args: serde_json::Value| {
+            let (mcp, app, grants) = (&mcp, &app, grants.clone());
+            async move {
+                dispatch_tool("film_strict_list", &args, &[], &[], mcp, &[], &[], 10, false, false, grants,
+                    &crate::run::RunContext::with_messages(vec![]), app.handle()).await
+            }
+        };
+        let out = call(serde_json::json!({ "compact": true })).await;
+        assert_eq!(classify_tool_result("film_strict_list", &out).error_kind, Some("bad_arguments"), "{out}");
+        assert!(out.contains("nothing was run"), "{out}");
+        assert!(out.contains(r#"unknown argument "compact""#), "the server's own reason: {out}");
+        assert!(out.contains("filter") && out.contains("enabled_only"), "what it takes: {out}");
+        assert!(!out.contains("reported that the tool failed"), "{out}");
+        assert_eq!(call(serde_json::json!({ "filter": "x" })).await, "a, b");
+        // Another error from the server (-32601, a tool it doesn't know) is still its failure.
+        let other = mcp.lock().await.get("film").unwrap().call_tool_rich("film_no_such_tool", &serde_json::json!({})).await;
+        assert!(other.is_error && other.failure_kind.is_none(), "{:?}", other.failure_kind);
+    }
+
     #[tokio::test]
     async fn one_stuck_mcp_server_does_not_delay_a_call_to_another() {
         use crate::test_rig;
