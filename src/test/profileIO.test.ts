@@ -90,6 +90,14 @@ describe("mergeImport", () => {
     expect(job.full_disk_access).toBe(false);
   });
 
+  it("an imported profile never brings 'Run MCP tools without asking'", () => {
+    const env = buildExportEnvelope(profile(), settings().toolRegistry);
+    const bundle = parseImport(env)!;
+    (bundle.profile as any).mcpWithoutAsking = true;
+    const imported = mergeImport(bundle, settings(), "new-id").settings.profiles.at(-1)!;
+    expect(imported.mcpWithoutAsking).toBeUndefined();
+  });
+
   it("a profile without its own folder list inherits the global folders and switch", () => {
     const s = settings({ allowedDirs: ["/Users/dio/Documents"], fullDiskAccess: true });
     const own = profile({ allowedDirs: undefined });

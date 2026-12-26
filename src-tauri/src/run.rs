@@ -93,6 +93,9 @@ pub struct RunContext {
     pub stopgap: Mutex<Option<crate::compaction::Summary>>,
     /// The run's record on disk (harness item 20); off unless the caller turns it on.
     pub journal: crate::journal::Journal,
+    /// The chat's profile runs its MCP tools without asking ("Run MCP tools without asking").
+    /// Chats only: a job's MCP calls still need its grants.
+    pub mcp_without_asking: AtomicBool,
 }
 
 impl RunContext {
@@ -112,6 +115,7 @@ impl RunContext {
             task: Default::default(),
             stopgap: Mutex::new(None),
             journal: Default::default(),
+            mcp_without_asking: AtomicBool::new(false),
         })
     }
 

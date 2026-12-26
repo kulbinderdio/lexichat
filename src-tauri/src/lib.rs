@@ -753,6 +753,10 @@ pub struct SendMessageArgs {
     /// (code-mode). Off unless the profile opts in.
     #[serde(default)]
     pub allow_code_tools: bool,
+    /// The profile's "Run MCP tools without asking". Off unless the profile opts in; an imported
+    /// profile never brings it.
+    #[serde(default)]
+    pub mcp_without_asking: bool,
     /// Capture verbatim context in the debug panel, not just its size. Off unless the user asks.
     #[serde(default)]
     pub debug_full_context: bool,
@@ -885,6 +889,7 @@ async fn chat_turn<R: tauri::Runtime>(
     // Code-mode: record whether this run's profile lets code call tools, and which built-ins are
     // callable from code (enabled built-ins minus run_python, to prevent code re-entering itself).
     *state.debug_full_context.lock().unwrap() = args.debug_full_context;
+    run.mcp_without_asking.store(args.mcp_without_asking, std::sync::atomic::Ordering::SeqCst);
     {
         let mut code = run.code.lock().unwrap();
         code.allowed = args.allow_code_tools;

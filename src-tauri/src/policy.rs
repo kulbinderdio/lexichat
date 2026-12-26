@@ -138,6 +138,9 @@ pub struct ApprovalRequest {
     /// For a web fetch asked because of the caution: the site, so the prompt can offer "Allow this
     /// site for this run".
     pub host: Option<String>,
+    /// "Allow for this session" covers every call to this tool, not only this exact one: set on
+    /// MCP prompts, so the prompt can say so.
+    pub whole_tool: bool,
     /// Identifies this exact action for "allow for this session": the tool, what it acts on
     /// (resolved path, URL, server address) and its exact arguments. Never sent to the webview.
     #[serde(skip)]
@@ -249,7 +252,7 @@ fn is_read_method(m: &str) -> bool {
 fn ask(name: &str, args: &Value, title: &str, details: Vec<Detail>, code: Option<String>) -> Decision {
     let target = details.iter().map(|d| format!("{}={}", d.label, d.value)).collect::<Vec<_>>().join("\u{1}");
     let key = format!("{name}\u{0}{target}\u{0}{}", canonical(args));
-    Decision::Ask(ApprovalRequest { id: 0, title: title.into(), tool: name.into(), details, code, host: None, key })
+    Decision::Ask(ApprovalRequest { id: 0, title: title.into(), tool: name.into(), details, code, host: None, whole_tool: false, key })
 }
 
 /// Arguments as JSON with object keys sorted, so the same action always has the same key.

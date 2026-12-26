@@ -203,3 +203,22 @@ test("create a job with a fixed step, save it, and reopen it with arguments inta
   const box = page.getByRole("textbox", { name: "Arguments for step 1 (JSON)" });
   expect(JSON.parse(await box.inputValue())).toEqual(args);
 });
+
+// On an MCP prompt "Allow for this session" covers the whole tool, and the button says so: a
+// design app's tool gets new arguments for every edit, so the exact-call answer asked every time.
+test("an MCP prompt offers to allow the whole tool for the session", async ({ page }) => {
+  await page.goto("/");
+  await page.getByPlaceholder("Message…").waitFor();
+  await page.evaluate(() =>
+    (window as any).__mockEmit("agent-permission-request", {
+      id: 31, title: "Run a tool on cadcraft?", tool: "cadcraft_execute", whole_tool: true,
+      details: [{ label: "Tool", value: "execute" }],
+    })
+  );
+  const dialog = page.getByRole("dialog", { name: "Approve action" });
+  await expect(dialog.getByRole("button", { name: "Allow for this session" })).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Allow this tool for this session" }).click();
+  const calls = await page.evaluate(() => (window as any).__mockCalls as { cmd: string; args: any }[]);
+  expect(calls.filter(c => c.cmd === "respond_permission").map(c => c.args))
+    .toEqual([{ args: { id: 31, answer: "session" } }]);
+});

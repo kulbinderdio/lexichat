@@ -225,6 +225,8 @@ export function mergeImport(bundle: ImportBundle, settings: AppSettings, newProf
     maxTools:                 bundle.profile.maxTools                 ?? settings.maxTools,
   };
   delete (profile as { fullDiskAccess?: unknown }).fullDiskAccess;
+  // Like full disk access: only the user switches it on, never a profile someone sent them.
+  delete (profile as { mcpWithoutAsking?: unknown }).mcpWithoutAsking;
 
   const warnings: string[] = [];
   const needCreds = [

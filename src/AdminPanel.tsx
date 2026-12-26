@@ -143,6 +143,9 @@ export interface Profile {
   // Allow code (run_python) to call registered tools via call_tool() / list_tools() (code-mode).
   // Off unless opted in — it lets sandboxed Python invoke any tool this profile enables.
   allowCodeTools?: boolean;
+  // Run this profile's MCP tools without an approval prompt, even ones their server calls
+  // destructive. Off by default; never set by importing a profile.
+  mcpWithoutAsking?: boolean;
   // "Verify before done": after a tool-using turn reaches its answer, run one grounded pass that
   // re-reads the state it claims to have changed and confirms or corrects the claim. Off by default;
   // guards against declaring success while having failed (or having done only part of a list).
@@ -1388,6 +1391,27 @@ function ProfilesTab({ settings, onChange }: { settings: AppSettings; onChange: 
                 aggregate across APIs/MCP in one code block. Off by default: it lets code invoke any
                 tool this profile enables. Requires the run_python master switch.
               </div>
+            </div>
+
+            <div className="field" style={{ marginBottom: 12 }}>
+              <label className="admin-checkbox-label" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                <input type="checkbox" className="admin-checkbox"
+                  checked={d.mcpWithoutAsking === true}
+                  onChange={e => setDraft({ ...d, mcpWithoutAsking: e.target.checked })} />
+                <span>🔌 Run MCP tools without asking</span>
+              </label>
+              <div style={{ fontSize: 11, color: "var(--text-tertiary)", marginTop: 4 }}>
+                In chats with this profile, its MCP servers' tools run with no approval prompt, even
+                ones a server marks as destructive. Other tools (file changes, Python, APIs) still ask,
+                and scheduled jobs still need their own permissions. Only for servers you trust
+                completely, such as apps in a sandboxed container: it covers every MCP server this
+                profile uses, including ones you add later. Importing a profile never switches it on.
+              </div>
+              {d.mcpWithoutAsking === true && (
+                <div role="alert" style={{ fontSize: 11, color: "#b45309", marginTop: 4 }}>
+                  On: the model can change or delete things through these servers without asking you.
+                </div>
+              )}
             </div>
 
             <div className="field" style={{ marginBottom: 12 }}>

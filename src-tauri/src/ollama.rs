@@ -3611,6 +3611,8 @@ async fn seek_approval<R: tauri::Runtime>(
     mcp_connections: &tokio::sync::Mutex<HashMap<String, MCPConnection>>,
     allow_list: &[String],
     asker: crate::policy::Asker,
+    // The chat's profile runs its MCP tools without asking.
+    mcp_without_asking: bool,
     app: &AppHandle<R>,
 ) -> Result<&'static str, String> {
     use crate::policy::{decide_with, reads_untrusted, Asker, Caution, Decision, ToolFacts};
@@ -3658,6 +3660,13 @@ async fn seek_approval<R: tauri::Runtime>(
         st.chat_tainted.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let Decision::Ask(mut request) = decision else { return Ok("no approval needed") };
+    let is_mcp = matches!(facts, ToolFacts::Mcp { .. });
+    // The profile's "Run MCP tools without asking": the user's standing answer for MCP tools in
+    // this profile (for design apps in sandboxed containers, where a prompt came for every edit).
+    // A chat only; a job is refused below unless granted, and other tools still ask.
+    if is_mcp && mcp_without_asking && matches!(asker, Asker::User) {
+        return Ok("this profile runs MCP tools without asking");
+    }
 
     match asker {
         // Jobs never prompt — nobody is there, so a wait could only end in a refusal. They carry
@@ -3683,6 +3692,14 @@ async fn seek_approval<R: tauri::Runtime>(
     // The "Run every Python script without asking" setting.
     if name == "run_python" && *state.code_exec_unlocked.lock().unwrap() { return Ok("scripts run without asking"); }
     if state.session_approvals.lock().unwrap().contains(&request.key) { return Ok("allowed earlier this session"); }
+    // On an MCP prompt "Allow for this session" covers the tool: an app's tool is called with new
+    // arguments every time (each line, circle, keyframe), so the exact-call answer asked again for
+    // every edit.
+    let tool_key = is_mcp.then(|| format!("mcp-tool\u{0}{name}"));
+    if let Some(k) = &tool_key {
+        if state.session_approvals.lock().unwrap().contains(k) { return Ok("this tool was allowed for the session"); }
+    }
+    request.whole_tool = tool_key.is_some();
 
     let id = state.approval_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     request.id = id;
@@ -3714,7 +3731,7 @@ async fn seek_approval<R: tauri::Runtime>(
     match answer {
         Some(crate::ApprovalAnswer::Once) => Ok("the user allowed it once"),
         Some(crate::ApprovalAnswer::Session) => {
-            state.session_approvals.lock().unwrap().insert(key);
+            state.session_approvals.lock().unwrap().insert(tool_key.unwrap_or(key));
             Ok("the user allowed it for the session")
         }
         Some(crate::ApprovalAnswer::Host) => {
@@ -3756,7 +3773,8 @@ async fn dispatch_tool<R: tauri::Runtime>(
     // Approval first, for every tool and every caller — the agent loop and code mode's
     // call_tool both arrive here, so a delete from inside an approved script still asks.
     let verdict = seek_approval(name, args, openapi_specs, sparql_endpoints, mcp_connections,
-        &crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false), asker.clone(), app).await;
+        &crate::tools::file_tool_allow_list(allowed_dirs, sandbox_paths, false), asker.clone(),
+        run.mcp_without_asking.load(std::sync::atomic::Ordering::SeqCst), app).await;
     run.journal.note(crate::journal::Event::Policy { name: name.into(), allowed: verdict.is_ok(),
         decision: match &verdict { Ok(why) => why.to_string(), Err(refusal) => refusal.clone() } });
     if let Err(refusal) = verdict { return refusal; }
@@ -5266,6 +5284,93 @@ mod tests {
             args: vec![], env: HashMap::new(), enabled: true, auth: Default::default(),
             enable_apps: false, trusted: true, call_timeout_secs: None,
         }).await.expect("stub connects")
+    }
+
+    /// From a chat, with a stand-in user answering every prompt with `answer`: `stub_echo` called on
+    /// an untrusted stub once per text, then `delete_file` on `doomed`. Returns the prompts shown
+    /// and each echo's result.
+    async fn mcp_calls_from_chat(texts: &[&str], doomed: &std::path::Path, without_asking: bool,
+        answer: crate::ApprovalAnswer) -> (Vec<crate::policy::ApprovalRequest>, Vec<String>) {
+        use crate::test_rig;
+        use tauri::Manager;
+        let app = test_rig::mock_app_with_state();
+        let state = app.state::<crate::AppState>();
+        let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
+        let conn = MCPConnection::connect(crate::mcp::MCPServerConfig {
+            id: "stub".into(), name: "Stub".into(), command: format!("node {stub}"), args: vec![], env: HashMap::new(),
+            enabled: true, auth: Default::default(), enable_apps: false, trusted: false, call_timeout_secs: None,
+        }).await.expect("stub connects");
+        let mcp = tokio::sync::Mutex::new(HashMap::from([("stub".to_string(), conn)]));
+        let run = crate::run::RunContext::with_messages(vec![]);
+        run.mcp_without_asking.store(without_asking, std::sync::atomic::Ordering::SeqCst);
+        let dir = vec![doomed.parent().unwrap().to_string_lossy().to_string()];
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let calls = async {
+            let mut out = Vec::new();
+            for t in texts {
+                out.push(dispatch_tool("stub_echo", &serde_json::json!({ "text": t }), &[], &[], &mcp, &dir, &[], 10,
+                    false, false, crate::policy::Asker::User, &run, app.handle()).await);
+            }
+            dispatch_tool("delete_file", &serde_json::json!({ "path": doomed.to_string_lossy() }), &[], &[], &mcp, &dir, &[], 10,
+                false, false, crate::policy::Asker::User, &run, app.handle()).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            out
+        };
+        let (out, seen) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(calls, test_rig::stand_in_user(&state, answer, "", &done))
+        }).await.expect("must not hang waiting for an answer");
+        (seen, out)
+    }
+
+    /// "Allow for this session" covered one call with exactly those arguments, so a design app
+    /// asked again for every line, circle and keyframe. On an MCP prompt it now covers the tool.
+    #[tokio::test]
+    async fn allowing_an_mcp_tool_for_the_session_covers_its_later_calls() {
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not available — skipping"); return;
+        }
+        let data = crate::test_rig::TempDataDir::new();
+        let doomed = data.path().join("keep.txt");
+        std::fs::write(&doomed, "x").unwrap();
+        let (seen, out) = mcp_calls_from_chat(&["one", "two", "three"], &doomed, false, crate::ApprovalAnswer::Session).await;
+        assert_eq!(out, ["one", "two", "three"]);
+        let mcp: Vec<_> = seen.iter().filter(|r| r.tool == "stub_echo").collect();
+        assert_eq!(mcp.len(), 1, "asked once for the tool, not once per call");
+        assert!(mcp[0].whole_tool, "and the prompt says the answer covers the whole tool");
+        let other = seen.iter().find(|r| r.tool == "delete_file").expect("the delete still asks");
+        assert!(!other.whole_tool, "other tools keep the exact-call answer");
+    }
+
+    /// A profile can run its MCP tools without asking (for design apps in sandboxed containers).
+    /// Only MCP tools: a file delete still asks, and a job still needs its grants.
+    #[tokio::test]
+    async fn a_profile_can_run_its_mcp_tools_without_asking_and_nothing_else() {
+        if std::process::Command::new("node").arg("--version").output().is_err() {
+            eprintln!("node not available — skipping"); return;
+        }
+        let data = crate::test_rig::TempDataDir::new();
+        let doomed = data.path().join("keep.txt");
+        std::fs::write(&doomed, "x").unwrap();
+        let (seen, out) = mcp_calls_from_chat(&["one", "two"], &doomed, true, crate::ApprovalAnswer::Deny).await;
+        assert_eq!(out, ["one", "two"], "the MCP calls ran");
+        assert!(seen.iter().all(|r| r.tool != "stub_echo"), "without a prompt: {:?}", seen.iter().map(|r| &r.tool).collect::<Vec<_>>());
+        assert!(seen.iter().any(|r| r.tool == "delete_file"), "a file delete still asks");
+        assert!(doomed.exists(), "and declining it kept the file");
+
+        // A job never prompts; the switch doesn't stand in for its grants.
+        use crate::test_rig;
+        let app = test_rig::mock_app_with_state();
+        let mcp = tokio::sync::Mutex::new(HashMap::from([("stub".to_string(), {
+            let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
+            MCPConnection::connect(crate::mcp::MCPServerConfig { id: "stub".into(), name: "Stub".into(),
+                command: format!("node {stub}"), args: vec![], env: HashMap::new(), enabled: true, auth: Default::default(),
+                enable_apps: false, trusted: false, call_timeout_secs: None }).await.unwrap()
+        })]));
+        let run = crate::run::RunContext::with_messages(vec![]);
+        run.mcp_without_asking.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out = dispatch_tool("stub_echo", &serde_json::json!({ "text": "hi" }), &[], &[], &mcp, &[], &[], 10, false, false,
+            crate::policy::Asker::Job(Default::default()), &run, app.handle()).await;
+        assert!(out.starts_with("Refused:"), "{out}");
     }
 
     #[tokio::test]

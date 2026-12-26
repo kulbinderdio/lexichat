@@ -38,6 +38,8 @@ interface ApprovalRequest {
   code?: string | null;
   /** Set for a web fetch asked because the chat read untrusted text: offers "this site for this run". */
   host?: string | null;
+  /** An MCP prompt: "Allow for this session" covers every call to the tool. */
+  whole_tool?: boolean;
 }
 
 interface ToolCall { name: string; args: string; startedAt?: number; durationMs?: number;
@@ -3223,6 +3225,7 @@ export default function App() {
           web_tool_cap: activeProfile?.webToolCap ?? null,
           model_limits: modelLimits ?? null,
           allow_code_tools: forceAllowCodeToolsRef.current || (activeProfile?.allowCodeTools ?? false),
+          mcp_without_asking: activeProfile?.mcpWithoutAsking === true,
           debug_full_context: settings.debugFullContext === true,
           verify_before_done: activeProfile?.verifyBeforeDone === true,
         }
@@ -3869,6 +3872,9 @@ export default function App() {
               {permissionRequest.host ? (
                 <button className="btn" title="Let the assistant open pages on this site without asking, for the rest of this reply"
                   onClick={() => answerPermission(permissionRequest.id, "host")}>Allow {permissionRequest.host} for this run</button>
+              ) : permissionRequest.whole_tool ? (
+                <button className="btn" title={`Run ${permissionRequest.tool} without asking, whatever it is given, until LexiChat quits`}
+                  onClick={() => answerPermission(permissionRequest.id, "session")}>Allow this tool for this session</button>
               ) : (
                 <button className="btn" title="Allow exactly this action again, without asking, until LexiChat quits"
                   onClick={() => answerPermission(permissionRequest.id, "session")}>Allow for this session</button>
