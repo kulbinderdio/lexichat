@@ -804,7 +804,7 @@ pub fn classify_tool_result(name: &str, text: &str) -> ToolOutcome {
     if let Some(rest) = first.strip_prefix("Error (") {
         let kind = rest.split(')').next().unwrap_or("");
         for k in ["tool_error", "refused", "unanswered", "cancelled", "network", "http_error", "blocked",
-                  "needs_javascript", "unknown_tool", "bad_arguments"] {
+                  "needs_javascript", "unknown_tool", "bad_arguments", "not_connected"] {
             if kind == k { return fail(k); }
         }
     }
@@ -4088,7 +4088,16 @@ async fn dispatch_tool<R: tauri::Runtime>(
         }
     }
 
-    crate::tools::registry::unknown_tool(name)
+    mcp_not_connected(name)
+}
+
+/// What a call is answered with when no connected MCP server offers `name`. The run was given
+/// the tool (the guards refuse names it wasn't), so its server is restarting or has stopped: saying
+/// "there is no tool with that name" made the model conclude the tool had been taken away.
+fn mcp_not_connected(name: &str) -> String {
+    format!("Error (not_connected): `{name}` comes from an MCP server that is not connected right now: \
+        it may be restarting after a settings change, or it stopped. Wait a moment and call it once \
+        more; if it fails again, tell the user which server isn't working.")
 }
 
 /// Handle a `run_python` call: enforce the per-session execution permission, then run the code in
@@ -5120,6 +5129,17 @@ mod tests {
         let result = conv.iter().find(|m| m.role == "tool").and_then(|m| m.content.clone()).unwrap_or_default();
         assert!(result.starts_with("Error") && result.contains("not valid JSON"), "{result}");
         // `api` verifies on drop that /stock was never requested.
+    }
+
+    /// A tool the run was given whose MCP server wasn't connected at that moment (restarting after a
+    /// settings change, or stopped) was answered "Unknown tool… There is no tool with that name",
+    /// and the model decided the tool had been taken away. It now says what happened.
+    #[test]
+    fn a_tool_whose_server_is_not_connected_says_so() {
+        let m = mcp_not_connected("cadcraft_list_commands");
+        assert!(m.contains("cadcraft_list_commands") && m.contains("not connected"), "{m}");
+        assert!(!m.contains("no tool with that name"), "the tool exists: {m}");
+        assert_eq!(classify_tool_result("cadcraft_list_commands", &m).error_kind, Some("not_connected"));
     }
 
     #[test]

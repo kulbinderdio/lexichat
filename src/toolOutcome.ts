@@ -11,6 +11,7 @@ const LABELS: Record<string, string> = {
   needs_javascript: "Failed — page needs JavaScript",
   unknown_tool: "Failed — unknown tool",
   bad_arguments: "Not run — unreadable arguments",
+  not_connected: "Not run — server not connected",
 };
 
 export function describeToolFailure(kind: string | null | undefined): string {

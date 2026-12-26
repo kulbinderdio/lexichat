@@ -30,11 +30,12 @@ describe("Failed tool calls", () => {
 
   it("names every kind of failure in plain words", () => {
     for (const k of ["tool_error", "refused", "unanswered", "cancelled", "network", "http_error", "blocked",
-                     "needs_javascript", "unknown_tool", "bad_arguments"]) {
+                     "needs_javascript", "unknown_tool", "bad_arguments", "not_connected"]) {
       expect(describeToolFailure(k)).not.toMatch(/_/);
     }
     expect(describeToolFailure(undefined)).toBe("Failed");
      expect(describeToolFailure("unanswered")).toBe("Not run — no answer");
     expect(describeToolFailure("blocked")).toBe("Failed — blocked by the site");
+    expect(describeToolFailure("not_connected")).toBe("Not run — server not connected");
   });
 });

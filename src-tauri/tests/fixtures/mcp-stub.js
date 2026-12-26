@@ -36,6 +36,8 @@ function handle(msg) {
       { name: "fail", description: "Always fails (for error tests)", inputSchema: { type: "object" } },
       { name: "hang", description: "Never replies (for timeout tests)", inputSchema: { type: "object" } },
       { name: "show_ui", description: "Show a UI", inputSchema: { type: "object" }, _meta: { ui: { resourceUri: "ui://stub/app" } } },
+      { name: "whoami", description: "This process's id (tells a restarted server from the same one)", inputSchema: { type: "object" } },
+      { name: "quit", description: "Exits the process (a server that died)", inputSchema: { type: "object" } },
     ] }});
   }
   if (method === "tools/call") {
@@ -49,6 +51,10 @@ function handle(msg) {
       return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(seen) }] } });
     }
     if (name === "hang") return; // never answers: a stuck tool
+    if (name === "whoami") {
+      return send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: String(process.pid) }] } });
+    }
+    if (name === "quit") process.exit(0);
     if (name === "fail") {
       return send({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: "disk full" }] } });
     }

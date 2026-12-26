@@ -2355,6 +2355,19 @@ pub struct SyncMCPInput {
     pub enable_apps: bool,
     #[serde(default)]
     pub trusted: bool,
+    /// The reply time limit from the MCP tab. Missing here, every sync (startup included) put the
+    /// server back on the default.
+    #[serde(default)]
+    pub call_timeout_secs: Option<u64>,
+}
+
+/// How the MCP tab sees one server connected now.
+fn mcp_server_info(srv: &SyncMCPInput, conn: &MCPConnection) -> MCPServerInfo {
+    let tools: Vec<MCPToolInfo> = conn.tools.iter()
+        .map(|t| MCPToolInfo { name: t.name.clone(), description: t.description.clone(), has_ui: t.ui_resource_uri.is_some() })
+        .collect();
+    MCPServerInfo { id: srv.id.clone(), name: srv.name.clone(), command: srv.command.clone(), args: srv.args.clone(),
+        connected: true, tool_count: tools.len(), tools, error: None, enable_apps: srv.enable_apps }
 }
 
 #[tauri::command]
@@ -2362,21 +2375,38 @@ async fn set_mcp_servers(
     servers: Vec<SyncMCPInput>,
     state: State<'_, AppState>,
 ) -> Result<Vec<MCPServerInfo>, String> {
-    // Drop all existing connections and configs
-    state.mcp_connections.lock().await.clear();
+    // The app calls this on every settings save, not only when MCP servers change. It used to drop
+    // every connection and start every server again: a tool called meanwhile was "Unknown tool",
+    // and a server run with `docker run --rm` lost its work (a half-made drawing). Now a server
+    // still running with the same settings is kept; changed, dead and new ones (re)connect, and
+    // removed ones are dropped, which stops them.
+    let wanted: std::collections::HashSet<&str> = servers.iter().map(|s| s.id.as_str()).collect();
+    state.mcp_connections.lock().await.retain(|id, _| wanted.contains(id.as_str()));
     state.mcp_servers.lock().unwrap().clear();
     state.mcp_need_key.lock().unwrap().clear();
 
     let mut results = Vec::new();
     for srv in servers {
-        let config = MCPServerConfig { call_timeout_secs: None,
+        let config = MCPServerConfig { call_timeout_secs: srv.call_timeout_secs,
             id: srv.id.clone(), name: srv.name.clone(),
             command: srv.command.clone(), args: srv.args.clone(),
-            env: srv.env.clone(), enabled: true, auth: srv.auth,
+            env: srv.env.clone(), enabled: true, auth: srv.auth.clone(),
             enable_apps: srv.enable_apps,
             trusted: srv.trusted,
         };
         state.mcp_servers.lock().unwrap().push(config.clone());
+        {
+            let mut conns = state.mcp_connections.lock().await;
+            if let Some(conn) = conns.get_mut(&srv.id) {
+                if conn.is_alive() && !conn.needs_restart_for(&config) {
+                    // Trust, interactive apps and the reply time limit apply to the running server.
+                    conn.config = config;
+                    results.push(mcp_server_info(&srv, conn));
+                    continue;
+                }
+            }
+            conns.remove(&srv.id); // changed or dead: start it again below
+        }
         // Every server connects here, whatever the profile, so nobody is asked for a key now:
         // a server that needs one waits until a chat uses it.
         let needs_key = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2387,13 +2417,8 @@ async fn set_mcp_servers(
         } else { e });
         match connected {
             Ok(conn) => {
-                let tools: Vec<MCPToolInfo> = conn.tools.iter()
-                    .map(|t| MCPToolInfo { name: t.name.clone(), description: t.description.clone(), has_ui: t.ui_resource_uri.is_some() })
-                    .collect();
-                let tool_count = tools.len();
+                results.push(mcp_server_info(&srv, &conn));
                 state.mcp_connections.lock().await.insert(srv.id.clone(), conn);
-                results.push(MCPServerInfo { id: srv.id, name: srv.name, command: srv.command,
-                    args: srv.args, connected: true, tool_count, tools, error: None, enable_apps: srv.enable_apps });
             }
             Err(e) => {
                 results.push(MCPServerInfo { id: srv.id, name: srv.name, command: srv.command,
@@ -3520,6 +3545,92 @@ mod tests {
         assert_eq!(while_waiting, 1, "the prompt is counted while it waits");
         assert_eq!(crate::attention::waiting(app.handle()), 0, "and not once it is answered");
         assert_eq!(crate::attention::take_notified(), ["Move this file to the bin?"]);
+    }
+
+    /// The stub server the MCP sync tests save, as the app sends it.
+    fn stub_input(extra: serde_json::Value) -> super::SyncMCPInput {
+        let stub = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mcp-stub.js");
+        let mut v = serde_json::json!({ "id": "stub", "name": "Stub", "command": format!("node {stub}"), "args": [], "env": {} });
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// The process id of the stub server connected now, or None when it isn't connected.
+    async fn stub_pid(app: &tauri::App<tauri::test::MockRuntime>) -> Option<String> {
+        use tauri::Manager;
+        let conn = app.state::<super::AppState>().mcp_connections.lock().await.get("stub").cloned()?;
+        Some(conn.call_tool_rich("stub_whoami", &serde_json::json!({})).await.text)
+    }
+
+    fn have_node() -> bool { std::process::Command::new("node").arg("--version").output().is_ok() }
+
+    /// Saving any setting synced every MCP server: each was dropped and started again. A tool
+    /// called during the restart was "Unknown tool", and a server run with `docker run --rm` lost
+    /// all its work (a half-made drawing). An unchanged server now stays as it is; settings that
+    /// don't touch its process (trust, apps, reply time limit) change in place.
+    #[tokio::test]
+    async fn saving_settings_keeps_an_unchanged_mcp_server_running() {
+        use tauri::Manager;
+        if !have_node() { eprintln!("node not available — skipping"); return; }
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+
+        super::set_mcp_servers(vec![stub_input(serde_json::json!({}))], app.state()).await.unwrap();
+        let first = stub_pid(&app).await.expect("connected");
+
+        super::set_mcp_servers(vec![stub_input(serde_json::json!({}))], app.state()).await.unwrap();
+        assert_eq!(stub_pid(&app).await.as_deref(), Some(first.as_str()), "the same settings again: same process");
+
+        let changed = stub_input(serde_json::json!({ "trusted": true, "enable_apps": true, "call_timeout_secs": 300 }));
+        let infos = super::set_mcp_servers(vec![changed], app.state()).await.unwrap();
+        assert!(infos[0].connected && infos[0].tool_count > 0, "reported as connected, with its tools: {:?}", infos[0].error);
+        assert_eq!(stub_pid(&app).await.as_deref(), Some(first.as_str()), "trust, apps and time limit don't restart it");
+        let state = app.state::<super::AppState>();
+        let conn = state.mcp_connections.lock().await.get("stub").cloned().unwrap();
+        assert!(conn.config.trusted && conn.config.enable_apps, "but they do apply to the running server");
+        assert_eq!(conn.config.call_timeout_secs, Some(300));
+    }
+
+    /// A server whose command, arguments, environment, sign-in or name changed starts again (its
+    /// name is in its tools' names); one no longer saved is stopped; one whose process died is
+    /// started again rather than kept.
+    #[tokio::test]
+    async fn saving_settings_restarts_only_changed_or_dead_mcp_servers() {
+        use tauri::Manager;
+        if !have_node() { eprintln!("node not available — skipping"); return; }
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+
+        super::set_mcp_servers(vec![stub_input(serde_json::json!({}))], app.state()).await.unwrap();
+        let first = stub_pid(&app).await.expect("connected");
+
+        super::set_mcp_servers(vec![stub_input(serde_json::json!({ "env": { "A": "1" } }))], app.state()).await.unwrap();
+        let second = stub_pid(&app).await.expect("connected");
+        assert_ne!(first, second, "a changed environment restarts it");
+
+        let conn = app.state::<super::AppState>().mcp_connections.lock().await.get("stub").cloned().unwrap();
+        let _ = conn.call_tool_rich("stub_quit", &serde_json::json!({})).await;
+        drop(conn);
+        super::set_mcp_servers(vec![stub_input(serde_json::json!({ "env": { "A": "1" } }))], app.state()).await.unwrap();
+        let third = stub_pid(&app).await.expect("connected again");
+        assert_ne!(third, second, "a server that died is started again");
+
+        super::set_mcp_servers(vec![], app.state()).await.unwrap();
+        assert!(app.state::<super::AppState>().mcp_connections.lock().await.is_empty(), "a removed server is stopped");
+    }
+
+    /// The reply time limit set on the MCP tab was dropped by every sync, the one at startup
+    /// included, so a slow server was back on the default 120 s.
+    #[tokio::test]
+    async fn the_reply_time_limit_survives_a_sync() {
+        use tauri::Manager;
+        if !have_node() { eprintln!("node not available — skipping"); return; }
+        let _data = crate::test_rig::TempDataDir::new();
+        let app = crate::test_rig::mock_app_with_state();
+        super::set_mcp_servers(vec![stub_input(serde_json::json!({ "call_timeout_secs": 600 }))], app.state()).await.unwrap();
+        let state = app.state::<super::AppState>();
+        assert_eq!(state.mcp_servers.lock().unwrap()[0].call_timeout_secs, Some(600));
+        assert_eq!(state.mcp_connections.lock().await.get("stub").unwrap().config.call_timeout_secs, Some(600));
     }
 
     /// Every saved MCP server connects at startup, whatever the profile. One whose key the keychain

@@ -456,6 +456,27 @@ fn spawn_reader(
 }
 
 impl MCPConnection {
+    /// Whether the server can still be reached: false once a stdio server's process has ended.
+    /// (An HTTP server has no process here; each call finds out for itself.)
+    pub fn is_alive(&self) -> bool {
+        match &*self.transport {
+            Transport::Stdio { closed, .. } => closed.lock().unwrap().is_none(),
+            Transport::Http { .. } => true,
+        }
+    }
+
+    /// Whether `other` needs a new connection to take effect: a different program, arguments,
+    /// environment, sign-in or name (the name is in every tool's name). Trust, interactive apps
+    /// and the reply time limit only change how calls are handled, so they apply in place.
+    pub fn needs_restart_for(&self, other: &MCPServerConfig) -> bool {
+        let a = &self.config;
+        // Against the sign-in in use now: a refreshed OAuth token is saved by the app, and must
+        // not read as a change.
+        let same_auth = serde_json::to_value(self.current_auth()).ok() == serde_json::to_value(&other.auth).ok();
+        a.command != other.command || a.args != other.args || a.env != other.env
+            || a.name != other.name || !same_auth
+    }
+
     pub async fn connect(config: MCPServerConfig) -> Result<Self, String> {
         let transport = if is_url(&config.command) {
             Transport::Http {
