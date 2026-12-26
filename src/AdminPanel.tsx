@@ -43,6 +43,9 @@ export interface StoredMCPServer {
   enable_apps?: boolean;                    // allow this server's tools to render MCP-App UIs
   trusted?: boolean;                        // its tools run without asking unless marked destructive
   call_timeout_secs?: number | null;        // longest wait for one reply; unset = 120 s
+  // Grouping label for the MCP tab and the profile dialog, like an OpenAPI spec's. Blank =
+  // Uncategorised. Layout only: never sent to the backend.
+  category?: string;
 }
 
 export interface StoredOpenAPISpec {
@@ -834,6 +837,7 @@ function ProfilesTab({ settings, onChange }: { settings: AppSettings; onChange: 
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<Profile | null>(null);
   const [collapsedSpecCats, setCollapsedSpecCats] = useState<Set<string>>(new Set());
+  const [collapsedMcpCats, setCollapsedMcpCats] = useState<Set<string>>(new Set());
   // Skill catalogue — needed so an export can bundle the profile's custom (non-built-in) skills.
   const [allSkills, setAllSkills] = useState<SkillInfo[]>([]);
   useEffect(() => { invoke<SkillInfo[]>("get_skills").then(setAllSkills).catch(() => {}); }, []);
@@ -1281,16 +1285,38 @@ function ProfilesTab({ settings, onChange }: { settings: AppSettings; onChange: 
                   Select which MCP servers this profile can use.
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  {settings.toolRegistry.mcpServers.map(srv => (
-                    <label key={srv.id} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 12 }}>
-                      <input type="checkbox" className="admin-checkbox"
-                        checked={d.enabledMcpServerIds.includes(srv.id)}
-                        onChange={e => setDraft({ ...d, enabledMcpServerIds: e.target.checked
-                          ? [...d.enabledMcpServerIds, srv.id]
-                          : d.enabledMcpServerIds.filter(id => id !== srv.id) })} />
-                      <span>🔌 {srv.name}</span>
-                    </label>
-                  ))}
+                  {(() => {
+                    const groups = groupByCategory(settings.toolRegistry.mcpServers, s => s.category);
+                    const single = groups.length === 1;
+                    return groups.map(([cat, items]) => {
+                      const isCollapsed = !single && collapsedMcpCats.has(cat);
+                      return (
+                        <div key={cat} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          {!single && (
+                            <button type="button" onClick={() => setCollapsedMcpCats(prev => {
+                              const next = new Set(prev);
+                              next.has(cat) ? next.delete(cat) : next.add(cat);
+                              return next;
+                            })} style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", background: "none", border: "none", cursor: "pointer", padding: "4px 0", marginTop: 4, color: "var(--text-tertiary)", fontSize: 10, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>
+                              <span style={{ fontSize: 8, transform: isCollapsed ? "rotate(-90deg)" : "none", transition: "transform .12s" }}>▼</span>
+                              {cat}
+                              <span style={{ fontWeight: 400, opacity: 0.7 }}>({items.length})</span>
+                            </button>
+                          )}
+                          {!isCollapsed && items.map(srv => (
+                            <label key={srv.id} style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 12 }}>
+                              <input type="checkbox" className="admin-checkbox"
+                                checked={d.enabledMcpServerIds.includes(srv.id)}
+                                onChange={e => setDraft({ ...d, enabledMcpServerIds: e.target.checked
+                                  ? [...d.enabledMcpServerIds, srv.id]
+                                  : d.enabledMcpServerIds.filter(id => id !== srv.id) })} />
+                              <span>🔌 {srv.name}</span>
+                            </label>
+                          ))}
+                        </div>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
             )}
@@ -2773,12 +2799,18 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
   const [envStr, setEnvStr] = useState("");
   const [enableApps, setEnableApps] = useState(false);
   const [auth, setAuth] = useState<AuthConfig>(DEFAULT_AUTH);
+  const [category, setCategory] = useState("");
   const [editingId, setEditingId] = useState<string | null>(null);
   const addRef = useScrollToForm(showAdd, editingId);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [collapsedCats, setCollapsedCats] = useState<Set<string>>(new Set());
   const [reconnecting, setReconnecting] = useState<Set<string>>(new Set());
+  const categories = [...new Set(stored.map(s => (s.category ?? "").trim()).filter(Boolean))].sort();
+  // Headings only once some server has a category: until then it stays one plain list.
+  const groups: [string | null, StoredMCPServer[]][] = categories.length
+    ? groupByCategory(stored, s => s.category) : [[null, stored]];
 
   const isHttp = command.startsWith("http");
 
@@ -2788,7 +2820,7 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
 
   const closeForm = () => {
     setShowAdd(false); setEditingId(null); setError("");
-    setName(""); setCommand(""); setArgsStr(""); setEnvStr(""); setEnableApps(false); setAuth(DEFAULT_AUTH);
+    setName(""); setCommand(""); setArgsStr(""); setEnvStr(""); setEnableApps(false); setAuth(DEFAULT_AUTH); setCategory("");
   };
 
   // Open the form pre-filled with a server's config, to edit it (e.g. re-enter credentials
@@ -2801,6 +2833,7 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
     setEnvStr(Object.entries(srv.env ?? {}).map(([k, v]) => `${k}=${v}`).join("\n"));
     setEnableApps(srv.enable_apps ?? false);
     setAuth(srv.auth ?? DEFAULT_AUTH);
+    setCategory(srv.category ?? "");
     setError("");
     setShowAdd(true);
   };
@@ -2828,7 +2861,7 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
       // Editing preserves the per-tool enable map; adding starts fresh.
       const prevTools = editingId ? stored.find(s => s.id === editingId)?.enabledTools : undefined;
       const entry: StoredMCPServer = { id: info.id, name: name.trim(), command: command.trim(), args: cmdArgs, env, auth: effectiveAuth, enable_apps: enableApps, trusted, enabledTools: prevTools,
-        call_timeout_secs: prevSrv?.call_timeout_secs ?? null };
+        call_timeout_secs: prevSrv?.call_timeout_secs ?? null, category: category.trim() || undefined };
       if (editingId) {
         setServers(prev => prev.map(s => s.id === info.id ? info : s));
         onChange(stored.map(s => s.id === editingId ? entry : s));
@@ -2917,6 +2950,11 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
                   style={{ fontFamily: "monospace", fontSize: 11, resize: "vertical" }} />
               </div>
               {isHttp && <AuthConfigForm auth={auth} onChange={setAuth} />}
+              <div className="field"><label htmlFor="mcp-category">Category</label>
+                <input id="mcp-category" className="admin-input" list="mcp-category-list" value={category}
+                  onChange={e => setCategory(e.target.value)} placeholder="Optional, e.g. OSINT, Design (blank = Uncategorised)" />
+                <datalist id="mcp-category-list">{categories.map(c => <option key={c} value={c} />)}</datalist>
+              </div>
               <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
                 <input type="checkbox" checked={enableApps} onChange={e => setEnableApps(e.target.checked)} />
                 Enable interactive apps (UI) — lets this server render sandboxed HTML in chat
@@ -2942,7 +2980,20 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
 
         {showAdd && !editingId && form}
 
-        {stored.map(storedSrv => {
+        {groups.map(([cat, items]) => {
+          const isCollapsed = cat !== null && collapsedCats.has(cat);
+          return (
+          <div key={cat ?? ""} style={{ marginBottom: cat ? 6 : 0 }}>
+          {cat !== null && (
+            <button
+              onClick={() => setCollapsedCats(prev => { const n = new Set(prev); n.has(cat) ? n.delete(cat) : n.add(cat); return n; })}
+              style={{ display: "flex", alignItems: "center", gap: 6, width: "100%", background: "none", border: "none", cursor: "pointer", padding: "6px 4px", color: "var(--text-secondary)", fontSize: 11, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>
+              <span style={{ fontSize: 9, transform: isCollapsed ? "rotate(-90deg)" : "none", transition: "transform .12s" }}>▼</span>
+              {cat}
+              <span style={{ color: "var(--text-tertiary)", fontWeight: 400 }}>({items.length})</span>
+            </button>
+          )}
+        {!isCollapsed && items.map(storedSrv => {
           // Overlay runtime connection status from Rust state (may be absent if server
           // is not enabled in the active profile — that's fine, show as "Not active").
           const srv = servers.find(s => s.id === storedSrv.id);
@@ -3047,6 +3098,9 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
           </section>
           );
         })}
+          </div>
+          );
+        })}
 
       </div>
       {!showAdd && (
@@ -3064,6 +3118,19 @@ export function MCPTab({ stored, onChange }: { stored: StoredMCPServer[]; onChan
 // Per active profile you also choose which surface (undefined enabledSkillIds = all).
 type SkillDraft = { id: string; name: string; description: string; category: string; needsPython: boolean; body: string; isNew: boolean };
 const UNCATEGORISED = "Uncategorised";
+
+/// Items grouped by their category, groups sorted by name with Uncategorised (a blank category)
+/// last; order within a group is the items' own order.
+function groupByCategory<T>(items: T[], category: (t: T) => string | undefined): [string, T[]][] {
+  const groups = new Map<string, T[]>();
+  for (const t of items) {
+    const c = (category(t) ?? "").trim() || UNCATEGORISED;
+    if (!groups.has(c)) groups.set(c, []);
+    groups.get(c)!.push(t);
+  }
+  return [...groups.entries()].sort(([a], [b]) =>
+    a === UNCATEGORISED ? 1 : b === UNCATEGORISED ? -1 : a.localeCompare(b));
+}
 const skillSlug = (name: string) => name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "skill";
 const uniqueSkillId = (base: string, taken: string[]) => {
   if (!taken.includes(base)) return base;
