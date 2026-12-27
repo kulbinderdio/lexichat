@@ -1047,6 +1047,17 @@ pub fn coerce_args_to_schema(args: &Value, schema: &Value) -> Value {
                     }
                 }
             }
+            // A field the schema lists but gives no type (the ArtCraft apps' `command_run`
+            // `params`): a string that is exactly a JSON object was meant as that object. The
+            // server otherwise ignores it — MaterialCraft then returned its whole library instead
+            // of one category. Only a whole object; numbers, lists and other text stay as sent.
+            let untyped = prop.as_object().is_some_and(|p| ["type", "enum", "const", "anyOf", "oneOf", "allOf", "$ref"]
+                .iter().all(|k| !p.contains_key(*k)));
+            if untyped && s.trim_start().starts_with('{') {
+                if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(s.trim()) {
+                    return parsed;
+                }
+            }
             return v.clone();
         }
         // The reverse slip: a number/bool where only a string is allowed (e.g. an id passed as
@@ -1149,6 +1160,35 @@ mod tests {
         // normal ASCII flags and dash-containing values untouched
         assert_eq!(normalize_flag_dashes("npx -y @mapbox/mcp-server --port 3000"),
                    "npx -y @mapbox/mcp-server --port 3000");
+    }
+
+    /// The ArtCraft apps' `command_run` declares `params` with no type. The model sent
+    /// `"params": "{\"category\": \"Atomic nodes\"}"`; MaterialCraft ignored the string and
+    /// returned its whole 366,647-character library, and `graph.node.info` said "id is required".
+    /// A string that is exactly a JSON object, in a field that declares no type, is unwrapped.
+    #[test]
+    fn a_quoted_object_in_an_untyped_field_is_unwrapped() {
+        let schema = serde_json::json!({ "type": "object", "properties": {
+            "id": { "type": "string" },
+            "params": { "description": "Command parameters (see the command's `params` doc)" },
+            "note": { "description": "Free text" },
+        }, "required": ["id"] });
+        let fixed = coerce_args_to_schema(&serde_json::json!({
+            "id": "library.tree",
+            "params": " {\"category\": \"Texture generators/Noises\"} ",
+            "note": "plain words",
+        }), &schema);
+        assert_eq!(fixed["params"], serde_json::json!({ "category": "Texture generators/Noises" }));
+        assert_eq!(fixed["note"], "plain words");
+        // Only a whole JSON object: a number, list or broken JSON in an untyped field stays text,
+        // as does a quoted object in a field that allows a string or isn't in the schema.
+        for kept in ["5", "[1, 2]", "{not json}", "{\"a\": 1} and more"] {
+            let out = coerce_args_to_schema(&serde_json::json!({ "id": "x", "params": kept }), &schema);
+            assert_eq!(out["params"], kept, "{kept}");
+        }
+        let out = coerce_args_to_schema(&serde_json::json!({ "id": "{\"a\": 1}", "other": "{\"a\": 1}" }), &schema);
+        assert_eq!(out["id"], "{\"a\": 1}");
+        assert_eq!(out["other"], "{\"a\": 1}");
     }
 
     #[test]
