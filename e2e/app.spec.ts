@@ -222,3 +222,30 @@ test("an MCP prompt offers to allow the whole tool for the session", async ({ pa
   expect(calls.filter(c => c.cmd === "respond_permission").map(c => c.args))
     .toEqual([{ args: { id: 31, answer: "session" } }]);
 });
+
+// A stopped run can end a second late (a big model still reading its prompt). Its "finished" used
+// to arrive after the next run had started and grey out Stop while that run carried on.
+test("a stopped run that ends late doesn't end the run started after it", async ({ page }) => {
+  await page.goto("/");
+  const box = page.getByPlaceholder("Message…");
+  await box.waitFor();
+  const stop = page.locator(".send-circle.stop");
+  const turns = () => page.evaluate(() => (window as any).__mockCalls
+      .filter((c: any) => c.cmd === "send_message").map((c: any) => c.args.args.turn as number));
+
+  await box.fill("first");
+  await box.press("Enter");
+  await expect(stop).toBeVisible();
+  await stop.click();
+  await box.fill("second");
+  await box.press("Enter");
+  await expect.poll(turns).toHaveLength(2);
+  const [first, second] = await turns();
+  expect(second).not.toBe(first);
+
+  const done = (turn: number) => page.evaluate(t => (window as any).__mockEmit("agent-done", { error: null, turn: t }), turn);
+  await done(first);
+  await expect(stop).toBeVisible();
+  await done(second);
+  await expect(stop).toHaveCount(0);
+});

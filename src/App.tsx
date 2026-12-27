@@ -2744,7 +2744,12 @@ export default function App() {
       });
     }).then(u => cleanup.push(u));
 
-    listen<{ error: string | null }>("agent-done", e => {
+    listen<{ error: string | null; turn?: number }>("agent-done", e => {
+      // The "finished" of a run already left behind (stopped, or superseded by New chat) is not
+      // this run's: a stopped run can end a second late, after the next one has started, and
+      // clearing the running state then greyed out Stop while the new run carried on. Untagged
+      // (turn 0) ends are taken as before.
+      if (e.payload.turn && e.payload.turn !== streamOwner.current) return;
       // A completing run must ALWAYS release the running state, even if its stream was superseded —
       // otherwise a dropped agent-done strands isRunning=true and every later send silently no-ops
       // (send() and edit/regenerate both bail while running). Only the message mutations below are
@@ -3228,6 +3233,8 @@ export default function App() {
           mcp_without_asking: activeProfile?.mcpWithoutAsking === true,
           debug_full_context: settings.debugFullContext === true,
           verify_before_done: activeProfile?.verifyBeforeDone === true,
+          // This run's number, echoed on its agent-done (see the agent-done listener).
+          turn: streamOwner.current,
         }
       });
     } catch (err) {

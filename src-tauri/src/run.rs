@@ -96,6 +96,10 @@ pub struct RunContext {
     /// The chat's profile runs its MCP tools without asking ("Run MCP tools without asking").
     /// Chats only: a job's MCP calls still need its grants.
     pub mcp_without_asking: AtomicBool,
+    /// The chat window's number for this run (its stream epoch), echoed on `agent-done`: a
+    /// stopped run can end after the next one has started, and the window must not take its
+    /// "finished" for the new run's. 0 for jobs and tests.
+    pub window_turn: std::sync::atomic::AtomicU64,
 }
 
 impl RunContext {
@@ -116,6 +120,7 @@ impl RunContext {
             stopgap: Mutex::new(None),
             journal: Default::default(),
             mcp_without_asking: AtomicBool::new(false),
+            window_turn: Default::default(),
         })
     }
 

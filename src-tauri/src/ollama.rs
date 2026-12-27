@@ -135,6 +135,15 @@ pub struct ToolUiPayload {
 #[derive(Clone, Serialize)]
 pub struct DoneEvent {
     pub error: Option<String>,
+    /// The window's number for the run that ended (`RunContext::window_turn`), so a stopped run
+    /// that ends late can't be taken for the run started after it.
+    pub turn: u64,
+}
+
+impl DoneEvent {
+    fn of(run: &crate::run::RunContext, error: Option<String>) -> Self {
+        Self { error, turn: run.window_turn.load(std::sync::atomic::Ordering::SeqCst) }
+    }
 }
 
 /// A step is being re-sampled after the model emitted an unparseable tool call.
@@ -2629,7 +2638,7 @@ async fn run_loop<R: tauri::Runtime>(
         });
         if shows_progress {
             let _ = app.emit("agent-token", TokenEvent { delta: NOTE.into() });
-            let _ = app.emit("agent-done", DoneEvent { error: None });
+            let _ = app.emit("agent-done", DoneEvent::of(run, None));
             emit_run_done(None);
         }
         RunOutcome::Completed
@@ -2734,7 +2743,7 @@ async fn run_loop<R: tauri::Runtime>(
         // Stop requested — end the run cleanly before doing any more work.
         if cancel.load(Ordering::SeqCst) {
             if shows_progress {
-                let _ = app.emit("agent-done", DoneEvent { error: None });
+                let _ = app.emit("agent-done", DoneEvent::of(run, None));
                 emit_run_done(None);
             }
             return Ok(RunOutcome::Cancelled);
@@ -2756,7 +2765,7 @@ async fn run_loop<R: tauri::Runtime>(
                     options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline, shows_progress).await;
             }
             if shows_progress {
-                let _ = app.emit("agent-done", DoneEvent { error: None });
+                let _ = app.emit("agent-done", DoneEvent::of(run, None));
                 emit_run_done(None);
             }
             if stopped() { return Ok(RunOutcome::Cancelled); }
@@ -2847,7 +2856,7 @@ async fn run_loop<R: tauri::Runtime>(
             app, run, turn_deadline, shows_progress, /*may_ask*/ true).await;
         if stopped() {
             if shows_progress {
-                let _ = app.emit("agent-done", DoneEvent { error: None });
+                let _ = app.emit("agent-done", DoneEvent::of(run, None));
                 emit_run_done(None);
             }
             return Ok(RunOutcome::Cancelled);
@@ -2946,7 +2955,7 @@ async fn run_loop<R: tauri::Runtime>(
                 }
                 Err(e) => {
                     if shows_progress {
-                        let _ = app.emit("agent-done", DoneEvent { error: Some(e.to_string()) });
+                        let _ = app.emit("agent-done", DoneEvent::of(run, Some(e.to_string())));
                         emit_run_done(Some(e.to_string()));
                     }
                     return Err(e);
@@ -3083,7 +3092,7 @@ async fn run_loop<R: tauri::Runtime>(
                         let _ = app.emit("agent-token", TokenEvent { delta: EMPTY_RUN_MESSAGE.into() });
                     }
                 }
-                let _ = app.emit("agent-done", DoneEvent { error: None });
+                let _ = app.emit("agent-done", DoneEvent::of(run, None));
                 emit_run_done(None);
             }
             return Ok(finish(&cut_short, &refused));
@@ -3122,7 +3131,7 @@ async fn run_loop<R: tauri::Runtime>(
                     ensure_final_answer(backend, model, system_prompt,
                         options.as_ref(), keep_alive.as_deref(), app, run, turn_deadline, shows_progress).await;
                 }
-                let _ = app.emit("agent-done", DoneEvent { error: None });
+                let _ = app.emit("agent-done", DoneEvent::of(run, None));
                 emit_run_done(None);
             }
             if stopped() { return Ok(RunOutcome::Cancelled); }
@@ -3443,7 +3452,7 @@ async fn run_loop<R: tauri::Runtime>(
     // Stop pressed (or a response cut short) during the last step: report that, not the step limit.
     if cancel.load(Ordering::SeqCst) || cut_short.is_some() {
         if shows_progress {
-            let _ = app.emit("agent-done", DoneEvent { error: None });
+            let _ = app.emit("agent-done", DoneEvent::of(run, None));
             emit_run_done(None);
         }
         return Ok(if cancel.load(Ordering::SeqCst) { RunOutcome::Cancelled }
@@ -3463,11 +3472,11 @@ async fn run_loop<R: tauri::Runtime>(
     }
     if shows_progress {
         if stopped() {
-            let _ = app.emit("agent-done", DoneEvent { error: None });
+            let _ = app.emit("agent-done", DoneEvent::of(run, None));
             emit_run_done(None);
             return Ok(RunOutcome::Cancelled);
         }
-        let _ = app.emit("agent-done", DoneEvent { error: Some(msg.clone()) });
+        let _ = app.emit("agent-done", DoneEvent::of(run, Some(msg.clone())));
         emit_run_done(Some(msg));
     }
     Ok(RunOutcome::OutOfBudget { limit: "steps".into() })
@@ -5498,6 +5507,8 @@ mod tests {
         app: &tauri::App<tauri::test::MockRuntime>,
     ) -> anyhow::Result<RunOutcome> {
         let mcp: tokio::sync::Mutex<HashMap<String, MCPConnection>> = tokio::sync::Mutex::new(HashMap::new());
+        let run = crate::run::RunContext::new(conversation.conversation.clone(), cancel);
+        run.window_turn.store(conversation.window_turn.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
         agent_loop(
             AgentSetup {
                 tool_groups: &groups,
@@ -5506,7 +5517,7 @@ mod tests {
                 max_steps,
                 ..AgentSetup::basic(&Backend::ollama(model_url.to_string()), "m", "sys", &mcp)
             },
-            &crate::run::RunContext::new(conversation.conversation.clone(), cancel), crate::run::RunMode::Chat, app.handle(),
+            &run, crate::run::RunMode::Chat, app.handle(),
         ).await
     }
 
@@ -5625,6 +5636,34 @@ mod tests {
         assert_eq!(last.role, "assistant");
         let text = last.content.as_deref().unwrap_or("");
         assert!(text.starts_with("It is nine o'clock.") && text.contains("double-check"), "{text}");
+    }
+
+    /// A stopped run can take a second to notice (a big model still reading its prompt). Its
+    /// agent-done then arrived after the next run had started, and the window, taking it for the
+    /// new run's, greyed out Stop while that run carried on. Each done now names its run.
+    #[tokio::test]
+    async fn agent_done_names_the_run_it_ends() {
+        use crate::test_rig;
+        use tauri::Listener;
+        let _data = test_rig::TempDataDir::new();
+        let app = test_rig::mock_app_with_state();
+        let done = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = done.clone();
+        app.listen_any("agent-done", move |e| sink.lock().unwrap().push(serde_json::from_str(e.payload()).unwrap()));
+
+        let model = test_rig::scripted_ollama(vec![test_rig::ollama_text("Hello.")]).await;
+        let finished = user_says("Hi");
+        finished.window_turn.store(7, std::sync::atomic::Ordering::SeqCst);
+        chat_run(&model.uri(), &finished, vec![], vec![], false, 2, no_cancel(), &app).await.unwrap();
+
+        let stopped = user_says("Hi again");
+        stopped.window_turn.store(8, std::sync::atomic::Ordering::SeqCst);
+        let cancel = no_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        chat_run(&model.uri(), &stopped, vec![], vec![], false, 2, cancel, &app).await.unwrap();
+
+        let turns: Vec<_> = done.lock().unwrap().iter().map(|d| d["turn"].clone()).collect();
+        assert_eq!(turns, [serde_json::json!(7), serde_json::json!(8)]);
     }
 
     #[tokio::test]
