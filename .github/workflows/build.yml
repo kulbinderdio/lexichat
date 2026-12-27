@@ -20,8 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macOS universal binary (Intel + Apple Silicon)
-          - platform: macos-latest
+          # macOS universal binary (Intel + Apple Silicon), built on an Intel runner: the Apple
+          # Silicon pool (macos-latest) ran out of capacity and cancelled this job unstarted after
+          # 15 minutes, four times in a row for v2.11.1. Cross-compiling covers both architectures.
+          - platform: macos-15-intel
             name: macOS (universal)
             args: --target universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -101,14 +103,14 @@ jobs:
       - name: Build app
         uses: tauri-apps/tauri-action@v0
         env:
-          APPLE_CERTIFICATE: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_CERTIFICATE: ${{ startsWith(matrix.platform, 'macos') && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ startsWith(matrix.platform, 'macos') && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ startsWith(matrix.platform, 'macos') && secrets.APPLE_SIGNING_IDENTITY || '' }}
         with:
           args: ${{ matrix.args }}
 
       - name: Notarize & staple macOS DMG
-        if: matrix.platform == 'macos-latest'
+        if: startsWith(matrix.platform, 'macos')
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
