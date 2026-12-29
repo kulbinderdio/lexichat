@@ -2074,6 +2074,25 @@ struct CallGuards {
 
 const TOOL_NAME_CALL_CAP: usize = 8;
 
+/// Seconds of real time since `start`, counting time the computer slept (an `Instant` doesn't on
+/// macOS). Never negative: a clock set back reads 0.
+fn secs_since(start: std::time::SystemTime) -> u64 {
+    std::time::SystemTime::now().duration_since(start).map_or(0, |d| d.as_secs())
+}
+
+/// What a call's per-tool cap counts against: the tool's name, or for a gateway — one MCP tool
+/// that runs other tools, named in its "tool" argument (and "app", if any) — that inner tool too.
+/// Returns (key, the inner tool as shown to the model).
+fn cap_key(name: &str, args: &serde_json::Value) -> (String, Option<String>) {
+    let text = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let inner = text("tool").filter(|_| crate::tools::registry::find(name).is_none())
+        .map(|tool| text("app").map_or(tool.to_string(), |app| format!("{app}/{tool}")));
+    match inner {
+        Some(inner) => (format!("{name}\u{0}{inner}"), Some(inner)),
+        None => (name.to_string(), None),
+    }
+}
+
 type CallGuard = fn(&mut CallGuards, &str, &serde_json::Value) -> Option<Refusal>;
 
 fn is_web_tool(name: &str) -> bool { matches!(name, "web_search" | "fetch_webpage") }
@@ -2167,10 +2186,19 @@ impl CallGuards {
     // to answer. run_python is exempt (iterative coding is legitimate; it has its own guard).
     // Calls that bring something new don't count (harness item 23, see `note_call`): looking up
     // 20 postcodes is work, not flailing.
-    fn tool_called_too_often(&mut self, name: &str, _args: &serde_json::Value) -> Option<Refusal> {
+    fn tool_called_too_often(&mut self, name: &str, args: &serde_json::Value) -> Option<Refusal> {
         if name == "run_python" { return None; }
-        let n = { let c = self.tool_name_counts.entry(name.to_string()).or_insert(0); *c += 1; *c };
+        let (key, inner) = cap_key(name, args);
+        let n = { let c = self.tool_name_counts.entry(key.clone()).or_insert(0); *c += 1; *c };
         if n <= self.cap_for(name) { return None; }
+        // A gateway keeps its other tools: only the one over its cap is refused.
+        if let Some(inner) = inner {
+            self.withdrawn.insert(key);
+            let note = format!("[You have called '{inner}' through '{name}' {n} times this turn without \
+                resolving the request. STOP calling it — answer using the results you already have, or \
+                take a clearly different approach. Other tools through '{name}' still work.]");
+            return Some(Refusal { note, shown: Shown::ResultOnly });
+        }
         self.withdrawn.insert(name.to_string());
         let note = format!("[You have called '{name}' {n} times this turn without \
             resolving the request. STOP calling it — answer using the results you \
@@ -2205,10 +2233,15 @@ impl CallGuards {
         // Not the web tools or the clock either: their answer is new every time.
         self.last_call_progress = progress && !is_web_tool(name) && name != "get_current_datetime";
         let cap = self.cap_for(name);
-        let count = self.tool_name_counts.entry(name.to_string()).or_insert(0);
+        let (key, inner) = cap_key(name, args);
+        let count = self.tool_name_counts.entry(key.clone()).or_insert(0);
         // Not the web tools: every search and every page is "new", so their cap would never bite.
         if progress && !is_web_tool(name) { *count = count.saturating_sub(1); }
-        if *count < cap || !self.withdrawn.insert(name.to_string()) { return hint; }
+        if *count < cap || !self.withdrawn.insert(key) { return hint; }
+        if let Some(inner) = inner {
+            return Some(format!("{}\n[The tool '{inner}' has reached its limit for this turn: stop calling it \
+                through '{name}'. Its other tools still work.]", hint.unwrap_or_default()));
+        }
         Some(format!("{}\n[The tool '{name}' has reached its limit for this turn and is no longer available. \
             Answer using the results you already have, or use a different tool.]", hint.unwrap_or_default()))
     }
@@ -2596,6 +2629,8 @@ async fn run_loop<R: tauri::Runtime>(
     use std::sync::atomic::Ordering;
     use crate::journal::{By, Event};
     let run_start = std::time::Instant::now();
+    // The time limit is checked against real time: an Instant stops while the Mac sleeps.
+    let run_started_at = std::time::SystemTime::now();
     // Unique id for this agent-loop invocation — stamped on every debug event so the trace groups
     // steps into the right run and closes the right run, even if two runs overlap.
     static DEBUG_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2754,7 +2789,7 @@ async fn run_loop<R: tauri::Runtime>(
         // local model can't burn 10-60 minutes. Mirrors the severity-based force-answer path below.
         // The verification pass (once started) gets a small reserved allowance on top of the normal
         // caps, so a run that already spent its budget can still afford to re-read and confirm.
-        let elapsed = run.journal.step(step, run_start.elapsed().as_secs());
+        let elapsed = run.journal.step(step, secs_since(run_started_at));
         if let Some(limit) = budget.spent(verified, elapsed) {
             if let Some(answer) = answer_before_check.as_deref().filter(|_| !stopped()) {
                 return Ok(keep_checked_answer(answer));
@@ -6499,6 +6534,51 @@ mod tests {
         let found = answer_meta_tool("find_tools", &serde_json::json!({ "query": "lookup" }), &groups, &[],
             &mut Vec::new(), &g.withdrawn, false).unwrap();
         assert!(found.contains("lookup_postcode") && !found.contains("- lookup:"), "{found}");
+    }
+
+    /// One MCP tool in front of many apps (ArtCraft's craft_call_tool reaches 19). Counted as one
+    /// tool, eight small mistakes spread over CADCraft took away every app for the rest of a
+    /// six-hour run. Each app tool behind it is counted, and refused, on its own.
+    #[test]
+    fn a_gateway_tool_counts_each_tool_behind_it_on_its_own() {
+        let gateway = "art_craft_craft_call_tool";
+        let cad = serde_json::json!({ "app": "cadcraft", "tool": "execute", "arguments": { "command": "ellipse" } });
+        let wood = serde_json::json!({ "app": "materialcraft", "tool": "graph_new", "arguments": { "name": "oak" } });
+        let mut g = CallGuards::new(Default::default(), 3);
+        for _ in 0..TOOL_NAME_CALL_CAP { assert!(g.tool_called_too_often(gateway, &cad).is_none()); }
+        let refused = g.tool_called_too_often(gateway, &cad).expect("cadcraft/execute is over its cap");
+        assert!(refused.note.contains("cadcraft/execute"), "{}", refused.note);
+        assert!(!g.withdrawn.contains(gateway), "the other apps stay reachable");
+        assert!(g.tool_called_too_often(gateway, &wood).is_none(), "materialcraft/graph_new has its own count");
+
+        // Failures counted after the call: the app tool reaches its cap, the gateway stays offered.
+        let mut g = CallGuards::new(Default::default(), 3);
+        let mut note = None;
+        // As the loop does: the guard counts the call, note_call judges what it brought.
+        let failing = |g: &mut CallGuards, args: &serde_json::Value| {
+            assert!(g.tool_called_too_often(gateway, args).is_none());
+            g.note_call(gateway, args, true, "Error: invalid parameters")
+        };
+        for _ in 0..TOOL_NAME_CALL_CAP { note = failing(&mut g, &cad).or(note); }
+        let note = note.expect("the app tool's limit is announced");
+        assert!(note.contains("cadcraft/execute") && !g.withdrawn.contains(gateway), "{note}");
+        assert!(failing(&mut g, &wood).is_none());
+
+        // A tool without an inner "tool" is counted by its own name, as before.
+        let mut g = CallGuards::new(Default::default(), 3);
+        let plain = serde_json::json!({ "query": "x" });
+        for _ in 0..=TOOL_NAME_CALL_CAP { g.tool_called_too_often("shop_list_orders", &plain); }
+        assert!(g.withdrawn.contains("shop_list_orders"));
+    }
+
+    /// `Instant` stops while the Mac sleeps: a run that began at 08:45 read 3.6 hours at 14:55
+    /// and so outlived its 4-hour limit. The turn's age is real time.
+    #[test]
+    fn a_turns_age_is_measured_in_real_time() {
+        let five_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(5 * 3600);
+        assert!(secs_since(five_hours_ago) >= 5 * 3600);
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(secs_since(later), 0, "a clock set back never gives a negative age");
     }
 
     /// gemma4 searched "inventory management", matched nothing, was told to carry on with its

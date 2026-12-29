@@ -27,7 +27,7 @@ export const NUMBER_LIMITS: { key: NumberLimit; label: string; hint: string; usu
   { key: "max_steps", label: "Steps", usual: "Tools tab's", max: 1000,
     hint: "Rounds of tool calls before it must answer. Empty uses Max agent steps in the Tools tab, or 25 for a job." },
   { key: "calls_per_tool", label: "Calls to one tool without progress", usual: "8", max: 1000,
-    hint: "Counts repeats, failures and answers already seen. Calls that bring something new don't count." },
+    hint: "Counts repeats, failures and answers already seen. Calls that bring something new don't count. A tool that runs other tools (an MCP gateway) counts each of those on its own." },
   { key: "web_calls", label: "Web searches, and pages read", usual: "profile's", max: 1000,
     hint: "The most of each in one turn." },
   { key: "total_calls", label: "All tool calls", usual: "30", max: 1000,
