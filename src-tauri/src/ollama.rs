@@ -2073,6 +2073,8 @@ struct CallGuards {
 }
 
 const TOOL_NAME_CALL_CAP: usize = 8;
+/// Longest result read as an action's acknowledgement rather than an answer (see `note_call`).
+const ACK_MAX_CHARS: usize = 80;
 
 /// Seconds of real time since `start`, counting time the computer slept (an `Instant` doesn't on
 /// macOS). Never negative: a clock set back reads 0.
@@ -2226,7 +2228,11 @@ impl CallGuards {
         let new_args = self.seen_args.insert(hash(&args.to_string()));
         let nothing = says_nothing_found(result);
         // Every "nothing found" is the same answer, whatever words it repeats: the first is news.
-        let progress = new_args && !failed && self.seen_results.insert(hash(if nothing { "nothing found" } else { result }));
+        // A short reply ("null", "ok", {"handle": "100"}) is an action's acknowledgement: the same
+        // one for every connection made or line drawn, so its repeating says nothing.
+        let acknowledged = !nothing && result.trim().chars().count() <= ACK_MAX_CHARS;
+        let progress = new_args && !failed
+            && (self.seen_results.insert(hash(if nothing { "nothing found" } else { result })) || acknowledged);
         let hint = (nothing && !is_web_tool(name) && !std::mem::replace(&mut self.variant_hinted, true)).then(||
             "\n[Nothing was found. If the name or word might be written differently, try once more with a close \
             variant (singular or plural, other capitals, a shorter name) before telling the user it doesn't exist.]".to_string());
@@ -6569,6 +6575,29 @@ mod tests {
         let plain = serde_json::json!({ "query": "x" });
         for _ in 0..=TOOL_NAME_CALL_CAP { g.tool_called_too_often("shop_list_orders", &plain); }
         assert!(g.withdrawn.contains("shop_list_orders"));
+    }
+
+    /// Actions answer with the same short reply each time: MaterialCraft's node_connect returns
+    /// `null`, CADCraft's line `{"handle": "100"}` in each new drawing. Counted as "the same
+    /// answer again", twelve good wiring calls in a row used up the limit and stopped the run.
+    /// A short reply to new arguments is progress; the same long answer, or nothing found, isn't.
+    #[test]
+    fn a_short_reply_to_new_arguments_is_progress_even_when_repeated() {
+        let mut g = CallGuards::new(Default::default(), 3);
+        for i in 0..TOOL_NAME_CALL_CAP * 2 {
+            let args = serde_json::json!({ "from": i, "to": i + 1 });
+            assert!(g.tool_called_too_often("graph_connect", &args).is_none(), "call {i} was refused");
+            assert!(g.note_call("graph_connect", &args, false, "null").is_none());
+            assert!(g.last_call_progress);
+        }
+        let mut g = CallGuards::new(Default::default(), 3);
+        let same_page = "a long page of results that comes back unchanged whatever the query says ".repeat(3);
+        g.note_call("search", &serde_json::json!({ "q": "a" }), false, &same_page);
+        g.note_call("search", &serde_json::json!({ "q": "b" }), false, &same_page);
+        assert!(!g.last_call_progress, "the same long answer to new words is still no progress");
+        g.note_call("search", &serde_json::json!({ "q": "c" }), false, "[]");
+        g.note_call("search", &serde_json::json!({ "q": "d" }), false, "[]");
+        assert!(!g.last_call_progress, "nothing found twice is still no progress");
     }
 
     /// `Instant` stops while the Mac sleeps: a run that began at 08:45 read 3.6 hours at 14:55
